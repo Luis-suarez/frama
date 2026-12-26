@@ -129,12 +129,9 @@ internal fun LazyListScope.settingsPlaybackSection(
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }
-            CinemaFocusableChip(
-                title = if (preferences.autoPlayNextEpisode) "已开启" else "已关闭",
-                icon = if (preferences.autoPlayNextEpisode) FramaIconKind.CHECK else null,
-                selected = preferences.autoPlayNextEpisode,
-                onClick = {
-                    val next = !preferences.autoPlayNextEpisode
+            CinemaToggleSwitch(
+                checked = preferences.autoPlayNextEpisode,
+                onCheckedChange = { next ->
                     onUpdatePreferences(preferences.copy(autoPlayNextEpisode = next))
                     onStatusBanner(if (next) "已开启自动播放下一集" else "已关闭自动播放下一集")
                 },
@@ -154,12 +151,9 @@ internal fun LazyListScope.settingsPlaybackSection(
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }
-            CinemaFocusableChip(
-                title = if (preferences.autoSkipIntro) "自动跳过" else "弹出按钮",
-                icon = if (preferences.autoSkipIntro) FramaIconKind.SKIP_FORWARD else null,
-                selected = preferences.autoSkipIntro,
-                onClick = {
-                    val next = !preferences.autoSkipIntro
+            CinemaToggleSwitch(
+                checked = preferences.autoSkipIntro,
+                onCheckedChange = { next ->
                     onUpdatePreferences(preferences.copy(autoSkipIntro = next))
                     onStatusBanner(if (next) "已开启自动跳过片头" else "已改为手动点击跳过片头")
                 },
@@ -179,12 +173,9 @@ internal fun LazyListScope.settingsPlaybackSection(
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }
-            CinemaFocusableChip(
-                title = if (preferences.enableLocalMediaRelay) "已开启（推荐）" else "已关闭（直连）",
-                icon = if (preferences.enableLocalMediaRelay) FramaIconKind.CHECK else null,
-                selected = preferences.enableLocalMediaRelay,
-                onClick = {
-                    val next = !preferences.enableLocalMediaRelay
+            CinemaToggleSwitch(
+                checked = preferences.enableLocalMediaRelay,
+                onCheckedChange = { next ->
                     onUpdatePreferences(preferences.copy(enableLocalMediaRelay = next))
                     onStatusBanner(
                         if (next) {
@@ -210,12 +201,9 @@ internal fun LazyListScope.settingsPlaybackSection(
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }
-            CinemaFocusableChip(
-                title = if (preferences.enableAutoFrameRate) "已开启" else "已关闭",
-                icon = if (preferences.enableAutoFrameRate) FramaIconKind.CHECK else null,
-                selected = preferences.enableAutoFrameRate,
-                onClick = {
-                    val next = !preferences.enableAutoFrameRate
+            CinemaToggleSwitch(
+                checked = preferences.enableAutoFrameRate,
+                onCheckedChange = { next ->
                     onUpdatePreferences(preferences.copy(enableAutoFrameRate = next))
                     onStatusBanner(
                         if (next) {
@@ -561,12 +549,9 @@ internal fun LazyListScope.settingsSystemSection(
                         color = FramaTokens.TextSecondary,
                     )
                 }
-                CinemaFocusableChip(
-                    title = if (preferences.autoCheckUpdate) "已开启（推荐）" else "已关闭",
-                    icon = if (preferences.autoCheckUpdate) FramaIconKind.CHECK else null,
-                    selected = preferences.autoCheckUpdate,
-                    onClick = {
-                        val next = !preferences.autoCheckUpdate
+                CinemaToggleSwitch(
+                    checked = preferences.autoCheckUpdate,
+                    onCheckedChange = { next ->
                         onUpdatePreferences(preferences.copy(autoCheckUpdate = next))
                         onStatusBanner(
                             if (next) {

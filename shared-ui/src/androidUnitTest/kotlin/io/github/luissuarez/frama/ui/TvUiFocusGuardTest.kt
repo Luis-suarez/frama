@@ -2,6 +2,7 @@ package io.github.luissuarez.frama.ui
 
 import java.io.File
 import kotlin.test.Test
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
@@ -110,6 +111,41 @@ class TvUiFocusGuardTest {
             clearBtnChunk.contains("proxyTestFocus.requestFocus()"),
             "Clicking 恢复直连 unmounts the button; focus must be explicitly transferred back to proxyTestFocus " +
                 "before clearing the draft so focus never escapes to the top navigation bar.",
+        )
+    }
+
+    @Test
+    fun settingsBooleanSwitchesUseClickOnlyToggleWithoutDirectionalInterception() {
+        val settingsFile = listOf(
+            File("src/commonMain/kotlin/io/github/luissuarez/frama/ui/SettingsPlaybackAndSystemSections.kt"),
+            File("shared-ui/src/commonMain/kotlin/io/github/luissuarez/frama/ui/SettingsPlaybackAndSystemSections.kt"),
+        ).firstOrNull { it.isFile }
+            ?: error("Could not locate SettingsPlaybackAndSystemSections.kt")
+        val componentsFile = listOf(
+            File("src/commonMain/kotlin/io/github/luissuarez/frama/ui/CinemaComponents.kt"),
+            File("shared-ui/src/commonMain/kotlin/io/github/luissuarez/frama/ui/CinemaComponents.kt"),
+        ).firstOrNull { it.isFile }
+            ?: error("Could not locate CinemaComponents.kt")
+
+        val settingsSource = settingsFile.readText()
+        val toggleCount = Regex("""\bCinemaToggleSwitch\s*\(""").findAll(settingsSource).count()
+        assertTrue(
+            toggleCount == 5,
+            "All 5 boolean settings toggles must use CinemaToggleSwitch, found $toggleCount.",
+        )
+
+        val compSource = componentsFile.readText()
+        val fnStart = compSource.indexOf("fun CinemaToggleSwitch(")
+        assertTrue(fnStart >= 0, "Expected CinemaToggleSwitch definition in CinemaComponents.kt")
+        val nextFn = compSource.indexOf("\n@Composable", startIndex = fnStart + 1)
+        val fnBody = if (nextFn > fnStart) compSource.substring(fnStart, nextFn) else compSource.substring(fnStart)
+        assertFalse(
+            fnBody.contains(".focusable("),
+            "CinemaToggleSwitch must not stack .focusable() after .clickable() (Compose 1.7 double-FocusTarget bug).",
+        )
+        assertFalse(
+            fnBody.contains("onPreviewKeyEvent") || fnBody.contains("DirectionLeft") || fnBody.contains("DirectionRight"),
+            "CinemaToggleSwitch must only toggle on click / DPAD_CENTER and leave DPAD directional keys free for navigation.",
         )
     }
 }

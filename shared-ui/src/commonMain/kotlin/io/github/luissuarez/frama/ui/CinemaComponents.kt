@@ -425,6 +425,96 @@ fun CinemaFocusableChip(
     }
 }
 
+private val ToggleTrackOnColor = Color(0xFF28B963)
+private val ToggleTrackOffUnfocusedColor = Color(0x36FFFFFF)
+private val ToggleTrackOffFocusedColor = Color(0xFF3E3E48)
+private val ToggleThumbOffColor = Color(0xFFE4E4EC)
+
+/**
+ * 10-foot Apple TV style left-off / right-on toggle switch.
+ * - Strictly click / DPAD_CENTER only: never intercepts DPAD_LEFT or DPAD_RIGHT so directional
+ *   navigation back to the left settings sidebar remains predictable and accidental-toggle free.
+ * - Follows single-white-focus convention (solid white pill surround when focused) without
+ *   stacking redundant `.focusable()` after `.clickable()`.
+ */
+@Composable
+fun CinemaToggleSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val scaleState = animateFloatAsState(
+        targetValue = if (focused) FramaTokens.PosterFocusScale else 1.0f,
+        animationSpec = tween(durationMillis = 100),
+        label = "toggleScale",
+    )
+    val thumbProgress = animateFloatAsState(
+        targetValue = if (checked) 1f else 0f,
+        animationSpec = tween(durationMillis = 140),
+        label = "toggleThumb",
+    )
+
+    val outerBg = if (focused) FramaTokens.FocusFill else Color(0x12FFFFFF)
+    val outerBorder = if (focused) Color.Transparent else Color(0x20FFFFFF)
+    val labelColor = when {
+        focused -> FramaTokens.OnFocusFill
+        checked -> FramaTokens.TextPrimary
+        else -> FramaTokens.TextSecondary
+    }
+    val trackColor = when {
+        checked -> ToggleTrackOnColor
+        focused -> ToggleTrackOffFocusedColor
+        else -> ToggleTrackOffUnfocusedColor
+    }
+    val trackBorder = if (!checked && !focused) Color(0x28FFFFFF) else Color.Transparent
+    val thumbColor = if (checked || focused) Color.White else ToggleThumbOffColor
+
+    Row(
+        modifier = modifier
+            .graphicsLayer {
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
+            }
+            .clip(CinemaPillShape)
+            .background(outerBg)
+            .border(1.dp, outerBorder, CinemaPillShape)
+            .onFocusChanged { focused = it.isFocused || it.hasFocus }
+            .clickable(onClick = { onCheckedChange(!checked) })
+            .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = if (checked) "开" else "关",
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
+            color = labelColor,
+            maxLines = 1,
+        )
+        Box(
+            modifier = Modifier
+                .width(44.dp)
+                .height(24.dp)
+                .clip(CinemaPillShape)
+                .background(trackColor)
+                .border(0.75.dp, trackBorder, CinemaPillShape)
+                .padding(3.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(18.dp)
+                    .graphicsLayer {
+                        translationX = 20.dp.toPx() * thumbProgress.value
+                    }
+                    .clip(CinemaPillShape)
+                    .background(thumbColor),
+            )
+        }
+    }
+}
+
 @Composable
 fun CinemaLibraryCard(
     view: MediaLibraryView,
