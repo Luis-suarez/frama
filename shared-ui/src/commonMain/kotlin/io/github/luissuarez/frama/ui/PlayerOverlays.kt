@@ -456,7 +456,7 @@ internal fun BoxScope.PlayerTopHeaderOverlay(
                 start = FramaTokens.OverscanHorizontal,
                 end = FramaTokens.OverscanHorizontal,
                 top = 24.dp,
-                bottom = 34.dp,
+                bottom = 22.dp,
             ),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.Top,
@@ -550,7 +550,7 @@ internal fun BoxScope.PlayerUnifiedBottomBar(
             .padding(
                 start = FramaTokens.OverscanHorizontal,
                 end = FramaTokens.OverscanHorizontal,
-                top = 48.dp,
+                top = 32.dp,
                 bottom = 18.dp,
             ),
         verticalArrangement = Arrangement.spacedBy(10.dp),

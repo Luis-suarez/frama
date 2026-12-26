@@ -116,11 +116,11 @@ internal val SPEED_OPTIONS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
 internal val CompactRowPadding = PaddingValues(horizontal = 2.dp, vertical = 3.dp)
 
 internal val PlayerTopScrimBrush = Brush.verticalGradient(
-    colors = listOf(Color(0xE6050508), Color(0x8F050508), Color.Transparent),
+    colors = listOf(Color(0x8C050508), Color(0x38050508), Color.Transparent),
 )
 
 internal val PlayerBottomUnifiedScrimBrush = Brush.verticalGradient(
-    colors = listOf(Color.Transparent, Color(0xAD050508), Color(0xF2050508)),
+    colors = listOf(Color.Transparent, Color(0x4D050508), Color(0xAE050508)),
 )
 
 internal val CompactPillShape = RoundedCornerShape(FramaTokens.PillCorner)
@@ -130,7 +130,7 @@ internal val SideSegTrackShape = RoundedCornerShape(10.dp)
 internal val SideSegCellShape = RoundedCornerShape(8.dp)
 
 internal val FloatingPanelBgBrush = Brush.verticalGradient(
-    colors = listOf(Color(0xEE181A24), Color(0xF50B0C11)),
+    colors = listOf(Color(0xCC161822), Color(0xD90B0C12)),
 )
 
 internal val FloatingPanelBorderBrush = Brush.verticalGradient(
