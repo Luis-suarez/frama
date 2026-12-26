@@ -1,5 +1,14 @@
 import java.io.FileInputStream
+import java.util.Locale
 import java.util.Properties
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -128,20 +137,44 @@ android {
             pickFirsts += listOf("/META-INF/AL2.0", "/META-INF/LGPL2.1")
         }
     }
+}
 
-    sourceSets {
-        getByName("main").assets.srcDir(layout.buildDirectory.dir("generated/framaNoticesAssets"))
+abstract class SyncBundledLicensesTask : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val licenseFile: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val noticesFile: RegularFileProperty
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun syncLicenses() {
+        val targetDir = outputDir.get().asFile.resolve("licenses")
+        targetDir.deleteRecursively()
+        targetDir.mkdirs()
+        licenseFile.get().asFile.copyTo(targetDir.resolve("LICENSE"), overwrite = true)
+        noticesFile.get().asFile.copyTo(targetDir.resolve("THIRD_PARTY_NOTICES.md"), overwrite = true)
     }
 }
 
-val syncBundledLicensesToAssets = tasks.register<Copy>("syncBundledLicensesToAssets") {
-    from(rootProject.file("LICENSE"))
-    from(rootProject.file("THIRD_PARTY_NOTICES.md"))
-    into(layout.buildDirectory.dir("generated/framaNoticesAssets/licenses"))
-}
-
-tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }.configureEach {
-    dependsOn(syncBundledLicensesToAssets)
+androidComponents {
+    onVariants { variant ->
+        val capitalizedVariant = variant.name.replaceFirstChar { it.titlecase(Locale.ROOT) }
+        val syncTask = tasks.register<SyncBundledLicensesTask>(
+            "syncBundledLicensesTo${capitalizedVariant}Assets",
+        ) {
+            licenseFile.set(rootProject.layout.projectDirectory.file("LICENSE"))
+            noticesFile.set(rootProject.layout.projectDirectory.file("THIRD_PARTY_NOTICES.md"))
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(
+            syncTask,
+            SyncBundledLicensesTask::outputDir,
+        )
+    }
 }
 
 kotlin {
