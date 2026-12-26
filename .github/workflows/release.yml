@@ -170,10 +170,24 @@ jobs:
               echo "::error::Refusing to publish debug-signed APK: ${out}"
               exit 1
             fi
-            ACTUAL_SHA256="$(printf '%s\n' "${CERT_INFO}" | sed -nE 's/.*Signer #1 certificate SHA-256 digest:[[:space:]]*([0-9a-fA-F]+).*/\1/p' | head -n 1 | tr '[:upper:]' '[:lower:]')"
-            echo "Verified ${out} signer SHA-256: ${ACTUAL_SHA256}"
-            if [ -z "${ACTUAL_SHA256}" ] || [ "${ACTUAL_SHA256}" != "${EXPECTED_NORM}" ]; then
-              echo "::error::Unexpected release certificate fingerprint for ${out}: got '${ACTUAL_SHA256}', expected '${EXPECTED_NORM}'"
+            # Compatible with both Build-Tools <=36 ("Signer #1 certificate SHA-256 digest:")
+            # and Build-Tools 37+ ("V2/V3.0 Signer: certificate SHA-256 digest:").
+            ACTUAL_SHA256_LIST="$(printf '%s\n' "${CERT_INFO}" \
+              | sed -nE '/Source Stamp Signer/d; s/.*certificate SHA-256 digest:[[:space:]]*([0-9a-fA-F:]+).*/\1/p' \
+              | tr -d ':' \
+              | tr '[:upper:]' '[:lower:]')"
+            SIGNER_COUNT=0
+            while IFS= read -r actual_sha256; do
+              [ -z "${actual_sha256}" ] && continue
+              SIGNER_COUNT=$((SIGNER_COUNT + 1))
+              echo "Verified ${out} signer #${SIGNER_COUNT} SHA-256: ${actual_sha256}"
+              if [ "${actual_sha256}" != "${EXPECTED_NORM}" ]; then
+                echo "::error::Unexpected release certificate fingerprint for ${out}: got '${actual_sha256}', expected '${EXPECTED_NORM}'"
+                exit 1
+              fi
+            done <<< "${ACTUAL_SHA256_LIST}"
+            if [ "${SIGNER_COUNT}" -lt 1 ]; then
+              echo "::error::Failed to parse signer certificate SHA-256 digest for ${out}"
               exit 1
             fi
           done

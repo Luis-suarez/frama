@@ -13,6 +13,7 @@
 - **ARM64 Linux 主机与 Android NDK 架构错配**：Google 官方 Android NDK / `aapt2` 仅提供 `linux/x86_64`（不含 `linux/aarch64`）。ARM64 Linux 主机仅做 Rust 原生编译测试与 Python 门禁检查，Android NDK 交叉编译与 APK 打包统一交给 GitHub Actions（`ubuntu-latest`）或本地开发机。
 - **`cargo-ndk` 3.5+/4.x 必须在具体 `cdylib` crate 目录运行**：在虚拟 Workspace 根目录运行 `cargo ndk` 会直接报错；必须在 `core/crates/emby-core` 目录配合 `--platform 28` 执行，且单 ABI 调试时应同时向 Gradle 传 `-Pframa.abis=<abi>` 防止打入缺少 `libemby_core.so` 的其他 ABI。
 - **索尼国行 BRAVIA ADB 远控与自带九宫格输入法（`SIMEService`）陷阱**：索尼国行电视软键盘不响应 `adb shell input tap` 触控坐标，仅响应 `KEYCODE_DPAD_*`；且每次弹出均重置为中文九宫格拼音模式，直接执行 `adb shell input text` 输入 IP/端口时数字会被拼音候选栏劫持（只留下标点）。ADB 自动化输入数字前须先按 D-pad 切至 `123` 数字模式（或省略 `http://` 直接输入 `host:port` 由核心自动补齐）；另退回索尼原生桌面（`com.sony.dtv.tvx`）时受 `FLAG_SECURE` 限制 `screencap` 输出 0 字节，无人值守远控前仍须严格静音并在收尾 `KEYCODE_SLEEP` 息屏。
+- **AGP 8 生成资产任务隐式依赖与 Build-Tools 37 `apksigner` 输出格式变更**：自定义任务向 APK 注入生成 `assets/` 时严禁裸挂 `sourceSets["main"].assets.srcDir(...)` + 仅依赖 `merge*Assets`（Release 阶段 `:android-tv:generateReleaseLintVitalReportModel` 会报 Gradle 8 `WorkValidationException`），必须通过 `androidComponents.onVariants { it.sources.assets?.addGeneratedSourceDirectory(...) }` 注册；此外 Android SDK Build-Tools 37.0.0 将 `apksigner verify --print-certs` 前缀由 `Signer #1 certificate SHA-256 digest:` 改为 `V2/V3.0 Signer: certificate SHA-256 digest:`，CI 校验须匹配通用 `certificate SHA-256 digest:`（排除 `Source Stamp Signer`）并逐条核验全部签名者指纹，且在 `set -euo pipefail` 下严禁使用 `unzip | grep -q` 或 `head` 等提前断管命令防 SIGPIPE 141。
 
 ---
 
