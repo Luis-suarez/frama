@@ -293,7 +293,7 @@ fun FramaApp(
     videoViewport: VideoViewportSlot,
     appUpdater: AppUpdater = NoOpAppUpdater,
     deviceCapabilities: DeviceCapabilitySnapshot = DeviceCapabilitySnapshot(),
-    appVersion: String = "0.1.0",
+    appVersion: String = "0.1.1",
     backPressEvents: SharedFlow<Unit> = remember { MutableSharedFlow() },
     hostLifecycleEvents: SharedFlow<HostLifecycleEvent> = remember { MutableSharedFlow() },
     onActiveServerChanged: suspend () -> Unit = {},

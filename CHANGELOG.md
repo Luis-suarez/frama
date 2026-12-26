@@ -4,6 +4,21 @@ All notable changes to **Frama 帧影** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-26
+
+### Added
+- **Automatic Startup Update Prompt & Top-Bar Badge**:
+  - Silently checks for new releases 4 seconds after Home loads (12-hour success cooldown, never blocks cold start, never interrupts playback, and stays silent offline).
+  - Lights up a subtle gold dot on the top-bar **设置** tab when an update is available, and displays a focus-locked obsidian prompt (`立即更新 / 稍后提醒 / 忽略此版本`, with top-priority `BACK` interception) on first discovery of each new version.
+  - Added **启动时自动检查更新** toggle in Settings → **离线与关于** (enabled by default).
+- **Official Tokyo OTA Mirror with Automatic GitHub Failover**:
+  - Defaults to the official OCI Tokyo static manifest (inline per-APK `sha256` in a single request, zero GitHub API rate-limiting) with seamless fallback to GitHub Releases whenever the mirror is unreachable or incomplete.
+  - Added automated release mirror sync workflow (`.github/workflows/publish-ota-mirror.yml`) triggered strictly on published non-prerelease GitHub Releases, independently re-verifying SHA-256 and signing certificate fingerprints before atomically updating `latest.json`.
+
+### Fixed
+- Registered bundled `LICENSE` and `THIRD_PARTY_NOTICES.md` APK assets via the AGP 8 Variant API (`addGeneratedSourceDirectory`) to eliminate Gradle 8 implicit-dependency errors on Release `lintVital` tasks.
+- Updated release signing verification to support Android SDK Build-Tools 37+ `apksigner` certificate digest labels while validating every signer certificate against the pinned release fingerprint.
+
 ## [0.1.0] - 2026-12-26 (Public Preview)
 
 ### Added
