@@ -1,0 +1,141 @@
+{
+  "public_info": {
+    "Id": "emby-cuvee-srv-01",
+    "ServerName": "Cuvee Cinema",
+    "Version": "4.8.10.0",
+    "IsCuveeServer": true
+  },
+  "auth": {
+    "User": {
+      "Id": "emby-user-01",
+      "Name": "viewer_emby"
+    },
+    "AccessToken": "CONFORMANCE_SENTINEL_TOKEN_EMBY_111",
+    "ServerId": "emby-cuvee-srv-01"
+  },
+  "views": {
+    "Items": [
+      {
+        "Id": "lib-movies",
+        "Name": "4K 电影",
+        "Type": "CollectionFolder",
+        "CollectionType": "movies",
+        "ImageTags": { "Primary": "lib-tag-1" }
+      }
+    ],
+    "TotalRecordCount": 1
+  },
+  "resume": {
+    "Items": [
+      {
+        "Id": "mov-cuvee-1",
+        "Name": "沙丘 2",
+        "Type": "Movie",
+        "ProductionYear": 2024,
+        "Genres": null,
+        "ImageTags": { "Primary": "poster-dune2" },
+        "RunTimeTicks": 99600000000,
+        "UserData": {
+          "PlaybackPositionTicks": 12000000000,
+          "PlayedPercentage": 12.0,
+          "Played": false,
+          "IsFavorite": true
+        }
+      }
+    ],
+    "TotalRecordCount": 1
+  },
+  "favorites": {
+    "Items": [],
+    "TotalRecordCount": 0
+  },
+  "latest_wrapped_missing_ratings": {
+    "Items": [
+      {
+        "Id": "mov-cuvee-1",
+        "Name": "沙丘 2",
+        "Type": "Movie",
+        "ProductionYear": 2024,
+        "Genres": null,
+        "ImageTags": []
+      }
+    ]
+  },
+  "items_with_ratings": {
+    "Items": [
+      {
+        "Id": "mov-cuvee-1",
+        "Name": "沙丘 2",
+        "Type": "Movie",
+        "ProductionYear": 2024,
+        "CommunityRating": 8.6,
+        "Genres": null,
+        "ImageTags": { "Primary": "poster-dune2" },
+        "RunTimeTicks": 99600000000,
+        "UserData": {
+          "PlaybackPositionTicks": 12000000000,
+          "PlayedPercentage": 12.0,
+          "Played": false,
+          "IsFavorite": true
+        }
+      }
+    ],
+    "TotalRecordCount": 1
+  },
+  "detail": {
+    "Id": "mov-cuvee-1",
+    "Name": "沙丘 2",
+    "Type": "Movie",
+    "Overview": "Cuvee non-standard JSON conformance sample.",
+    "ProductionYear": 2024,
+    "CommunityRating": 8.6,
+    "Genres": null,
+    "ImageTags": { "Primary": "poster-dune2" },
+    "BackdropImageTags": ["bg-dune2"],
+    "RunTimeTicks": 99600000000,
+    "UserData": {
+      "PlaybackPositionTicks": 12000000000,
+      "PlayedPercentage": 12.0,
+      "Played": false,
+      "IsFavorite": true
+    },
+    "MediaSources": [
+      {
+        "Id": "src-cuvee-4k",
+        "Name": "Dune.Part.Two.2160p.DV.mkv",
+        "Container": "mkv",
+        "Size": 32212254720,
+        "Bitrate": 38000000,
+        "RunTimeTicks": 99600000000,
+        "SupportsDirectPlay": true,
+        "SupportsDirectStream": true,
+        "MediaStreams": [
+          { "Index": 0, "Type": "Video", "Codec": "hevc", "Width": 3840, "Height": 1608, "VideoRange": "HDR", "VideoRangeType": "DOVI" },
+          { "Index": 1, "Type": "Audio", "Codec": "truehd", "Language": "eng", "Channels": 8, "IsDefault": true },
+          { "Index": 2, "Type": "Subtitle", "Codec": "ass", "Language": "chi", "IsExternal": true, "DeliveryUrl": "/Videos/mov-cuvee-1/src-cuvee-4k/Subtitles/2/Stream.ass?api_key=CONFORMANCE_SENTINEL_TOKEN_EMBY_111" }
+        ]
+      }
+    ]
+  },
+  "playback_info": {
+    "PlaySessionId": "emby-ps-001",
+    "MediaSources": [
+      {
+        "Id": "src-cuvee-4k",
+        "Name": "Dune.Part.Two.2160p.DV.mkv",
+        "Container": "mkv",
+        "Size": 32212254720,
+        "Bitrate": 38000000,
+        "RunTimeTicks": 99600000000,
+        "SupportsDirectPlay": true,
+        "SupportsDirectStream": true,
+        "DirectStreamUrl": "/Videos/mov-cuvee-1/stream.mkv?Static=true&MediaSourceId=src-cuvee-4k&api_key=CONFORMANCE_SENTINEL_TOKEN_EMBY_111",
+        "MediaStreams": [
+          { "Index": 0, "Type": "Video", "Codec": "hevc", "Width": 3840, "Height": 1608, "VideoRange": "HDR", "VideoRangeType": "DOVI" },
+          { "Index": 1, "Type": "Audio", "Codec": "truehd", "Language": "eng", "Channels": 8, "IsDefault": true },
+          { "Index": 2, "Type": "Subtitle", "Codec": "ass", "Language": "chi", "IsExternal": true, "DeliveryUrl": "/Videos/mov-cuvee-1/src-cuvee-4k/Subtitles/2/Stream.ass?api_key=CONFORMANCE_SENTINEL_TOKEN_EMBY_111" }
+        ]
+      }
+    ]
+  }
+}

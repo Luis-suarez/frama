@@ -1,0 +1,25 @@
+name: Feature Request
+description: Suggest an improvement or capability for Frama
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: Describe the big-screen viewing scenario or limitation you are trying to solve.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: How should this work with TV D-pad remote control and across supported media servers?
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context (Optional)
+      placeholder: Target TV hardware, media server type, or reference UX

@@ -1,0 +1,124 @@
+{
+  "identity": {
+    "MediaContainer": {
+      "machineIdentifier": "plex-machine-conformance-01",
+      "friendlyName": "LivingRoom Plex",
+      "version": "1.41.3.9314"
+    }
+  },
+  "sections": {
+    "MediaContainer": {
+      "Directory": [
+        {
+          "key": "1",
+          "title": "Plex 4K 电影",
+          "type": "movie",
+          "thumb": "/library/sections/1/thumb"
+        }
+      ]
+    }
+  },
+  "continue_watching": {
+    "MediaContainer": {
+      "Metadata": []
+    }
+  },
+  "section_recent": {
+    "MediaContainer": {
+      "Metadata": [
+        {
+          "ratingKey": "9100",
+          "title": "银翼杀手 2049",
+          "type": "movie",
+          "year": 2017,
+          "audienceRating": 8.5,
+          "thumb": "/library/metadata/9100/thumb/1?X-Plex-Token=CONFORMANCE_SENTINEL_TOKEN_PLEX_333",
+          "duration": 9840000
+        }
+      ]
+    }
+  },
+  "section_all": {
+    "MediaContainer": {
+      "totalSize": 1,
+      "Metadata": [
+        {
+          "ratingKey": "9100",
+          "title": "银翼杀手 2049",
+          "type": "movie",
+          "year": 2017,
+          "audienceRating": 8.5,
+          "thumb": "/library/metadata/9100/thumb/1?X-Plex-Token=CONFORMANCE_SENTINEL_TOKEN_PLEX_333",
+          "duration": 9840000
+        }
+      ]
+    }
+  },
+  "metadata": {
+    "MediaContainer": {
+      "Metadata": [
+        {
+          "ratingKey": "9100",
+          "title": "银翼杀手 2049",
+          "type": "movie",
+          "summary": "Plex multi-part & zero-token-in-URL conformance sample.",
+          "year": 2017,
+          "audienceRating": 8.5,
+          "thumb": "/photo/:/transcode?url=%2Flibrary%2Fmetadata%2F9100%2Fthumb%2F1%3FX-Plex-Token%3DCONFORMANCE_SENTINEL_TOKEN_PLEX_333%26t%3D1",
+          "duration": 9840000,
+          "viewOffset": 60000,
+          "Genre": [{ "tag": "Sci-Fi" }],
+          "Media": [
+            {
+              "id": 701,
+              "container": "mkv",
+              "bitrate": 45000,
+              "videoResolution": "4k",
+              "videoCodec": "hevc",
+              "Part": [
+                {
+                  "id": 801,
+                  "key": "/library/parts/801/part1.mkv",
+                  "size": 21000000000,
+                  "Stream": [
+                    { "id": 1, "streamType": 1, "codec": "hevc", "width": 3840, "height": 1608, "DOVIPresent": true },
+                    { "id": 2, "streamType": 2, "codec": "truehd", "languageCode": "eng", "channels": 8, "default": true },
+                    { "id": 3, "streamType": 3, "codec": "srt", "languageCode": "chi", "key": "/library/streams/3?X-Plex-Token=CONFORMANCE_SENTINEL_TOKEN_PLEX_333" }
+                  ]
+                },
+                {
+                  "id": 802,
+                  "key": "/library/parts/802/part2.mkv",
+                  "size": 19500000000,
+                  "Stream": [
+                    { "id": 4, "streamType": 1, "codec": "hevc", "width": 3840, "height": 1608 },
+                    { "id": 5, "streamType": 2, "codec": "eac3", "languageCode": "chi", "channels": 6, "default": true }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "search": {
+    "MediaContainer": {
+      "Hub": [
+        {
+          "Metadata": [
+            {
+              "ratingKey": "9100",
+              "title": "银翼杀手 2049",
+              "type": "movie",
+              "year": 2017,
+              "audienceRating": 8.5,
+              "thumb": "/library/metadata/9100/thumb/1?X-Plex-Token=CONFORMANCE_SENTINEL_TOKEN_PLEX_333",
+              "duration": 9840000
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

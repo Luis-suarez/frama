@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="1024"
+    android:viewportHeight="1024">
+    <!-- Deep obsidian matte cinema background -->
+    <path android:pathData="M0,0h1024v1024h-1024z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endColor="#121112"
+                android:endX="1024"
+                android:endY="1024"
+                android:startColor="#1E1D1E"
+                android:startX="0"
+                android:startY="0"
+                android:type="linear" />
+        </aapt:attr>
+    </path>
+    <!-- Warm cinema radial ambient glow matching frama-concept-c.svg -->
+    <path android:pathData="M0,0h1024v1024h-1024z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerColor="#14D9264E"
+                android:centerX="542"
+                android:centerY="512"
+                android:endColor="#00121112"
+                android:gradientRadius="470"
+                android:startColor="#30FF6B2B"
+                android:type="radial" />
+        </aapt:attr>
+    </path>
+</vector>

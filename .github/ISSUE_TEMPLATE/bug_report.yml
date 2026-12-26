@@ -1,0 +1,67 @@
+name: Bug Report
+description: Report a playback, UI focus, or media server compatibility issue
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Privacy Warning**: NEVER paste Emby / Jellyfin / Plex / fnOS tokens, passwords, `api_key=`, `X-Emby-Token`, `X-Plex-Token`, `authx` headers, or private server credentials into screenshots or logs.
+
+  - type: input
+    id: app_version
+    attributes:
+      label: Frama Version & APK ABI
+      placeholder: e.g. v0.1.0 (armeabi-v7a / arm64-v8a / universal)
+    validations:
+      required: true
+
+  - type: input
+    id: device
+    attributes:
+      label: TV / Device Model & Android Version
+      placeholder: e.g. Sony 75X9500H (Android 10) / TCL 85T7K (Android 11) / Shield TV
+    validations:
+      required: true
+
+  - type: dropdown
+    id: server_kind
+    attributes:
+      label: Media Server Type
+      options:
+        - Emby
+        - Jellyfin
+        - Plex
+        - fnOS (飞牛影视)
+        - Multiple / Not server-specific
+    validations:
+      required: true
+
+  - type: input
+    id: server_version
+    attributes:
+      label: Media Server Version & Network Setup
+      placeholder: e.g. Emby 4.8.x, direct / reverse proxy / per-account HTTP proxy
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce & Expected vs Actual Behavior
+      placeholder: |
+        1. Open ...
+        2. Press ...
+        Expected: ...
+        Actual: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: media_spec
+    attributes:
+      label: Media / Subtitle Specs (if playback related)
+      placeholder: e.g. 4K DV HEVC MKV, TrueHD 7.1, embedded ASS / PGS / external SRT
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Logs or Screenshots (Optional)
+      description: Confirm all tokens, passwords, and private domains have been removed.

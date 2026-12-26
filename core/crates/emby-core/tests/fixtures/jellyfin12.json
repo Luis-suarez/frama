@@ -1,0 +1,116 @@
+{
+  "public_info": {
+    "Id": "jf12-srv-01",
+    "ServerName": "Jellyfin Twelve Lab",
+    "Version": "10.12.0"
+  },
+  "auth": {
+    "User": {
+      "Id": "jf12-user-01",
+      "Name": "viewer_jf"
+    },
+    "AccessToken": "CONFORMANCE_SENTINEL_TOKEN_JF12_222",
+    "ServerId": "jf12-srv-01"
+  },
+  "views": {
+    "Items": [
+      {
+        "Id": "jf-lib-movies",
+        "Name": "Jellyfin 电影",
+        "Type": "CollectionFolder",
+        "CollectionType": "movies",
+        "ImageTags": { "Primary": "jf-lib-tag" }
+      }
+    ],
+    "TotalRecordCount": 1
+  },
+  "resume": {
+    "Items": [],
+    "TotalRecordCount": 0
+  },
+  "favorites": {
+    "Items": [],
+    "TotalRecordCount": 0
+  },
+  "latest": [
+    {
+      "Id": "jf-mov-1",
+      "Name": "星际穿越",
+      "Type": "Movie",
+      "ProductionYear": 2014,
+      "CommunityRating": 9.4,
+      "ImageTags": { "Primary": "poster-interstellar" },
+      "RunTimeTicks": 101400000000
+    }
+  ],
+  "items": {
+    "Items": [
+      {
+        "Id": "jf-mov-1",
+        "Name": "星际穿越",
+        "Type": "Movie",
+        "ProductionYear": 2014,
+        "CommunityRating": 9.4,
+        "ImageTags": { "Primary": "poster-interstellar" },
+        "RunTimeTicks": 101400000000
+      }
+    ],
+    "TotalRecordCount": 1
+  },
+  "detail": {
+    "Id": "jf-mov-1",
+    "Name": "星际穿越",
+    "Type": "Movie",
+    "Overview": "Jellyfin 12 modern Authorization header conformance sample.",
+    "ProductionYear": 2014,
+    "CommunityRating": 9.4,
+    "Genres": ["Sci-Fi", "Drama"],
+    "ImageTags": { "Primary": "poster-interstellar" },
+    "BackdropImageTags": ["bg-interstellar"],
+    "RunTimeTicks": 101400000000,
+    "UserData": {
+      "PlaybackPositionTicks": 6000000000,
+      "PlayedPercentage": 5.9,
+      "Played": false,
+      "IsFavorite": false
+    },
+    "MediaSources": [
+      {
+        "Id": "jf-src-1",
+        "Name": "Interstellar.2160p.HDR10.mkv",
+        "Container": "mkv",
+        "Size": 42949672960,
+        "Bitrate": 46000000,
+        "RunTimeTicks": 101400000000,
+        "SupportsDirectPlay": true,
+        "SupportsDirectStream": true,
+        "MediaStreams": [
+          { "Index": 0, "Type": "Video", "Codec": "hevc", "Width": 3840, "Height": 2160, "VideoRange": "HDR", "VideoRangeType": "HDR10" },
+          { "Index": 1, "Type": "Audio", "Codec": "dts", "Language": "eng", "Channels": 6, "IsDefault": true },
+          { "Index": 2, "Type": "Subtitle", "Codec": "srt", "Language": "chi", "IsExternal": true, "DeliveryUrl": "/Videos/jf-mov-1/jf-src-1/Subtitles/2/Stream.srt?api_key=CONFORMANCE_SENTINEL_TOKEN_JF12_222" }
+        ]
+      }
+    ]
+  },
+  "playback_info": {
+    "PlaySessionId": "jf12-ps-001",
+    "MediaSources": [
+      {
+        "Id": "jf-src-1",
+        "Name": "Interstellar.2160p.HDR10.mkv",
+        "Container": "mkv",
+        "Size": 42949672960,
+        "Bitrate": 46000000,
+        "RunTimeTicks": 101400000000,
+        "SupportsDirectPlay": true,
+        "SupportsDirectStream": true,
+        "DirectStreamUrl": "/Videos/jf-mov-1/stream.mkv?Static=true&MediaSourceId=jf-src-1&api_key=CONFORMANCE_SENTINEL_TOKEN_JF12_222",
+        "MediaStreams": [
+          { "Index": 0, "Type": "Video", "Codec": "hevc", "Width": 3840, "Height": 2160, "VideoRange": "HDR", "VideoRangeType": "HDR10" },
+          { "Index": 1, "Type": "Audio", "Codec": "dts", "Language": "eng", "Channels": 6, "IsDefault": true },
+          { "Index": 2, "Type": "Subtitle", "Codec": "srt", "Language": "chi", "IsExternal": true, "DeliveryUrl": "/Videos/jf-mov-1/jf-src-1/Subtitles/2/Stream.srt?api_key=CONFORMANCE_SENTINEL_TOKEN_JF12_222" }
+        ]
+      }
+    ]
+  }
+}

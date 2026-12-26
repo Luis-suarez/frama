@@ -1,0 +1,16 @@
+[package]
+name = "frama-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+bytes = "1"
+emby-api = { path = "../emby-api" }
+futures-core = "0.3"
+rand.workspace = true
+reqwest.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true

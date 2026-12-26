@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <!-- Deep obsidian gradient canvas -->
+    <path android:pathData="M0,0h320v180h-320z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endColor="#100F10"
+                android:endX="320"
+                android:endY="180"
+                android:startColor="#222022"
+                android:startX="0"
+                android:startY="0"
+                android:type="linear" />
+        </aapt:attr>
+    </path>
+    <!-- Subtle warm tangerine spotlight behind the Frama emblem -->
+    <path android:pathData="M0,0h320v180h-320z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerColor="#18D9264E"
+                android:centerX="106"
+                android:centerY="90"
+                android:endColor="#00100F10"
+                android:gradientRadius="128"
+                android:startColor="#38FF6B2B"
+                android:type="radial" />
+        </aapt:attr>
+    </path>
+    <!-- Cinema frame outer subtle accent border -->
+    <path
+        android:pathData="M10,10h300v160h-300z"
+        android:strokeAlpha="0.22"
+        android:strokeColor="#FFD166"
+        android:strokeWidth="1.2" />
+    <!-- Frama concept-c seamless cinema ribbon emblem on left-center -->
+    <group
+        android:scaleX="0.125"
+        android:scaleY="0.125"
+        android:translateX="36"
+        android:translateY="26">
+        <path
+            android:pathData="M 260,755 L 260,308 A 68,68 0 0,1 328,240 L 444,240 Q 496,240 536,273.2 L 777.8,473.7 Q 824,512 777.8,550.3 L 554.5,735.5 Q 496,784 496,708 L 496,558 Q 496,512 450,512 L 416,512"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="112">
+            <aapt:attr name="android:strokeColor">
+                <gradient
+                    android:centerColor="#FF6B35"
+                    android:endColor="#B91C4A"
+                    android:endX="860"
+                    android:endY="880"
+                    android:startColor="#FFD166"
+                    android:startX="164"
+                    android:startY="143"
+                    android:type="linear" />
+            </aapt:attr>
+        </path>
+    </group>
+    <!-- Crisp geometric FRAMA wordmark vectors (100% font-independent on any Android TV firmware) -->
+    <!-- F -->
+    <path
+        android:pathData="M152,104 L152,68 L171,68 M152,85 L168,85"
+        android:strokeColor="#F5F3F0"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.8" />
+    <!-- R -->
+    <path
+        android:pathData="M180,104 L180,68 L194,68 C200,68 202,72 202,77 C202,82 200,86 194,86 L180,86 M192,86 L202,104"
+        android:strokeColor="#F5F3F0"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.8" />
+    <!-- A -->
+    <path
+        android:pathData="M210,104 L221,68 L232,104 M214,93 L228,93"
+        android:strokeColor="#F5F3F0"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.8" />
+    <!-- M -->
+    <path
+        android:pathData="M241,104 L241,68 L252,88 L263,68 L263,104"
+        android:strokeColor="#F5F3F0"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.8" />
+    <!-- A -->
+    <path
+        android:pathData="M272,104 L283,68 L294,104 M276,93 L290,93"
+        android:strokeColor="#F5F3F0"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.8" />
+    <!-- Warm tangerine cinema accent bar below wordmark -->
+    <path
+        android:pathData="M152,117 L294,117"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.5">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:endColor="#B91C4A"
+                android:endX="294"
+                android:endY="117"
+                android:startColor="#FFD166"
+                android:startX="152"
+                android:startY="117"
+                android:type="linear" />
+        </aapt:attr>
+    </path>
+</vector>

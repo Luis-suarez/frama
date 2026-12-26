@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<meta name="color-scheme" content="dark" />
+<title>Frama 帧影 · 扫码配服</title>
+<style>
+:root{
+  --bg:#070709;
+  --surface:#111116;
+  --elevated:#1A1A22;
+  --hairline:rgba(255,255,255,0.12);
+  --hairline-soft:rgba(255,255,255,0.08);
+  --text:#F4F4F8;
+  --sub:#A1A1B0;
+  --muted:#727282;
+  --gold:#F5C542;
+  --emby:#52B54B;
+  --jellyfin:#A47DFB;
+  --plex:#F0AD14;
+  --fnos:#5CA4FF;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
+body{
+  margin:0;
+  min-height:100vh;
+  background:radial-gradient(ellipse at top,#18141A 0%,var(--bg) 55%);
+  color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",sans-serif;
+  padding:20px 16px 36px;
+}
+.shell{max-width:440px;margin:0 auto;}
+.brand{display:flex;align-items:center;gap:12px;margin-bottom:18px;}
+.brand-mark{
+  width:38px;height:38px;border-radius:11px;
+  background:linear-gradient(135deg,#F5C542,#FF8C32,#FF4B3E,#B91C4A);
+  display:flex;align-items:center;justify-content:center;
+  font-weight:800;font-size:18px;color:#08080A;letter-spacing:-0.04em;
+  flex-shrink:0;
+}
+.brand h1{margin:0;font-size:20px;line-height:1.25;letter-spacing:-0.02em;}
+.brand p{margin:2px 0 0;color:var(--sub);font-size:13px;}
+.card{
+  background:var(--surface);
+  border:1px solid var(--hairline);
+  border-radius:18px;
+  padding:18px 16px 20px;
+}
+.section-label{font-size:13px;font-weight:600;color:var(--sub);margin:0 0 10px;}
+.kind-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-bottom:16px;}
+.kind-btn{
+  appearance:none;border:1px solid var(--hairline-soft);background:var(--elevated);
+  color:var(--text);border-radius:12px;padding:10px 12px;text-align:left;
+  cursor:pointer;display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600;
+  transition:border-color .15s,background .15s;
+}
+.kind-dot{width:9px;height:9px;border-radius:50%;flex-shrink:0;}
+.kind-btn[data-kind="emby"] .kind-dot{background:var(--emby);}
+.kind-btn[data-kind="jellyfin"] .kind-dot{background:var(--jellyfin);}
+.kind-btn[data-kind="plex"] .kind-dot{background:var(--plex);}
+.kind-btn[data-kind="fnos"] .kind-dot{background:var(--fnos);}
+.kind-btn.active{background:#FFFFFF;color:#08080A;border-color:#FFFFFF;}
+.field{display:block;margin-top:12px;}
+.field-label{display:block;font-size:13px;color:var(--sub);margin-bottom:6px;font-weight:500;}
+input{
+  width:100%;padding:12px 13px;border-radius:11px;
+  border:1px solid var(--hairline);background:var(--elevated);
+  color:var(--text);font-size:15px;outline:none;
+}
+input:focus{border-color:#FFFFFF;background:#20202B;}
+input::placeholder{color:var(--muted);}
+details.adv{
+  margin-top:14px;border:1px solid var(--hairline-soft);
+  border-radius:12px;background:rgba(255,255,255,0.02);padding:10px 12px;
+}
+details.adv summary{
+  cursor:pointer;font-size:13px;font-weight:600;color:var(--sub);list-style:none;
+  display:flex;justify-content:space-between;align-items:center;
+}
+details.adv summary::-webkit-details-marker{display:none;}
+details.adv summary span.hint{font-size:12px;color:var(--muted);font-weight:400;}
+.submit-btn{
+  margin-top:18px;width:100%;padding:13px 16px;border:none;border-radius:999px;
+  background:#FFFFFF;color:#08080A;font-weight:700;font-size:15px;cursor:pointer;
+}
+.submit-btn:active{opacity:0.88;}
+.foot{margin-top:14px;text-align:center;font-size:12px;color:var(--muted);line-height:1.5;}
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="brand">
+    <div class="brand-mark">F</div>
+    <div>
+      <h1>Frama 帧影 · 扫码配服</h1>
+      <p>局域网一次性加密传输至电视端</p>
+    </div>
+  </div>
+  <form class="card" method="post" action="/pair/__PAIR_TOKEN__" id="pairForm">
+    <input type="hidden" name="server_kind" id="server_kind" value="emby" />
+    <p class="section-label">选择影视服务器类型</p>
+    <div class="kind-grid" role="radiogroup" aria-label="服务器类型">
+      <button type="button" class="kind-btn active" data-kind="emby" onclick="selectKind('emby')"><span class="kind-dot"></span>Emby</button>
+      <button type="button" class="kind-btn" data-kind="jellyfin" onclick="selectKind('jellyfin')"><span class="kind-dot"></span>Jellyfin</button>
+      <button type="button" class="kind-btn" data-kind="plex" onclick="selectKind('plex')"><span class="kind-dot"></span>Plex</button>
+      <button type="button" class="kind-btn" data-kind="fnos" onclick="selectKind('fnos')"><span class="kind-dot"></span>飞牛影视</button>
+    </div>
+
+    <label class="field">
+      <span class="field-label">服务器地址（含协议与端口）</span>
+      <input name="server_url" id="url" type="url" inputmode="url" autocomplete="url" placeholder="https://emby.example.com:443" required />
+    </label>
+
+    <label class="field">
+      <span class="field-label" id="user_label">用户名</span>
+      <input name="username" id="user" autocomplete="username" placeholder="Emby 用户名" />
+    </label>
+
+    <label class="field">
+      <span class="field-label" id="pass_label">密码</span>
+      <input name="password" id="pass" type="password" autocomplete="current-password" placeholder="输入密码" />
+    </label>
+
+    <details class="adv">
+      <summary>高级选项<span class="hint">备注名 · 专属 HTTP 代理</span></summary>
+      <label class="field">
+        <span class="field-label">显示名称（选填）</span>
+        <input name="display_name" placeholder="例如：客厅主力服" />
+      </label>
+      <label class="field">
+        <span class="field-label">专属 HTTP 代理（选填，留空直连）</span>
+        <input name="proxy_url" placeholder="如 192.168.1.10:7890（仅无密码 HTTP 代理）" />
+      </label>
+    </details>
+
+    <button class="submit-btn" type="submit" id="submitBtn">发送到电视并登录</button>
+  </form>
+  <p class="foot">提交后本次配对链接自动失效，凭据仅存于电视端加密存储中。</p>
+</div>
+<script>
+function selectKind(k) {
+  document.getElementById('server_kind').value = k;
+  var btns = document.querySelectorAll('.kind-btn');
+  for (var i = 0; i < btns.length; i++) {
+    btns[i].classList.toggle('active', btns[i].getAttribute('data-kind') === k);
+  }
+  var url = document.getElementById('url');
+  var ul = document.getElementById('user_label');
+  var pl = document.getElementById('pass_label');
+  var u = document.getElementById('user');
+  var p = document.getElementById('pass');
+  if (k === 'plex') {
+    url.placeholder = 'http://192.168.1.10:32400';
+    ul.textContent = '用户名（选填）';
+    u.placeholder = '可选备注用户名';
+    pl.textContent = 'X-Plex-Token（必填）';
+    p.type = 'text';
+    p.placeholder = '粘贴 X-Plex-Token';
+  } else if (k === 'fnos') {
+    url.placeholder = 'http://192.168.1.10:5666';
+    ul.textContent = '飞牛账号';
+    u.placeholder = '飞牛 NAS 用户名';
+    pl.textContent = '密码';
+    p.type = 'password';
+    p.placeholder = '飞牛账号密码';
+  } else if (k === 'jellyfin') {
+    url.placeholder = 'http://192.168.1.10:8096';
+    ul.textContent = '用户名';
+    u.placeholder = 'Jellyfin 用户名';
+    pl.textContent = '密码';
+    p.type = 'password';
+    p.placeholder = '输入密码';
+  } else {
+    url.placeholder = 'https://emby.example.com:443';
+    ul.textContent = '用户名';
+    u.placeholder = 'Emby 用户名';
+    pl.textContent = '密码';
+    p.type = 'password';
+    p.placeholder = '输入密码';
+  }
+}
+document.getElementById('pairForm').addEventListener('submit', function() {
+  var btn = document.getElementById('submitBtn');
+  btn.disabled = true;
+  btn.textContent = '正在发送至电视…';
+});
+</script>
+</body>
+</html>

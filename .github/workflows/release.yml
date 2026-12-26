@@ -1,0 +1,228 @@
+name: Frama Android TV Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-unsigned:
+    name: Verify & Build Unsigned 3-ABI + Split APKs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify release tag matches Android versionName and Rust workspace version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          GRADLE_VER="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' android-tv/build.gradle.kts | head -n 1)"
+          RUST_VER="$(sed -nE 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' core/Cargo.toml | head -n 1)"
+          echo "Tag=${TAG_VER} Gradle=${GRADLE_VER} Rust=${RUST_VER}"
+          test -n "${GRADLE_VER}"
+          test -n "${RUST_VER}"
+          if [ "${TAG_VER}" != "${GRADLE_VER}" ] || [ "${TAG_VER}" != "${RUST_VER}" ]; then
+            echo "::error::Version mismatch: tag '${TAG_VER}', android-tv versionName '${GRADLE_VER}', core/Cargo.toml '${RUST_VER}'"
+            exit 1
+          fi
+
+      - name: Setup Rust + Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: armv7-linux-androideabi,aarch64-linux-android,x86_64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Cache Rust cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+
+      - name: Run full CI gate
+        run: make ci
+
+      - name: Build 3-ABI Rust .so & generate UniFFI Kotlin bindings
+        run: ./core/scripts/build-android.sh
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests & build Unsigned R8 Universal + Split-ABI APKs (no signing secrets in build job)
+        run: |
+          ./gradlew :shared-domain:jvmTest :shared-state:jvmTest :shared-ui:testDebugUnitTest :android-tv:assembleRelease \
+            -Dframa.requireNativeJnaTest=true \
+            -Pframa.splitAbis=true \
+            -Pframa.unsignedRelease=true \
+            --stacktrace
+
+      - name: Verify Universal + Split-ABI unsigned APKs and native libraries
+        run: |
+          set -euo pipefail
+          mkdir -p unsigned-dist
+          for variant in universal armeabi-v7a arm64-v8a x86_64; do
+            apk="android-tv/build/outputs/apk/release/android-tv-${variant}-release-unsigned.apk"
+            test -f "${apk}"
+            cp "${apk}" unsigned-dist/
+          done
+
+          UNIV="unsigned-dist/android-tv-universal-release-unsigned.apk"
+          for abi in armeabi-v7a arm64-v8a x86_64; do
+            SPLIT="unsigned-dist/android-tv-${abi}-release-unsigned.apk"
+            for so in libemby_core.so libffmpegJNI.so libjnidispatch.so libass.so; do
+              unzip -Z1 "${UNIV}" | grep -Fx "lib/${abi}/${so}" >/dev/null
+              unzip -Z1 "${SPLIT}" | grep -Fx "lib/${abi}/${so}" >/dev/null
+            done
+          done
+          for variant in universal armeabi-v7a arm64-v8a x86_64; do
+            apk="unsigned-dist/android-tv-${variant}-release-unsigned.apk"
+            unzip -Z1 "${apk}" | grep -Fx "assets/licenses/LICENSE" >/dev/null
+            unzip -Z1 "${apk}" | grep -Fx "assets/licenses/THIRD_PARTY_NOTICES.md" >/dev/null
+          done
+          ls -lh unsigned-dist
+
+      - name: Upload unsigned release APKs to isolated signing job
+        uses: actions/upload-artifact@v4
+        with:
+          name: frama-unsigned-release-apks
+          path: unsigned-dist/android-tv-*-release-unsigned.apk
+          retention-days: 1
+
+  sign-and-verify:
+    name: Sign Tag Release APKs & Generate SHA256SUMS (Isolated)
+    needs: build-unsigned
+    # Restrict formal signing strictly to pushed v* release tags (workflow_dispatch runs unsigned build only).
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    # Tip: On the public repository, create a protected GitHub Environment `release-signing`
+    # restricted to `v*` tags and store the four signing secrets inside that environment.
+    steps:
+      - name: Download unsigned release APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: frama-unsigned-release-apks
+          path: unsigned-dist
+
+      - name: Sign, 16KB-align & verify APKs using official Android SDK Build-Tools
+        env:
+          FRAMA_KEYSTORE_BASE64: ${{ secrets.FRAMA_KEYSTORE_BASE64 }}
+          FRAMA_KEYSTORE_PASSWORD: ${{ secrets.FRAMA_KEYSTORE_PASSWORD }}
+          FRAMA_KEY_ALIAS: ${{ secrets.FRAMA_KEY_ALIAS }}
+          FRAMA_KEY_PASSWORD: ${{ secrets.FRAMA_KEY_PASSWORD }}
+          EXPECTED_CERT_SHA256: ${{ vars.FRAMA_EXPECTED_CERT_SHA256 || '662ffe90a4d744224741f6a4921b0698fbf6e822dfc65cd89756b8a23d2af4a2' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${FRAMA_KEYSTORE_BASE64}" ] || [ -z "${FRAMA_KEYSTORE_PASSWORD}" ] || [ -z "${FRAMA_KEY_ALIAS}" ] || [ -z "${FRAMA_KEY_PASSWORD}" ]; then
+            echo "::error::Tagged public release requires formal signing secrets (FRAMA_KEYSTORE_BASE64, FRAMA_KEYSTORE_PASSWORD, FRAMA_KEY_ALIAS, FRAMA_KEY_PASSWORD)."
+            exit 1
+          fi
+
+          # Prefer Build-Tools 35+ which supports 16 KB page alignment (`-P 16`).
+          BUILD_TOOLS_DIR="$(ls -d "${ANDROID_SDK_ROOT:-${ANDROID_HOME}}/build-tools/"* | sort -V | tail -n 1)"
+          ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+          KEYSTORE_FILE="${RUNNER_TEMP}/frama-release.jks"
+          trap 'rm -f "${KEYSTORE_FILE}"' EXIT
+
+          echo "${FRAMA_KEYSTORE_BASE64}" | base64 -d > "${KEYSTORE_FILE}"
+          chmod 600 "${KEYSTORE_FILE}"
+
+          EXPECTED_NORM="$(printf '%s' "${EXPECTED_CERT_SHA256}" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          mkdir -p release-dist
+          TAG="${GITHUB_REF_NAME}"
+
+          for unsigned_apk in unsigned-dist/android-tv-*-release-unsigned.apk; do
+            base="$(basename "${unsigned_apk}" -unsigned.apk)"
+            aligned="${RUNNER_TEMP}/${base}-aligned.apk"
+            out="release-dist/frama-${TAG}-${base#android-tv-}.apk"
+
+            "${ZIPALIGN}" -P 16 -f 4 "${unsigned_apk}" "${aligned}"
+            "${APKSIGNER}" sign \
+              --v4-signing-enabled false \
+              --ks "${KEYSTORE_FILE}" \
+              --ks-pass "env:FRAMA_KEYSTORE_PASSWORD" \
+              --ks-key-alias "${FRAMA_KEY_ALIAS}" \
+              --key-pass "env:FRAMA_KEY_PASSWORD" \
+              --out "${out}" \
+              "${aligned}"
+            rm -f "${aligned}"
+
+            # Verify 16 KB alignment & APK signature without echoing full subject DN into public logs.
+            "${ZIPALIGN}" -c -P 16 4 "${out}"
+            CERT_INFO="$("${APKSIGNER}" verify --print-certs "${out}")"
+            if printf '%s\n' "${CERT_INFO}" | grep -q "CN=Android Debug"; then
+              echo "::error::Refusing to publish debug-signed APK: ${out}"
+              exit 1
+            fi
+            ACTUAL_SHA256="$(printf '%s\n' "${CERT_INFO}" | sed -nE 's/.*Signer #1 certificate SHA-256 digest:[[:space:]]*([0-9a-fA-F]+).*/\1/p' | head -n 1 | tr '[:upper:]' '[:lower:]')"
+            echo "Verified ${out} signer SHA-256: ${ACTUAL_SHA256}"
+            if [ -z "${ACTUAL_SHA256}" ] || [ "${ACTUAL_SHA256}" != "${EXPECTED_NORM}" ]; then
+              echo "::error::Unexpected release certificate fingerprint for ${out}: got '${ACTUAL_SHA256}', expected '${EXPECTED_NORM}'"
+              exit 1
+            fi
+          done
+
+          (cd release-dist && sha256sum frama-*.apk > SHA256SUMS.txt)
+          cat release-dist/SHA256SUMS.txt
+          test "$(ls -1 release-dist/frama-*.apk | wc -l)" -eq 4
+
+      - name: Upload signed release bundle for publishing (strict allowlist)
+        uses: actions/upload-artifact@v4
+        with:
+          name: frama-signed-release-dist
+          path: |
+            release-dist/frama-*.apk
+            release-dist/SHA256SUMS.txt
+          retention-days: 1
+
+  publish-release:
+    name: Create Draft GitHub Release
+    needs: sign-and-verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download signed release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: frama-signed-release-dist
+          path: release-dist
+
+      - name: Verify SHA256SUMS before publishing
+        run: |
+          set -euo pipefail
+          cd release-dist
+          sha256sum -c SHA256SUMS.txt
+          test "$(ls -1 frama-*.apk | wc -l)" -eq 4
+          ls -lh
+
+      - name: Create Draft GitHub Release (publish manually after final TV spot-check)
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            > **License Notice**: Frama source code is licensed under **[MPL-2.0](https://github.com/Luis-suarez/frama/blob/${{ github.ref_name }}/LICENSE)**. Prebuilt Android TV APKs bundle `org.jellyfin.media3:media3-ffmpeg-decoder` (**GPL-3.0**) and `ass-media` / `libass-android` (statically linking **FriBidi LGPL-2.1**), and are therefore distributed under **MPL-2.0 §3.3 / GPL-3.0**. See **[THIRD_PARTY_NOTICES.md](https://github.com/Luis-suarez/frama/blob/${{ github.ref_name }}/THIRD_PARTY_NOTICES.md)** for pinned upstream source repositories and rebuild/relink instructions.
+            >
+            > **APK Selection Tip**: Most 64-bit Android TV SoCs run a 32-bit Android userland (`armeabi-v7a`). If unsure, install `universal` or check your TV ABI first.
+          files: |
+            release-dist/frama-*.apk
+            release-dist/SHA256SUMS.txt

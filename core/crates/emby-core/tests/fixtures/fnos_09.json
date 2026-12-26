@@ -1,0 +1,167 @@
+{
+  "version": {
+    "code": 0,
+    "data": {
+      "machine_id": "fnos-conformance-box-01",
+      "server_name": "客厅飞牛 NAS",
+      "version": "0.9.18"
+    }
+  },
+  "login_v2": {
+    "code": 0,
+    "data": {
+      "token": "CONFORMANCE_SENTINEL_TOKEN_FNOS_444",
+      "secret": "CONFORMANCE_SENTINEL_SECRET_FNOS_444"
+    }
+  },
+  "user_info": {
+    "code": 0,
+    "data": {
+      "guid": "fn-user-09",
+      "username": "viewer_fnos"
+    }
+  },
+  "server_info": {
+    "code": 0,
+    "data": {
+      "guid": "fnos-conformance-box-01",
+      "name": "客厅飞牛 NAS"
+    }
+  },
+  "libraries": {
+    "code": 0,
+    "data": [
+      {
+        "guid": "fn-lib-movies",
+        "name": "飞牛电影库",
+        "category": "movie",
+        "poster": "/v/api/v1/sys/img/lib-movies.webp"
+      }
+    ]
+  },
+  "continue_watching": {
+    "code": 0,
+    "data": []
+  },
+  "favorites": {
+    "code": 0,
+    "data": []
+  },
+  "item_list_with_leaked_episode": {
+    "code": 0,
+    "data": {
+      "total": 2,
+      "list": [
+        {
+          "guid": "fn-mov-09",
+          "title": "流浪地球 2",
+          "type": "Movie",
+          "release_date": "2023-01-22",
+          "vote_average": "8.3",
+          "poster": "/v/api/v1/sys/img/we2.webp",
+          "duration": 10380
+        },
+        {
+          "guid": "fn-ep-leaked",
+          "title": "不应出现在顶层库的单集",
+          "type": "Episode",
+          "release_date": "2024-01-01",
+          "vote_average": 7.9,
+          "poster": "/v/api/v1/sys/img/ep.webp",
+          "duration": 2700
+        }
+      ]
+    }
+  },
+  "detail": {
+    "code": 0,
+    "data": {
+      "guid": "fn-mov-09",
+      "title": "流浪地球 2",
+      "type": "Movie",
+      "overview": "fnOS 0.9+ authx & integer boolean stream conformance sample.",
+      "release_date": "2023-01-22",
+      "posters": "/v/api/v1/sys/img/we2.webp?authx=CONFORMANCE_SENTINEL_TOKEN_FNOS_444",
+      "genres": [14, 3],
+      "runtime": 173,
+      "vote_average": "8.3",
+      "is_favorite": 1,
+      "is_watched": 0
+    }
+  },
+  "play_info": {
+    "code": 0,
+    "data": {
+      "guid": "fn-mov-09",
+      "media_guid": "fn-mg-09",
+      "play_link": "/v/api/v1/media/range/fn-mg-09?authx=CONFORMANCE_SENTINEL_TOKEN_FNOS_444&token=CONFORMANCE_SENTINEL_SECRET_FNOS_444",
+      "ts": 90
+    }
+  },
+  "stream_list": {
+    "code": 0,
+    "data": {
+      "files": [
+        {
+          "guid": "fn-mg-09",
+          "file_name": "WanderingEarth2.2160p.mkv",
+          "size": 24000000000
+        }
+      ],
+      "video_streams": [
+        {
+          "media_guid": "fn-mg-09",
+          "index": 0,
+          "codec_name": "hevc",
+          "width": 3840,
+          "height": 1608,
+          "duration": 10380,
+          "bps": 22000000,
+          "color_range_type": "HDR10"
+        }
+      ],
+      "audio_streams": [
+        {
+          "media_guid": "fn-mg-09",
+          "index": 1,
+          "codec_name": "eac3",
+          "language": "chi",
+          "channels": 6,
+          "is_default": 1
+        }
+      ],
+      "subtitle_streams": [
+        {
+          "media_guid": "fn-mg-09",
+          "guid": "fn-sub-09",
+          "index": 2,
+          "format": "srt",
+          "language": "chi",
+          "is_default": 1,
+          "is_external": 1
+        },
+        {
+          "media_guid": "fn-mg-09",
+          "guid": "bad-sub?token=CONFORMANCE_SENTINEL_TOKEN_FNOS_444",
+          "index": 3,
+          "format": "srt",
+          "language": "eng",
+          "is_default": 0,
+          "is_external": 1
+        }
+      ]
+    }
+  },
+  "search": {
+    "code": 0,
+    "data": [
+      {
+        "guid": "fn-mov-09",
+        "title": "流浪地球 2",
+        "type": "Movie",
+        "genres": [14, 3],
+        "poster": "/v/api/v1/sys/img/we2.webp"
+      }
+    ]
+  }
+}

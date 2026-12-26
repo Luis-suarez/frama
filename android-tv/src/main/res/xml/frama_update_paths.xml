@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Strictly scoped to app-private cacheDir/updates/ so Dangbei/external cleaners never touch downloaded APKs. -->
+    <cache-path
+        name="apk_updates"
+        path="updates/" />
+</paths>

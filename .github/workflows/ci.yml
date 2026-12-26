@@ -1,0 +1,101 @@
+name: Frama CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frama-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guards-and-rust:
+    name: Docs, Arch Guards & Rust Core
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+
+      - name: Run full local CI gate (docs-lint, arch-check, script-test, rust fmt/clippy/test)
+        run: make ci
+
+  android-tv-build:
+    name: Android TV APK (Rust 3-ABI + CMP)
+    needs: guards-and-rust
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust + Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-linux-androideabi,aarch64-linux-android,x86_64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Cache Rust cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+
+      - name: Build 3-ABI Rust .so & generate UniFFI Kotlin bindings
+        run: ./core/scripts/build-android.sh
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run shared-domain, shared-state, shared-ui (incl. L2 live JNA) tests & assemble Android TV Debug + R8 Release APKs
+        run: ./gradlew :shared-domain:jvmTest :shared-state:jvmTest :shared-ui:testDebugUnitTest :android-tv:assembleDebug :android-tv:assembleRelease -Dframa.requireNativeJnaTest=true --stacktrace
+
+      - name: Verify Debug & Release APKs bundle 3-ABI libemby_core.so, FFmpeg, and JNA
+        run: |
+          for APK in \
+            "android-tv/build/outputs/apk/debug/android-tv-debug.apk" \
+            "android-tv/build/outputs/apk/release/android-tv-release.apk"; do
+            test -f "$APK"
+            unzip -l "$APK" | grep "lib/armeabi-v7a/libemby_core.so"
+            unzip -l "$APK" | grep "lib/arm64-v8a/libemby_core.so"
+            unzip -l "$APK" | grep "lib/x86_64/libemby_core.so"
+            unzip -l "$APK" | grep "lib/armeabi-v7a/libffmpegJNI.so"
+            unzip -l "$APK" | grep "lib/arm64-v8a/libffmpegJNI.so"
+            unzip -l "$APK" | grep "lib/armeabi-v7a/libjnidispatch.so"
+            unzip -l "$APK" | grep "lib/arm64-v8a/libjnidispatch.so"
+            ls -lh "$APK"
+          done
+
+      - name: Upload R8 Debug-Signed Verification APK (not for production upgrades)
+        uses: actions/upload-artifact@v4
+        with:
+          name: frama-android-tv-r8-debug-signed-apk
+          path: android-tv/build/outputs/apk/release/android-tv-release.apk
+          retention-days: 7

@@ -1,0 +1,66 @@
+# Python (engineering scripts)
+__pycache__/
+*.py[cod]
+
+# Rust
+/target/
+core/target/
+**/*.rs.bk
+
+# Gradle & Kotlin / CMP
+.gradle/
+build/
+**/build/
+local.properties
+*.iml
+.idea/
+.openidea/
+.kotlin/
+
+# Android
+captures/
+.cxx/
+.externalNativeBuild/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.jks
+*.keystore
+google-services.json
+
+# Generated native libraries & UniFFI bindings (built via core/scripts/build-android.sh or CI)
+android-tv/src/main/jniLibs/**/*.so
+shared-ui/src/androidMain/kotlin/uniffi/
+
+# Apple / Xcode (future clients/apple)
+DerivedData/
+*.xcuserstate
+*.xcworkspace/xcuserdata/
+
+# Secrets & local env
+.env
+.env.*
+*.pem
+*.key
+keystore.properties
+
+# Generated IDE / AI Agent rules (single source of truth is AGENTS.md; run `make dev-tools`)
+/CLAUDE.md
+/GEMINI.md
+/.cursor/rules/frama.mdc
+/.github/copilot-instructions.md
+/.claude/
+/.codex/
+/.cursor/
+/.gemini/
+/.pi/
+/.trellis/
+/.chatcode/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+*.swp
+*~

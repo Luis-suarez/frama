@@ -1,0 +1,3 @@
+# Exclude unlanded proposals from background semantic indexing
+# (Files remain explicitly readable when referenced directly.)
+docs/proposals/

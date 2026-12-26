@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Deep iOS 27 Dark Matte Obsidian Background -->
+    <linearGradient id="bg-c" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E1D1E"/>
+      <stop offset="100%" stop-color="#121112"/>
+    </linearGradient>
+    <radialGradient id="glow-c" cx="53%" cy="50%" r="46%">
+      <stop offset="0%" stop-color="#FF6B2B" stop-opacity="0.16"/>
+      <stop offset="60%" stop-color="#D9264E" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#121112" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Continuous Seamless Warm Cinema Gradient (Gold -> Tangerine -> Coral-Red -> Deep Crimson) -->
+    <linearGradient id="grad-c" x1="16%" y1="14%" x2="84%" y2="86%">
+      <stop offset="0%" stop-color="#FFD166"/>
+      <stop offset="32%" stop-color="#FF8C32"/>
+      <stop offset="66%" stop-color="#FF4B3E"/>
+      <stop offset="100%" stop-color="#B91C4A"/>
+    </linearGradient>
+
+    <!-- Subtle Soft Volumetric Shading Masked Strictly Inside the Ribbon (Zero Notch) -->
+    <linearGradient id="shade-c" x1="35%" y1="30%" x2="65%" y2="85%">
+      <stop offset="0%" stop-color="#FFF5D6" stop-opacity="0.15"/>
+      <stop offset="44%" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="62%" stop-color="#22050A" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#22050A" stop-opacity="0.30"/>
+    </linearGradient>
+
+    <filter id="elev-c" x="-18%" y="-18%" width="136%" height="136%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#0D0505" flood-opacity="0.58"/>
+    </filter>
+
+    <path id="frama-path-c"
+      d="M 260 755
+         L 260 308
+         A 68 68 0 0 1 328 240
+         L 444 240
+         Q 496 240 536 273.2
+         L 777.8 473.7
+         Q 824 512 777.8 550.3
+         L 554.5 735.5
+         Q 496 784 496 708
+         L 496 558
+         Q 496 512 450 512
+         L 416 512"
+    />
+
+    <mask id="mask-c">
+      <rect width="1024" height="1024" fill="black"/>
+      <use href="#frama-path-c" fill="none" stroke="white" stroke-width="110" stroke-linecap="round" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+
+  <rect width="1024" height="1024" fill="url(#bg-c)"/>
+  <rect width="1024" height="1024" fill="url(#glow-c)"/>
+
+  <!-- Seamless Continuous Ribbon -->
+  <use href="#frama-path-c"
+    fill="none"
+    stroke="url(#grad-c)"
+    stroke-width="110"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    filter="url(#elev-c)"
+  />
+
+  <!-- Soft Internal Volumetric Sheen & Depth (Clipped cleanly to path) -->
+  <rect width="1024" height="1024" fill="url(#shade-c)" mask="url(#mask-c)"/>
+</svg>
