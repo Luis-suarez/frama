@@ -26,7 +26,13 @@ pub(crate) const SETTING_SUBTITLE_STYLE: &str = "subtitle_style_preset";
 pub(crate) const SETTING_ENABLE_ASS_LIBASS: &str = "enable_ass_libass";
 pub(crate) const SETTING_ENABLE_LOCAL_MEDIA_RELAY: &str = "enable_local_media_relay";
 pub(crate) const SETTING_ENABLE_AUTO_FRAME_RATE: &str = "enable_auto_frame_rate";
+pub(crate) const SETTING_AUTO_CHECK_UPDATE: &str = "auto_check_update";
 pub(crate) const SETTING_UPDATE_SOURCE_URL: &str = "update_source_url";
+pub(crate) const SETTING_LAST_AUTO_UPDATE_CHECK_AT: &str = "last_auto_update_check_at";
+pub(crate) const SETTING_DISMISSED_UPDATE_VERSION: &str = "dismissed_update_version";
+pub(crate) const AUTO_UPDATE_CHECK_COOLDOWN_SECS: i64 = 12 * 3600;
+pub(crate) const DEFAULT_OTA_MIRROR_MANIFEST_URL: &str =
+    "https://objectstorage.ap-tokyo-1.oraclecloud.com/n/nrbmxewmn63f/b/frama-ota/o/releases/latest.json";
 pub(crate) const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/Luis-suarez/frama/releases/latest";
 pub(crate) const LOCAL_PROGRESS_FRESH_WINDOW_SECS: i64 = 600;
@@ -44,6 +50,7 @@ pub(crate) const PROFILE_PREFERENCE_KEYS: &[&str] = &[
     SETTING_ENABLE_ASS_LIBASS,
     SETTING_ENABLE_LOCAL_MEDIA_RELAY,
     SETTING_ENABLE_AUTO_FRAME_RATE,
+    SETTING_AUTO_CHECK_UPDATE,
 ];
 
 pub(crate) fn preferences_from_snapshot(snapshot: &ProfileSettingsSnapshot) -> AppPreferences {
@@ -83,6 +90,10 @@ pub(crate) fn preferences_from_snapshot(snapshot: &ProfileSettingsSnapshot) -> A
         .values
         .get(SETTING_ENABLE_AUTO_FRAME_RATE)
         .map(String::as_str);
+    let raw_auto_check_update = snapshot
+        .values
+        .get(SETTING_AUTO_CHECK_UPDATE)
+        .map(String::as_str);
     AppPreferences {
         default_buffer_preset: normalize_buffer_preset(raw_preset).to_string(),
         auto_play_next_episode: parse_bool_setting(raw_auto_next, true),
@@ -105,6 +116,7 @@ pub(crate) fn preferences_from_snapshot(snapshot: &ProfileSettingsSnapshot) -> A
             .device_value
             .as_deref()
             .and_then(|s| normalize_update_source_url(s).ok().flatten()),
+        auto_check_update: parse_bool_setting(raw_auto_check_update, true),
     }
 }
 
@@ -136,6 +148,7 @@ pub(crate) fn normalize_app_preferences(
         enable_local_media_relay: prefs.enable_local_media_relay,
         enable_auto_frame_rate: prefs.enable_auto_frame_rate,
         update_source_url: cleaned_update_source,
+        auto_check_update: prefs.auto_check_update,
     })
 }
 
@@ -269,6 +282,11 @@ impl EmbyCore {
                 } else {
                     "false"
                 };
+                let auto_check_update = if norm_for_store.auto_check_update {
+                    "true"
+                } else {
+                    "false"
+                };
                 let entries = [
                     (
                         SETTING_BUFFER_PRESET,
@@ -285,6 +303,7 @@ impl EmbyCore {
                     (SETTING_ENABLE_ASS_LIBASS, enable_libass),
                     (SETTING_ENABLE_LOCAL_MEDIA_RELAY, enable_relay),
                     (SETTING_ENABLE_AUTO_FRAME_RATE, enable_afr),
+                    (SETTING_AUTO_CHECK_UPDATE, auto_check_update),
                 ];
                 db.write_profile_settings_in_tx(
                     &target_profile_id,
@@ -700,16 +719,145 @@ impl EmbyCore {
         let effective_source =
             resolve_effective_update_source(custom_source_url.as_deref(), persisted.as_deref())?;
 
-        let (manifest_url, mirror_prefix, source_label) =
-            resolve_update_route(effective_source.as_deref())?;
-        self.check_app_update_from_url(
+        if let Some(custom) = effective_source {
+            let (manifest_url, mirror_prefix, source_label) =
+                resolve_update_route(Some(custom.as_str()))?;
+            return self
+                .check_app_update_from_url(
+                    &current_version,
+                    &preferred_abi,
+                    &manifest_url,
+                    mirror_prefix.as_deref(),
+                    source_label,
+                )
+                .await;
+        }
+
+        let primary_url =
+            Url::parse(DEFAULT_OTA_MIRROR_MANIFEST_URL).map_err(|e| CoreError::InvalidInput {
+                detail: e.to_string(),
+            })?;
+        let fallback_url =
+            Url::parse(GITHUB_LATEST_RELEASE_URL).map_err(|e| CoreError::InvalidInput {
+                detail: e.to_string(),
+            })?;
+        self.check_app_update_with_fallback_urls(
             &current_version,
             &preferred_abi,
-            &manifest_url,
-            mirror_prefix.as_deref(),
-            source_label,
+            &primary_url,
+            "官方加速源 (Tokyo)",
+            &fallback_url,
+            "GitHub Releases",
         )
         .await
+    }
+
+    pub(crate) async fn check_app_update_with_fallback_urls(
+        &self,
+        current_version: &str,
+        preferred_abi: &str,
+        primary_url: &Url,
+        primary_label: &str,
+        fallback_url: &Url,
+        fallback_label: &str,
+    ) -> Result<AppUpdateInfo, CoreError> {
+        let primary_res = self
+            .check_app_update_from_url(
+                current_version,
+                preferred_abi,
+                primary_url,
+                None,
+                primary_label,
+            )
+            .await;
+
+        let primary_usable = match &primary_res {
+            Ok(info) if info.latest_version.is_empty() => false,
+            Ok(info) if info.has_update => {
+                info.apk_download_url.is_some() && info.apk_sha256.is_some()
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        };
+        if primary_usable {
+            return primary_res;
+        }
+
+        match self
+            .check_app_update_from_url(
+                current_version,
+                preferred_abi,
+                fallback_url,
+                None,
+                fallback_label,
+            )
+            .await
+        {
+            Ok(fallback_info) => Ok(fallback_info),
+            Err(fallback_err) => {
+                if let Ok(primary_info) = primary_res {
+                    if !primary_info.latest_version.is_empty() {
+                        return Ok(primary_info);
+                    }
+                }
+                Err(fallback_err)
+            }
+        }
+    }
+
+    pub(crate) async fn check_app_update_auto_impl(
+        &self,
+        current_version: String,
+        preferred_abi: String,
+    ) -> Result<Option<AppUpdateInfo>, CoreError> {
+        let prefs = self.get_app_preferences_impl().await?;
+        if !prefs.auto_check_update {
+            return Ok(None);
+        }
+        let now = now_epoch_secs();
+        let last_checked_at = self
+            .store
+            .run(|db| db.get_setting(SETTING_LAST_AUTO_UPDATE_CHECK_AT))
+            .await?
+            .and_then(|raw| raw.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        if last_checked_at > 0
+            && now.saturating_sub(last_checked_at) < AUTO_UPDATE_CHECK_COOLDOWN_SECS
+        {
+            return Ok(None);
+        }
+
+        let info = self
+            .check_app_update_impl(current_version, preferred_abi, None)
+            .await?;
+
+        // Persist cooldown timestamp only after a successful check so boot-time transient offline
+        // failures do not consume the 12-hour window.
+        let now_str = now.to_string();
+        let _ = self
+            .store
+            .run(move |db| db.set_setting(SETTING_LAST_AUTO_UPDATE_CHECK_AT, &now_str, now))
+            .await;
+
+        if info.has_update {
+            Ok(Some(info))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) async fn dismiss_app_update_impl(&self, version: String) -> Result<(), CoreError> {
+        let clean = normalize_update_version_key(&version);
+        if clean.is_empty() {
+            return Err(CoreError::InvalidInput {
+                detail: "版本号不能为空".to_string(),
+            });
+        }
+        let now = now_epoch_secs();
+        self.store
+            .run(move |db| db.set_setting(SETTING_DISMISSED_UPDATE_VERSION, &clean, now))
+            .await?;
+        Ok(())
     }
 
     pub(crate) async fn check_app_update_from_url(
@@ -773,6 +921,9 @@ impl EmbyCore {
                     apk_size_bytes = Some(asset.size);
                 }
                 if apk_sha256.is_none() {
+                    apk_sha256 = asset.sha256.as_deref().and_then(normalize_sha256_hex);
+                }
+                if apk_sha256.is_none() {
                     if let Some(sums_asset) = release.assets.iter().find(|a| {
                         let lower = a.name.to_ascii_lowercase();
                         lower == "sha256sums.txt" || lower.ends_with(".sha256")
@@ -806,6 +957,21 @@ impl EmbyCore {
             release_api_url.to_string()
         };
 
+        let dismissed_version = self
+            .store
+            .run(|db| db.get_setting(SETTING_DISMISSED_UPDATE_VERSION))
+            .await
+            .ok()
+            .flatten();
+        let is_dismissed = has_update
+            && dismissed_version
+                .as_deref()
+                .map(|d| {
+                    let norm_d = normalize_update_version_key(d);
+                    !norm_d.is_empty() && norm_d == normalize_update_version_key(&latest)
+                })
+                .unwrap_or(false);
+
         Ok(AppUpdateInfo {
             current_version: current_version.trim().to_string(),
             latest_version: latest,
@@ -816,6 +982,7 @@ impl EmbyCore {
             apk_size_bytes,
             notes_preview,
             source_label: source_label.to_string(),
+            is_dismissed,
         })
     }
 
@@ -910,6 +1077,13 @@ pub(crate) fn server_identity_matches(
         return true;
     }
     probed == expected
+}
+
+pub(crate) fn normalize_update_version_key(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches(['v', 'V'])
+        .trim()
+        .to_ascii_lowercase()
 }
 
 pub(crate) fn normalize_update_source_url(raw: &str) -> Result<Option<String>, CoreError> {

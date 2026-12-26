@@ -1,0 +1,192 @@
+name: Sync Published Release to OCI OTA Mirror
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing published release tag to sync (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frama-ota-mirror-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-oci-ota:
+    name: Verify Release & Sync to OCI Tokyo Mirror
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease)
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.FRAMA_OTA_S3_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.FRAMA_OTA_S3_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: ${{ vars.FRAMA_OTA_S3_REGION }}
+      # Disable AWS CLI v2 default flexible CRC32 trailer checksums for OCI S3 compatibility.
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      S3_ENDPOINT: ${{ vars.FRAMA_OTA_S3_ENDPOINT }}
+      S3_BUCKET: ${{ vars.FRAMA_OTA_S3_BUCKET }}
+      PUBLIC_BASE_URL: ${{ vars.FRAMA_OTA_PUBLIC_BASE_URL }}
+      EXPECTED_CERT_SHA256: ${{ vars.FRAMA_EXPECTED_CERT_SHA256 || '662ffe90a4d744224741f6a4921b0698fbf6e822dfc65cd89756b8a23d2af4a2' }}
+    steps:
+      - name: Resolve target release tag & validate configuration
+        id: target
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.event.release.tag_name }}"
+          fi
+          if ! printf '%s' "${TAG}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'; then
+            echo "::error::Invalid release tag: '${TAG}'"
+            exit 1
+          fi
+          if [ -z "${AWS_ACCESS_KEY_ID}" ] || [ -z "${AWS_SECRET_ACCESS_KEY}" ] || \
+             [ -z "${S3_ENDPOINT}" ] || [ -z "${S3_BUCKET}" ] || [ -z "${PUBLIC_BASE_URL}" ]; then
+            echo "::error::Missing OCI S3 mirror secrets or variables (FRAMA_OTA_S3_* / FRAMA_OTA_PUBLIC_BASE_URL)."
+            exit 1
+          fi
+          # Ensure target release is published and non-prerelease (even on workflow_dispatch).
+          REL_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}")"
+          IS_DRAFT="$(printf '%s' "${REL_JSON}" | jq -r '.draft')"
+          IS_PRE="$(printf '%s' "${REL_JSON}" | jq -r '.prerelease')"
+          if [ "${IS_DRAFT}" != "false" ] || [ "${IS_PRE}" != "false" ]; then
+            echo "::error::Refusing to publish draft or prerelease '${TAG}' to stable OTA mirror (draft=${IS_DRAFT}, prerelease=${IS_PRE})."
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          printf '%s' "${REL_JSON}" > "${RUNNER_TEMP}/release.json"
+
+      - name: Download & independently verify official signed APKs + SHA256SUMS
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.target.outputs.tag }}"
+          WORKDIR="${RUNNER_TEMP}/ota-sync-${TAG}"
+          mkdir -p "${WORKDIR}"
+          cd "${WORKDIR}"
+
+          gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+            --pattern "frama-${TAG}-*-release.apk" \
+            --pattern "SHA256SUMS.txt"
+
+          test "$(ls -1 "frama-${TAG}-"*-release.apk | wc -l)" -eq 4
+          sha256sum -c SHA256SUMS.txt
+
+          BUILD_TOOLS_DIR="$(ls -d "${ANDROID_SDK_ROOT:-${ANDROID_HOME}}/build-tools/"* | sort -V | tail -n 1)"
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+          EXPECTED_NORM="$(printf '%s' "${EXPECTED_CERT_SHA256}" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+
+          for apk in "frama-${TAG}-"*-release.apk; do
+            CERT_INFO="$("${APKSIGNER}" verify --print-certs "${apk}")"
+            if printf '%s\n' "${CERT_INFO}" | grep -q "CN=Android Debug"; then
+              echo "::error::Refusing to sync debug-signed APK: ${apk}"
+              exit 1
+            fi
+            ACTUAL_SHA256_LIST="$(printf '%s\n' "${CERT_INFO}" \
+              | sed -nE '/Source Stamp Signer/d; s/.*certificate SHA-256 digest:[[:space:]]*([0-9a-fA-F:]+).*/\1/p' \
+              | tr -d ':' \
+              | tr '[:upper:]' '[:lower:]')"
+            SIGNER_COUNT=0
+            while IFS= read -r actual_sha256; do
+              [ -z "${actual_sha256}" ] && continue
+              SIGNER_COUNT=$((SIGNER_COUNT + 1))
+              if [ "${actual_sha256}" != "${EXPECTED_NORM}" ]; then
+                echo "::error::Certificate fingerprint mismatch for ${apk}: got '${actual_sha256}', expected '${EXPECTED_NORM}'"
+                exit 1
+              fi
+            done <<< "${ACTUAL_SHA256_LIST}"
+            if [ "${SIGNER_COUNT}" -lt 1 ]; then
+              echo "::error::Failed to parse signer certificate SHA-256 digest for ${apk}"
+              exit 1
+            fi
+            echo "Verified ${apk} (${SIGNER_COUNT} signer(s) matched)"
+          done
+
+      - name: Upload immutable release assets first, then atomically publish latest.json
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.target.outputs.tag }}"
+          WORKDIR="${RUNNER_TEMP}/ota-sync-${TAG}"
+          BASE="${PUBLIC_BASE_URL%/}"
+          cd "${WORKDIR}"
+
+          for apk in "frama-${TAG}-"*-release.apk; do
+            aws s3api put-object \
+              --endpoint-url "${S3_ENDPOINT}" \
+              --bucket "${S3_BUCKET}" \
+              --key "releases/${TAG}/${apk}" \
+              --body "${apk}" \
+              --content-type "application/vnd.android.package-archive" \
+              --cache-control "public, max-age=31536000, immutable" >/dev/null
+            echo "Uploaded releases/${TAG}/${apk}"
+          done
+
+          aws s3api put-object \
+            --endpoint-url "${S3_ENDPOINT}" \
+            --bucket "${S3_BUCKET}" \
+            --key "releases/${TAG}/SHA256SUMS.txt" \
+            --body "SHA256SUMS.txt" \
+            --content-type "text/plain; charset=utf-8" \
+            --cache-control "public, max-age=31536000, immutable" >/dev/null
+          echo "Uploaded releases/${TAG}/SHA256SUMS.txt"
+
+          python3 - "${TAG}" "${BASE}" "${RUNNER_TEMP}/release.json" <<'PY' > latest.json
+          import json, os, sys
+
+          tag, base_url, rel_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(rel_path, "r", encoding="utf-8") as f:
+              rel = json.load(f)
+
+          sha_map = {}
+          with open("SHA256SUMS.txt", "r", encoding="utf-8") as f:
+              for line in f:
+                  parts = line.strip().split()
+                  if len(parts) >= 2:
+                      sha_map[os.path.basename(parts[1].lstrip("*"))] = parts[0].lower()
+
+          assets = []
+          for name in sorted(sha_map.keys()):
+              assets.append({
+                  "name": name,
+                  "browser_download_url": f"{base_url}/releases/{tag}/{name}",
+                  "size": os.path.getsize(name),
+                  "sha256": sha_map[name],
+              })
+          assets.append({
+              "name": "SHA256SUMS.txt",
+              "browser_download_url": f"{base_url}/releases/{tag}/SHA256SUMS.txt",
+              "size": os.path.getsize("SHA256SUMS.txt"),
+          })
+
+          raw_body = (rel.get("body") or "").strip()
+          manifest = {
+              "tag_name": tag,
+              "html_url": rel.get("html_url") or f"https://github.com/Luis-suarez/frama/releases/tag/{tag}",
+              "body": raw_body[:1200] if raw_body else f"Frama {tag} 正式版更新。",
+              "assets": assets,
+          }
+          print(json.dumps(manifest, ensure_ascii=False, indent=2))
+          PY
+
+          # Only promote latest.json AFTER every immutable APK & checksum file has succeeded.
+          aws s3api put-object \
+            --endpoint-url "${S3_ENDPOINT}" \
+            --bucket "${S3_BUCKET}" \
+            --key "releases/latest.json" \
+            --body "latest.json" \
+            --content-type "application/json; charset=utf-8" \
+            --cache-control "public, max-age=300, no-transform" >/dev/null
+          echo "Atomically published releases/latest.json for ${TAG}"
+
+          LIVE_TAG="$(curl -fsSL "${BASE}/releases/latest.json" | jq -r '.tag_name')"
+          echo "Verified live OCI mirror latest.json tag_name=${LIVE_TAG}"
+          test "${LIVE_TAG}" = "${TAG}"

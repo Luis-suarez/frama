@@ -89,6 +89,9 @@ fun SettingsScreen(
     deviceCapabilities: DeviceCapabilitySnapshot = DeviceCapabilitySnapshot(),
     railHasFocus: Boolean = false,
     firstCategoryFocusRequester: FocusRequester = remember { FocusRequester() },
+    initialAutoUpdate: AppUpdateInfo? = null,
+    autoStartUpdateNonce: Long = 0L,
+    onUpdateStateSynced: (AppUpdateInfo?) -> Unit = {},
     onSwitchServer: (String) -> Unit,
     onRemoveServer: (String) -> Unit,
     onAddServer: () -> Unit,
@@ -151,8 +154,9 @@ fun SettingsScreen(
 
     // In-app update check, mirror/LAN OTA source, and download/install state
     var checkingUpdate by remember { mutableStateOf(false) }
-    var updateInfo by remember { mutableStateOf<AppUpdateInfo?>(null) }
+    var updateInfo by remember { mutableStateOf<AppUpdateInfo?>(initialAutoUpdate) }
     var updateCheckGeneration by remember { mutableStateOf(0L) }
+    var lastHandledAutoStartNonce by remember { mutableStateOf(0L) }
     var updateSourceDraft by remember(preferences.updateSourceUrl) {
         mutableStateOf(preferences.updateSourceUrl.orEmpty())
     }
@@ -161,8 +165,24 @@ fun SettingsScreen(
 
     val firstCategoryFocus = firstCategoryFocusRequester
     val addServerFocus = remember { FocusRequester() }
+    LaunchedEffect(initialAutoUpdate) {
+        if (initialAutoUpdate != null && updateInfo == null) {
+            updateInfo = initialAutoUpdate
+        }
+    }
+    LaunchedEffect(autoStartUpdateNonce, initialAutoUpdate) {
+        val pending = initialAutoUpdate
+        if (autoStartUpdateNonce > lastHandledAutoStartNonce && pending != null && pending.hasUpdate) {
+            lastHandledAutoStartNonce = autoStartUpdateNonce
+            selectedCategory = SettingsCategory.SYSTEM
+            updateInfo = pending
+            if (!pending.apkDownloadUrl.isNullOrBlank()) {
+                appUpdater.downloadAndInstall(pending)
+            }
+        }
+    }
     LaunchedEffect(Unit) {
-        if (!railHasFocus) {
+        if (!railHasFocus && autoStartUpdateNonce == 0L) {
             runCatching { firstCategoryFocus.requestFocus() }
         }
     }
@@ -332,7 +352,10 @@ fun SettingsScreen(
                     focusManager = focusManager,
                     keyboardController = keyboardController,
                     onCheckingUpdateChange = { checkingUpdate = it },
-                    onUpdateInfoChange = { updateInfo = it },
+                    onUpdateInfoChange = { next ->
+                        updateInfo = next
+                        onUpdateStateSynced(next)
+                    },
                     nextUpdateCheckGeneration = {
                         updateCheckGeneration += 1L
                         updateCheckGeneration

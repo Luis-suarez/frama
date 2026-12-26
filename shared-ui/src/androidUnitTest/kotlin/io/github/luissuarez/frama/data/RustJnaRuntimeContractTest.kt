@@ -136,10 +136,14 @@ class RustJnaRuntimeContractTest {
                         enableLocalMediaRelay = true,
                         enableAutoFrameRate = true,
                         updateSourceUrl = null,
+                        autoCheckUpdate = false,
                     ),
                 )
                 assertEquals("high_bitrate", savedPrefs.defaultBufferPreset)
                 assertTrue(savedPrefs.enableAutoFrameRate)
+                assertFalse(savedPrefs.autoCheckUpdate)
+                core.dismissAppUpdate("v0.1.1")
+                assertEquals(null, core.checkAppUpdateAuto("0.1.0", "armeabi-v7a"))
                 val loadedPrefs = core.getAppPreferences()
                 assertEquals("high_bitrate", loadedPrefs.defaultBufferPreset)
                 assertFalse(loadedPrefs.autoPlayNextEpisode)

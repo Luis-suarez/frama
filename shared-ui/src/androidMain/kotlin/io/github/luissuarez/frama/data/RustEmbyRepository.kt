@@ -266,6 +266,7 @@ class RustEmbyRepository(
                 enableLocalMediaRelay = preferences.enableLocalMediaRelay,
                 enableAutoFrameRate = preferences.enableAutoFrameRate,
                 updateSourceUrl = preferences.updateSourceUrl,
+                autoCheckUpdate = preferences.autoCheckUpdate,
             ),
         ).toDomain()
     }
@@ -335,6 +336,17 @@ class RustEmbyRepository(
         customSourceUrl: String?,
     ): AppUpdateInfo = wrapErrors {
         core.checkAppUpdate(currentVersion, preferredAbi, customSourceUrl).toDomain()
+    }
+
+    override suspend fun checkAppUpdateAuto(
+        currentVersion: String,
+        preferredAbi: String,
+    ): AppUpdateInfo? = wrapErrors {
+        core.checkAppUpdateAuto(currentVersion, preferredAbi)?.toDomain()
+    }
+
+    override suspend fun dismissAppUpdate(version: String) = wrapErrors {
+        core.dismissAppUpdate(version)
     }
 
     override suspend fun resolvePlayback(itemId: String, mediaSourceId: String?): PlaybackPlan = wrapErrors {
@@ -759,6 +771,7 @@ private fun FfiAppPreferences.toDomain() = AppPreferences(
     enableLocalMediaRelay = enableLocalMediaRelay,
     enableAutoFrameRate = enableAutoFrameRate,
     updateSourceUrl = updateSourceUrl,
+    autoCheckUpdate = autoCheckUpdate,
 )
 
 private fun FfiEpisodePlaybackContext.toDomain() = EpisodePlaybackContext(
@@ -796,6 +809,7 @@ private fun FfiAppUpdateInfo.toDomain() = AppUpdateInfo(
     apkSizeBytes = apkSizeBytes?.toLong(),
     notesPreview = notesPreview,
     sourceLabel = sourceLabel,
+    isDismissed = isDismissed,
 )
 
 private fun FfiBackendCapabilities.toDomain() = BackendCapabilities(

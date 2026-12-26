@@ -473,7 +473,7 @@ internal fun LazyListScope.settingsSystemSection(
                     onUpdatePreferences(preferences.copy(updateSourceUrl = cleaned))
                     onStatusBanner(
                         if (cleaned == null) {
-                            "已恢复默认 GitHub 官方更新源"
+                            "已恢复默认官方加速更新源（自动回退 GitHub）"
                         } else {
                             "已保存自定义更新源"
                         },
@@ -491,7 +491,7 @@ internal fun LazyListScope.settingsSystemSection(
                     readOnly = !editingUpdateSource,
                     placeholder = {
                         Text(
-                            text = "自定义更新源或 GitHub 镜像（按确定键输入，留空默认官方）",
+                            text = "自定义更新源或镜像（按确定键输入，留空默认官方加速源 + GitHub 回退）",
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -534,10 +534,49 @@ internal fun LazyListScope.settingsSystemSection(
                             appUpdater.reset()
                             onUpdateSourceDraftChange("")
                             onUpdatePreferences(preferences.copy(updateSourceUrl = null))
-                            onStatusBanner("已恢复默认 GitHub 官方更新源")
+                            onStatusBanner("已恢复默认官方加速更新源（自动回退 GitHub）")
                         },
                     )
                 }
+            }
+
+            // Automatic startup update check toggle (12h cooldown, non-intrusive)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f).padding(end = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "启动时自动检查更新",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = FramaTokens.TextPrimary,
+                    )
+                    Text(
+                        text = "进入首页后静默检查新版本（12 小时冷却），有新版时弹出提醒，播放期间不打扰",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = FramaTokens.TextSecondary,
+                    )
+                }
+                CinemaFocusableChip(
+                    title = if (preferences.autoCheckUpdate) "已开启（推荐）" else "已关闭",
+                    icon = if (preferences.autoCheckUpdate) FramaIconKind.CHECK else null,
+                    selected = preferences.autoCheckUpdate,
+                    onClick = {
+                        val next = !preferences.autoCheckUpdate
+                        onUpdatePreferences(preferences.copy(autoCheckUpdate = next))
+                        onStatusBanner(
+                            if (next) {
+                                "已开启启动时自动检查更新"
+                            } else {
+                                "已关闭启动时自动检查更新（仍可随时手动检查）"
+                            },
+                        )
+                    },
+                )
             }
 
             // Available update card with direct in-app download + SHA-256 verification + install

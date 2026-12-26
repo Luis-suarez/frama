@@ -109,6 +109,13 @@ interface EmbyRepository {
         customSourceUrl: String? = null,
     ): AppUpdateInfo
 
+    suspend fun checkAppUpdateAuto(
+        currentVersion: String,
+        preferredAbi: String,
+    ): AppUpdateInfo? = null
+
+    suspend fun dismissAppUpdate(version: String) {}
+
     suspend fun resolvePlayback(itemId: String, mediaSourceId: String? = null): PlaybackPlan
 
     suspend fun revokePlaybackRelay(clientSessionId: String) {}

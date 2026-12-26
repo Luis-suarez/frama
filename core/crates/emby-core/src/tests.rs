@@ -516,6 +516,7 @@ async fn search_preferences_offline_count_and_cross_season_next_episode_work() {
             enable_local_media_relay: false,
             enable_auto_frame_rate: true,
             update_source_url: Some("http://192.168.1.10:18899/update.json".into()),
+            auto_check_update: false,
         })
         .await
         .unwrap();
@@ -544,6 +545,7 @@ async fn search_preferences_offline_count_and_cross_season_next_episode_work() {
             enable_local_media_relay: true,
             enable_auto_frame_rate: false,
             update_source_url: Some("   ".into()),
+            auto_check_update: true,
         })
         .await
         .unwrap();
@@ -3021,6 +3023,7 @@ async fn multi_user_profiles_isolate_servers_preferences_and_routes() {
         enable_local_media_relay: true,
         enable_auto_frame_rate: true,
         update_source_url: None,
+        auto_check_update: true,
     })
     .await
     .unwrap();
@@ -3161,6 +3164,7 @@ async fn encrypted_config_transfer_roundtrip_merges_routes_rejects_tampering_and
         enable_local_media_relay: false,
         enable_auto_frame_rate: true,
         update_source_url: Some("https://mirror.example.com/".into()),
+        auto_check_update: true,
     })
     .await
     .unwrap();
@@ -3684,6 +3688,7 @@ async fn audit_p1_missing_userdata_retains_queue_and_transfer_verifies_plaintext
         enable_local_media_relay: true,
         enable_auto_frame_rate: false,
         update_source_url: Some("https://ota.example.com/update.json?token=LEAK_OTA_999".into()),
+        auto_check_update: true,
     })
     .await
     .unwrap();
@@ -7062,6 +7067,237 @@ async fn ota_update_skips_sha256sums_when_already_latest_and_handles_mirror_and_
         !detail.contains("documentation_url"),
         "must not leak raw GitHub English JSON into TV UI: {detail}"
     );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn ota_dual_source_fallback_inline_sha256_cooldown_and_dismiss() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let tmp = std::env::temp_dir().join(format!("frama-ota-auto-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let primary_hits = Arc::new(AtomicUsize::new(0));
+    let sums_hits = Arc::new(AtomicUsize::new(0));
+    let primary_hits_srv = Arc::clone(&primary_hits);
+    let sums_hits_srv = Arc::clone(&sums_hits);
+
+    let sha_v7a = "a284d922eef415ffb6e633c292f26df69a417fb8f132242268b0edd5040e842f";
+    let sha_v7a_next = "1111111111111111111111111111111111111111111111111111111111111111";
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let primary_hits = Arc::clone(&primary_hits_srv);
+            let sums_hits = Arc::clone(&sums_hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let (status, content_type, body) = match path {
+                    "/oci/latest-ok.json" => {
+                        primary_hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            "application/json",
+                            format!(
+                                r#"{{"tag_name":"v0.1.1","html_url":"https://github.com/Luis-suarez/frama/releases/tag/v0.1.1","body":"OCI 东京加速源测试说明","assets":[{{"name":"frama-v0.1.1-armeabi-v7a-release.apk","browser_download_url":"http://{addr}/dl/frama-v0.1.1-armeabi-v7a-release.apk","size":14525614,"sha256":"{sha_v7a}"}},{{"name":"SHA256SUMS.txt","browser_download_url":"http://{addr}/dl/SHA256SUMS.txt","size":120}}]}}"#
+                            ),
+                        )
+                    }
+                    "/oci/latest-v012.json" => (
+                        "200 OK",
+                        "application/json",
+                        format!(
+                            r#"{{"tag_name":"v0.1.2","html_url":"https://github.com/Luis-suarez/frama/releases/tag/v0.1.2","body":"更高版本 v0.1.2","assets":[{{"name":"frama-v0.1.2-armeabi-v7a-release.apk","browser_download_url":"http://{addr}/dl/frama-v0.1.2-armeabi-v7a-release.apk","size":14600000,"sha256":"{sha_v7a_next}"}}]}}"#
+                        ),
+                    ),
+                    "/oci/broken.json" => (
+                        "502 Bad Gateway",
+                        "application/json",
+                        r#"{"error":"mirror down"}"#.to_string(),
+                    ),
+                    "/oci/missing-sha.json" => (
+                        "200 OK",
+                        "application/json",
+                        format!(
+                            r#"{{"tag_name":"v0.1.1","html_url":"https://example.invalid/v0.1.1","body":"缺摘要测试","assets":[{{"name":"frama-v0.1.1-armeabi-v7a-release.apk","browser_download_url":"http://{addr}/dl/frama-v0.1.1-armeabi-v7a-release.apk","size":14525614}}]}}"#
+                        ),
+                    ),
+                    "/github/latest" => (
+                        "200 OK",
+                        "application/json",
+                        format!(
+                            r#"{{"tag_name":"v0.1.1","html_url":"https://github.com/Luis-suarez/frama/releases/tag/v0.1.1","body":"GitHub 兜底说明","assets":[{{"name":"frama-v0.1.1-armeabi-v7a-release.apk","browser_download_url":"http://{addr}/dl/frama-v0.1.1-armeabi-v7a-release.apk","size":14525614}},{{"name":"SHA256SUMS.txt","browser_download_url":"http://{addr}/dl/SHA256SUMS.txt","size":120}}]}}"#
+                        ),
+                    ),
+                    "/dl/SHA256SUMS.txt" => {
+                        sums_hits.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            "text/plain",
+                            format!("{sha_v7a}  frama-v0.1.1-armeabi-v7a-release.apk\n"),
+                        )
+                    }
+                    _ => ("404 Not Found", "text/plain", "not found".to_string()),
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let db_path = tmp.join("frama.db");
+    let core = EmbyCore::new(
+        db_path.to_string_lossy().to_string(),
+        DeviceInfo {
+            device_id: "ota-auto-test-dev".into(),
+            device_name: "OTA Auto Test".into(),
+            client_name: "Frama".into(),
+            app_version: "0.1.0".into(),
+        },
+    )
+    .unwrap();
+
+    // 1. Primary OCI manifest with inline asset.sha256 succeeds in 1 round-trip (0 SHA256SUMS hits).
+    let primary_ok = Url::parse(&format!("http://{addr}/oci/latest-ok.json")).unwrap();
+    let fallback_gh = Url::parse(&format!("http://{addr}/github/latest")).unwrap();
+    let info = core
+        .check_app_update_with_fallback_urls(
+            "0.1.0",
+            "armeabi-v7a",
+            &primary_ok,
+            "官方加速源 (Tokyo)",
+            &fallback_gh,
+            "GitHub Releases",
+        )
+        .await
+        .unwrap();
+    assert!(info.has_update);
+    assert_eq!(info.latest_version, "v0.1.1");
+    assert_eq!(info.source_label, "官方加速源 (Tokyo)");
+    assert_eq!(info.apk_sha256.as_deref(), Some(sha_v7a));
+    assert!(!info.is_dismissed);
+    assert_eq!(sums_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Broken primary (HTTP 502) seamlessly falls back to GitHub Releases and fetches SHA256SUMS.txt.
+    let primary_broken = Url::parse(&format!("http://{addr}/oci/broken.json")).unwrap();
+    let fb_info = core
+        .check_app_update_with_fallback_urls(
+            "0.1.0",
+            "armeabi-v7a",
+            &primary_broken,
+            "官方加速源 (Tokyo)",
+            &fallback_gh,
+            "GitHub Releases",
+        )
+        .await
+        .unwrap();
+    assert!(fb_info.has_update);
+    assert_eq!(fb_info.source_label, "GitHub Releases");
+    assert_eq!(fb_info.apk_sha256.as_deref(), Some(sha_v7a));
+    assert_eq!(sums_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Primary missing SHA-256 also triggers automatic fallback to GitHub Releases.
+    let primary_no_sha = Url::parse(&format!("http://{addr}/oci/missing-sha.json")).unwrap();
+    let fb_no_sha = core
+        .check_app_update_with_fallback_urls(
+            "0.1.0",
+            "armeabi-v7a",
+            &primary_no_sha,
+            "官方加速源 (Tokyo)",
+            &fallback_gh,
+            "GitHub Releases",
+        )
+        .await
+        .unwrap();
+    assert_eq!(fb_no_sha.source_label, "GitHub Releases");
+    assert_eq!(fb_no_sha.apk_sha256.as_deref(), Some(sha_v7a));
+
+    // 4. Dismiss v0.1.1 marks v0.1.1 as dismissed, while newer v0.1.2 automatically re-prompts.
+    core.dismiss_app_update("v0.1.1".into()).await.unwrap();
+    let dismissed_info = core
+        .check_app_update_from_url(
+            "0.1.0",
+            "armeabi-v7a",
+            &primary_ok,
+            None,
+            "官方加速源 (Tokyo)",
+        )
+        .await
+        .unwrap();
+    assert!(dismissed_info.is_dismissed);
+
+    let next_ver_url = Url::parse(&format!("http://{addr}/oci/latest-v012.json")).unwrap();
+    let next_info = core
+        .check_app_update_from_url(
+            "0.1.0",
+            "armeabi-v7a",
+            &next_ver_url,
+            None,
+            "官方加速源 (Tokyo)",
+        )
+        .await
+        .unwrap();
+    assert!(next_info.has_update);
+    assert!(!next_info.is_dismissed);
+
+    // 5. Auto-check honors custom source + 12h cooldown + auto_check_update toggle.
+    let mut prefs = core.get_app_preferences().await.unwrap();
+    assert!(prefs.auto_check_update);
+    prefs.update_source_url = Some(primary_ok.to_string());
+    core.save_app_preferences(prefs.clone()).await.unwrap();
+
+    let hits_before_auto = primary_hits.load(Ordering::SeqCst);
+    let first_auto = core
+        .check_app_update_auto("0.1.0".into(), "armeabi-v7a".into())
+        .await
+        .unwrap()
+        .expect("first auto check should return available update");
+    assert_eq!(first_auto.latest_version, "v0.1.1");
+    assert!(first_auto.is_dismissed);
+    assert_eq!(primary_hits.load(Ordering::SeqCst), hits_before_auto + 1);
+
+    // Second call within 12h cooldown returns None with zero network calls.
+    let second_auto = core
+        .check_app_update_auto("0.1.0".into(), "armeabi-v7a".into())
+        .await
+        .unwrap();
+    assert!(second_auto.is_none());
+    assert_eq!(primary_hits.load(Ordering::SeqCst), hits_before_auto + 1);
+
+    // Disabling auto_check_update suppresses checks even if cooldown is cleared.
+    prefs.auto_check_update = false;
+    core.save_app_preferences(prefs).await.unwrap();
+    core.store
+        .run(|db| db.set_setting(crate::routing::SETTING_LAST_AUTO_UPDATE_CHECK_AT, "0", 1))
+        .await
+        .unwrap();
+    let disabled_auto = core
+        .check_app_update_auto("0.1.0".into(), "armeabi-v7a".into())
+        .await
+        .unwrap();
+    assert!(disabled_auto.is_none());
+    assert_eq!(primary_hits.load(Ordering::SeqCst), hits_before_auto + 1);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

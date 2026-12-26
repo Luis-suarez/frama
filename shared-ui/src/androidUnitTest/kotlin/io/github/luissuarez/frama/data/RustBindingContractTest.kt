@@ -75,6 +75,10 @@ class RustBindingContractTest {
         assertTrue("enableAssLibass" in appPrefFields, "Generated AppPreferences must carry enableAssLibass")
         assertTrue("enableLocalMediaRelay" in appPrefFields, "Generated AppPreferences must carry enableLocalMediaRelay")
         assertTrue("enableAutoFrameRate" in appPrefFields, "Generated AppPreferences must carry enableAutoFrameRate")
+        assertTrue("autoCheckUpdate" in appPrefFields, "Generated AppPreferences must carry autoCheckUpdate")
+
+        val updateInfoFields = uniffi.emby_core.AppUpdateInfo::class.java.declaredFields.map { it.name }.toSet()
+        assertTrue("isDismissed" in updateInfoFields, "Generated AppUpdateInfo must carry isDismissed")
 
         val diagSummaryFields = uniffi.emby_core.PlaybackDiagnosticsSummary::class.java.declaredFields
             .map { it.name }
@@ -106,6 +110,8 @@ class RustBindingContractTest {
             "recordPlaybackFailureSample",
             "getPlaybackDiagnosticsSummary",
             "clearPlaybackFailureSamples",
+            "checkAppUpdateAuto",
+            "dismissAppUpdate",
         )) {
             assertTrue(expected in embyCoreMethods, "Generated uniffi.emby_core.EmbyCore missing $expected")
         }

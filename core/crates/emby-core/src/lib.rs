@@ -628,6 +628,19 @@ impl EmbyCore {
             .await
     }
 
+    pub async fn check_app_update_auto(
+        &self,
+        current_version: String,
+        preferred_abi: String,
+    ) -> Result<Option<AppUpdateInfo>, CoreError> {
+        self.check_app_update_auto_impl(current_version, preferred_abi)
+            .await
+    }
+
+    pub async fn dismiss_app_update(&self, version: String) -> Result<(), CoreError> {
+        self.dismiss_app_update_impl(version).await
+    }
+
     pub async fn get_offline_queue_count(&self) -> Result<u32, CoreError> {
         Ok(self
             .store

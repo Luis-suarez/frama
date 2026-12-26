@@ -530,6 +530,7 @@ data class AppPreferences(
     val enableLocalMediaRelay: Boolean = true,
     val enableAutoFrameRate: Boolean = false,
     val updateSourceUrl: String? = null,
+    val autoCheckUpdate: Boolean = true,
 )
 
 data class EpisodePlaybackContext(
@@ -566,10 +567,11 @@ data class AppUpdateInfo(
     val apkSha256: String? = null,
     val apkSizeBytes: Long? = null,
     val notesPreview: String? = null,
-    val sourceLabel: String = "GitHub Releases",
+    val sourceLabel: String = "官方加速源 (Tokyo)",
+    val isDismissed: Boolean = false,
 ) {
     override fun toString(): String =
-        "AppUpdateInfo(currentVersion=$currentVersion, latestVersion=$latestVersion, hasUpdate=$hasUpdate, sourceLabel=$sourceLabel, apkDownloadUrl=${apkDownloadUrl?.let(::redactSensitiveText)})"
+        "AppUpdateInfo(currentVersion=$currentVersion, latestVersion=$latestVersion, hasUpdate=$hasUpdate, isDismissed=$isDismissed, sourceLabel=$sourceLabel, apkDownloadUrl=${apkDownloadUrl?.let(::redactSensitiveText)})"
 }
 
 sealed class FramaError(override val message: String) : Exception(message) {

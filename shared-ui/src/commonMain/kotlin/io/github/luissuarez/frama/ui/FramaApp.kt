@@ -24,13 +24,18 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.luissuarez.frama.domain.AppPreferences
+import io.github.luissuarez.frama.domain.AppUpdateInfo
 import io.github.luissuarez.frama.domain.BackendCapabilities
 import io.github.luissuarez.frama.domain.DeviceCapabilitySnapshot
 import io.github.luissuarez.frama.domain.EmbyRepository
@@ -61,6 +66,18 @@ import kotlin.time.TimeSource
 
 private const val COMPLETED_THRESHOLD_PERCENT = 95.0
 private const val RECENT_FAVORITE_OVERRIDE_WINDOW_MS = 20_000L
+private const val AUTO_UPDATE_STARTUP_DELAY_MS = 4_000L
+
+internal fun shouldShowAutoUpdatePrompt(
+    info: AppUpdateInfo?,
+    isMainScreen: Boolean,
+    serverMenuOpen: Boolean,
+): Boolean =
+    info != null &&
+        info.hasUpdate &&
+        !info.isDismissed &&
+        isMainScreen &&
+        !serverMenuOpen
 
 internal data class OptimisticFavoriteOverride(
     val serverId: String,
@@ -296,6 +313,10 @@ fun FramaApp(
         var homeNeedsRefresh by remember { mutableStateOf(false) }
         var statusError by remember { mutableStateOf<String?>(null) }
         var successToastMessage by remember { mutableStateOf<String?>(null) }
+        var availableAutoUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
+        var showAutoUpdatePrompt by remember { mutableStateOf(false) }
+        var autoUpdateCheckTriggered by remember { mutableStateOf(false) }
+        var autoStartUpdateNonce by remember { mutableStateOf(0L) }
 
         val homeListState = rememberLazyListState()
         val homeBrowseSession = remember { HomeBrowseSessionState() }
@@ -505,9 +526,47 @@ fun FramaApp(
             }
         }
 
+        // Delayed silent startup update check (runs at most once per process launch after Home settles;
+        // never blocks first frame, never interrupts video playback, and fails silently when offline).
+        LaunchedEffect(repository, latestHome?.activeServer?.id) {
+            if (autoUpdateCheckTriggered || latestHome == null) return@LaunchedEffect
+            autoUpdateCheckTriggered = true
+            delay(AUTO_UPDATE_STARTUP_DELAY_MS)
+            if (!appPreferences.autoCheckUpdate) return@LaunchedEffect
+            val info = runCatching {
+                repository.checkAppUpdateAuto(
+                    currentVersion = appVersion,
+                    preferredAbi = appUpdater.preferredAbi,
+                )
+            }.getOrNull()
+            if (info != null && info.hasUpdate) {
+                availableAutoUpdate = info
+                if (shouldShowAutoUpdatePrompt(info, screen is AppScreen.Main, serverMenuOpen)) {
+                    showAutoUpdatePrompt = true
+                }
+            }
+        }
+
         // Route system Back events consistently across Main shell, popovers, sub-pages, and Connect screen.
         LaunchedEffect(backPressEvents) {
             backPressEvents.collect {
+                if (showAutoUpdatePrompt) {
+                    showAutoUpdatePrompt = false
+                    scope.launch {
+                        delay(25L)
+                        val target = when (val cur = screen) {
+                            is AppScreen.Main -> when (cur.destination) {
+                                TvDestination.HOME -> homeFirstShelfFocus
+                                TvDestination.LIBRARIES -> hubFirstRailFocus
+                                TvDestination.SEARCH -> searchInputFocus
+                                TvDestination.SETTINGS -> settingsFirstCategoryFocus
+                            }
+                            else -> null
+                        }
+                        target?.let { runCatching { it.requestFocus() } }
+                    }
+                    return@collect
+                }
                 when (val cur = screen) {
                     is AppScreen.Player -> Unit // handled inside PlayerScreen
                     is AppScreen.Detail -> {
@@ -640,6 +699,7 @@ fun FramaApp(
                                 TvDestination.SETTINGS -> settingsFirstCategoryFocus
                             },
                             exitPromptArmed = mainExitPromptArmed,
+                            settingsHasUpdateBadge = availableAutoUpdate?.hasUpdate == true,
                             onRailFocusChanged = { focused ->
                                 railHasFocus = focused
                                 if (!focused) mainExitPromptArmed = false
@@ -806,6 +866,11 @@ fun FramaApp(
                                         deviceCapabilities = deviceCapabilities,
                                         railHasFocus = railHasFocus,
                                         firstCategoryFocusRequester = settingsFirstCategoryFocus,
+                                        initialAutoUpdate = availableAutoUpdate,
+                                        autoStartUpdateNonce = autoStartUpdateNonce,
+                                        onUpdateStateSynced = { synced ->
+                                            availableAutoUpdate = synced?.takeIf { it.hasUpdate }
+                                        },
                                         onSwitchServer = { serverId ->
                                             scope.launch {
                                                 screen = AppScreen.Loading
@@ -1014,6 +1079,39 @@ fun FramaApp(
                 }
             }
 
+            if (showAutoUpdatePrompt) {
+                availableAutoUpdate?.takeIf { it.hasUpdate }?.let { pendingUpdate ->
+                    AutoUpdatePromptOverlay(
+                        update = pendingUpdate,
+                        onUpdateNow = {
+                            showAutoUpdatePrompt = false
+                            autoStartUpdateNonce += 1L
+                            screen = AppScreen.Main(TvDestination.SETTINGS)
+                        },
+                        onRemindLater = {
+                            showAutoUpdatePrompt = false
+                            scope.launch {
+                                delay(25L)
+                                if (screen is AppScreen.Main) {
+                                    runCatching { homeFirstShelfFocus.requestFocus() }
+                                }
+                            }
+                        },
+                        onIgnoreVersion = {
+                            showAutoUpdatePrompt = false
+                            availableAutoUpdate = pendingUpdate.copy(isDismissed = true)
+                            scope.launch {
+                                runCatching { repository.dismissAppUpdate(pendingUpdate.latestVersion) }
+                                delay(25L)
+                                if (screen is AppScreen.Main) {
+                                    runCatching { homeFirstShelfFocus.requestFocus() }
+                                }
+                            }
+                        },
+                    )
+                }
+            }
+
             successToastMessage?.let { toast ->
                 CinemaSuccessToast(
                     message = toast,
@@ -1121,4 +1219,135 @@ fun FramaStartupRecoveryScreen(
             }
         }
     }
+}
+
+@Composable
+private fun AutoUpdatePromptOverlay(
+    update: AppUpdateInfo,
+    onUpdateNow: () -> Unit,
+    onRemindLater: () -> Unit,
+    onIgnoreVersion: () -> Unit,
+) {
+    val updateNowFocus = remember { FocusRequester() }
+    val remindLaterFocus = remember { FocusRequester() }
+    val ignoreFocus = remember { FocusRequester() }
+
+    LaunchedEffect(update.latestVersion) {
+        for (attempt in 0 until 6) {
+            withFrameNanos { }
+            if (runCatching { updateNowFocus.requestFocus() }.isSuccess) break
+            delay(25L)
+        }
+    }
+
+    val cardShape = RoundedCornerShape(FramaTokens.PanelCorner)
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xC2050508))
+            .padding(horizontal = FramaTokens.OverscanHorizontal, vertical = FramaTokens.OverscanVertical),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 600.dp)
+                .clip(cardShape)
+                .background(FramaTokens.Surface)
+                .border(1.dp, FramaTokens.AccentGold.copy(alpha = 0.42f), cardShape)
+                .padding(28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FramaVectorIcon(
+                    kind = FramaIconKind.UPDATE,
+                    tint = FramaTokens.AccentGold,
+                    size = 24.dp,
+                )
+                Text(
+                    text = "发现新版本 ${update.latestVersion}",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = FramaTokens.TextPrimary,
+                )
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CinemaBadge(text = "当前 v${update.currentVersion}")
+                CinemaBadge(text = update.sourceLabel, accent = true)
+                update.apkSizeBytes?.takeIf { it > 0L }?.let { bytes ->
+                    CinemaBadge(text = formatUpdateOverlayBytes(bytes))
+                }
+                if (!update.apkSha256.isNullOrBlank()) {
+                    CinemaBadge(text = "SHA-256 校验")
+                }
+            }
+
+            val notes = update.notesPreview?.takeIf { it.isNotBlank() }
+                ?: "已验证官方签名与 SHA-256 摘要，点击立即更新自动下载并安装。"
+            Text(
+                text = notes,
+                style = MaterialTheme.typography.bodyLarge,
+                color = FramaTokens.TextSecondary,
+                maxLines = 5,
+                overflow = TextOverflow.Ellipsis,
+            )
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CinemaActionButton(
+                    text = "立即更新",
+                    icon = FramaIconKind.UPDATE,
+                    primary = true,
+                    modifier = Modifier
+                        .focusRequester(updateNowFocus)
+                        .focusProperties {
+                            up = updateNowFocus
+                            down = updateNowFocus
+                            left = updateNowFocus
+                            right = remindLaterFocus
+                        },
+                    onClick = onUpdateNow,
+                )
+                CinemaActionButton(
+                    text = "稍后提醒",
+                    primary = false,
+                    modifier = Modifier
+                        .focusRequester(remindLaterFocus)
+                        .focusProperties {
+                            up = remindLaterFocus
+                            down = remindLaterFocus
+                            left = updateNowFocus
+                            right = ignoreFocus
+                        },
+                    onClick = onRemindLater,
+                )
+                CinemaActionButton(
+                    text = "忽略此版本",
+                    primary = false,
+                    modifier = Modifier
+                        .focusRequester(ignoreFocus)
+                        .focusProperties {
+                            up = ignoreFocus
+                            down = ignoreFocus
+                            left = remindLaterFocus
+                            right = ignoreFocus
+                        },
+                    onClick = onIgnoreVersion,
+                )
+            }
+        }
+    }
+}
+
+private fun formatUpdateOverlayBytes(bytes: Long): String {
+    val mb = bytes.toDouble() / (1024.0 * 1024.0)
+    val tenths = (mb * 10.0).toLong()
+    return "${tenths / 10}.${tenths % 10} MB"
 }

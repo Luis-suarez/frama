@@ -408,6 +408,8 @@ pub struct GithubReleaseAssetDto {
     pub browser_download_url: String,
     #[serde(default, deserialize_with = "de_u64_flexible")]
     pub size: u64,
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1539,21 +1541,25 @@ mod tests {
                 name: "frama-v1.1.0-arm64-v8a-release.apk".into(),
                 browser_download_url: "https://github.com/org/repo/releases/download/v1.1.0/frama-v1.1.0-arm64-v8a-release.apk".into(),
                 size: 10_000_000,
+                sha256: None,
             },
             GithubReleaseAssetDto {
                 name: "frama-v1.1.0-armeabi-v7a-release.apk".into(),
                 browser_download_url: "https://github.com/org/repo/releases/download/v1.1.0/frama-v1.1.0-armeabi-v7a-release.apk".into(),
                 size: 9_000_000,
+                sha256: None,
             },
             GithubReleaseAssetDto {
                 name: "frama-v1.1.0-universal-release.apk".into(),
                 browser_download_url: "https://github.com/org/repo/releases/download/v1.1.0/frama-v1.1.0-universal-release.apk".into(),
                 size: 14_000_000,
+                sha256: None,
             },
             GithubReleaseAssetDto {
                 name: "SHA256SUMS.txt".into(),
                 browser_download_url: "https://github.com/org/repo/releases/download/v1.1.0/SHA256SUMS.txt".into(),
                 size: 256,
+                sha256: None,
             },
         ];
 

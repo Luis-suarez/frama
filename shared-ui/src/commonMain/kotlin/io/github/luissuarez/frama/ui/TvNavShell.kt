@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -130,6 +131,7 @@ fun TvNavigationShell(
     serverPillFocusRequester: FocusRequester = remember { FocusRequester() },
     downFocusTarget: FocusRequester? = null,
     exitPromptArmed: Boolean,
+    settingsHasUpdateBadge: Boolean = false,
     onRailFocusChanged: (Boolean) -> Unit,
     onSelectDestination: (TvDestination) -> Unit,
     onToggleServerMenu: ((Boolean) -> Unit)? = null,
@@ -227,6 +229,7 @@ fun TvNavigationShell(
                     TopNavPillItem(
                         destination = dest,
                         selected = dest == activeDestination,
+                        showBadgeDot = dest == TvDestination.SETTINGS && settingsHasUpdateBadge,
                         focusRequester = railFocusRequesters.getValue(dest),
                         downFocusTarget = downFocusTarget,
                         onClick = { onSelectDestination(dest) },
@@ -577,6 +580,7 @@ private fun ServerDropdownActionRow(
 private fun TopNavPillItem(
     destination: TvDestination,
     selected: Boolean,
+    showBadgeDot: Boolean = false,
     focusRequester: FocusRequester,
     downFocusTarget: FocusRequester? = null,
     onClick: () -> Unit,
@@ -642,6 +646,14 @@ private fun TopNavPillItem(
             color = fg,
             maxLines = 1,
         )
+        if (showBadgeDot) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(if (focused) FramaTokens.OnFocusFill else FramaTokens.AccentGold),
+            )
+        }
     }
 }
 

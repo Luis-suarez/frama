@@ -568,8 +568,11 @@ pub struct AppPreferences {
     /// Enable automatic display refresh-rate matching (AFR) during playback (default false).
     pub enable_auto_frame_rate: bool,
     /// Optional custom OTA manifest URL (e.g. `http://192.168.1.10:18899/update.json`)
-    /// or GitHub mirror prefix (e.g. `https://mirror.example.com/`). Empty/None uses official GitHub Releases.
+    /// or GitHub mirror prefix (e.g. `https://mirror.example.com/`). Empty/None uses the
+    /// official OCI Tokyo OTA mirror with automatic GitHub Releases fallback.
     pub update_source_url: Option<String>,
+    /// Silently check for app updates shortly after startup (12h cooldown, default true).
+    pub auto_check_update: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -611,6 +614,8 @@ pub struct AppUpdateInfo {
     pub apk_size_bytes: Option<u64>,
     pub notes_preview: Option<String>,
     pub source_label: String,
+    /// True when the user previously chose "Ignore this version" for `latest_version`.
+    pub is_dismissed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

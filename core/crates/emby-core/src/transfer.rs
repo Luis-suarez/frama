@@ -14,10 +14,10 @@ use url::Url;
 use crate::mappers::now_epoch_secs;
 use crate::routing::{
     normalize_app_preferences, preferences_from_snapshot, PROFILE_PREFERENCE_KEYS,
-    SETTING_AUTO_PLAY_NEXT, SETTING_AUTO_SKIP_INTRO, SETTING_BUFFER_PRESET,
-    SETTING_ENABLE_ASS_LIBASS, SETTING_ENABLE_AUTO_FRAME_RATE, SETTING_ENABLE_LOCAL_MEDIA_RELAY,
-    SETTING_SUBTITLE_BOTTOM, SETTING_SUBTITLE_SCALE, SETTING_SUBTITLE_STYLE,
-    SETTING_UPDATE_SOURCE_URL,
+    SETTING_AUTO_CHECK_UPDATE, SETTING_AUTO_PLAY_NEXT, SETTING_AUTO_SKIP_INTRO,
+    SETTING_BUFFER_PRESET, SETTING_ENABLE_ASS_LIBASS, SETTING_ENABLE_AUTO_FRAME_RATE,
+    SETTING_ENABLE_LOCAL_MEDIA_RELAY, SETTING_SUBTITLE_BOTTOM, SETTING_SUBTITLE_SCALE,
+    SETTING_SUBTITLE_STYLE, SETTING_UPDATE_SOURCE_URL,
 };
 use crate::types::{AppPreferences, ConfigImportReport, CoreError, ImportedServerHint, ServerKind};
 use crate::EmbyCore;
@@ -74,6 +74,10 @@ fn default_enable_local_media_relay() -> bool {
     true
 }
 
+fn default_auto_check_update() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PurePreferencesPayload {
     default_buffer_preset: String,
@@ -88,6 +92,8 @@ struct PurePreferencesPayload {
     enable_local_media_relay: bool,
     #[serde(default)]
     enable_auto_frame_rate: bool,
+    #[serde(default = "default_auto_check_update")]
+    auto_check_update: bool,
     update_source_url: Option<String>,
 }
 
@@ -363,6 +369,7 @@ impl EmbyCore {
                 enable_ass_libass: prefs.enable_ass_libass,
                 enable_local_media_relay: prefs.enable_local_media_relay,
                 enable_auto_frame_rate: prefs.enable_auto_frame_rate,
+                auto_check_update: prefs.auto_check_update,
                 update_source_url: sanitize_transfer_update_source(
                     prefs.update_source_url.as_deref(),
                 ),
@@ -410,6 +417,7 @@ impl EmbyCore {
             enable_ass_libass: snapshot.preferences.enable_ass_libass,
             enable_local_media_relay: snapshot.preferences.enable_local_media_relay,
             enable_auto_frame_rate: snapshot.preferences.enable_auto_frame_rate,
+            auto_check_update: snapshot.preferences.auto_check_update,
             update_source_url: None,
         })?;
         let fallback_update_source =
@@ -541,6 +549,11 @@ impl EmbyCore {
                 } else {
                     "false"
                 };
+                let auto_check_update = if normalized_prefs.auto_check_update {
+                    "true"
+                } else {
+                    "false"
+                };
                 let pref_entries = [
                     (
                         SETTING_BUFFER_PRESET,
@@ -557,6 +570,7 @@ impl EmbyCore {
                     (SETTING_ENABLE_ASS_LIBASS, enable_libass),
                     (SETTING_ENABLE_LOCAL_MEDIA_RELAY, enable_relay),
                     (SETTING_ENABLE_AUTO_FRAME_RATE, enable_afr),
+                    (SETTING_AUTO_CHECK_UPDATE, auto_check_update),
                 ];
 
                 db.import_profile_transfer_in_tx(

@@ -1,5 +1,6 @@
 package io.github.luissuarez.frama.ui
 
+import io.github.luissuarez.frama.domain.AppUpdateInfo
 import io.github.luissuarez.frama.domain.EpisodeItem
 import io.github.luissuarez.frama.player.BufferPreset
 import kotlin.test.Test
@@ -104,5 +105,25 @@ class TvNavigationAndAutoNextTest {
         }
         assertEquals(BufferPreset.STANDARD_LOW_RAM, BufferPreset.fromStorageKey(null))
         assertEquals(BufferPreset.STANDARD_LOW_RAM, BufferPreset.fromStorageKey("invalid"))
+    }
+
+    @Test
+    fun autoUpdatePromptOnlyShowsForUndismissedUpdateOnMainScreenWithoutOverlay() {
+        val available = AppUpdateInfo(
+            currentVersion = "0.1.0",
+            latestVersion = "v0.1.1",
+            hasUpdate = true,
+            releaseUrl = "https://github.com/Luis-suarez/frama/releases/tag/v0.1.1",
+            apkDownloadUrl = "https://objectstorage.ap-tokyo-1.oraclecloud.com/n/demo/b/frama-ota/o/releases/v0.1.1/frama-v0.1.1-armeabi-v7a-release.apk",
+            apkSha256 = "a284d922eef415ffb6e633c292f26df69a417fb8f132242268b0edd5040e842f",
+            sourceLabel = "官方加速源 (Tokyo)",
+            isDismissed = false,
+        )
+        assertTrue(shouldShowAutoUpdatePrompt(available, isMainScreen = true, serverMenuOpen = false))
+        assertFalse(shouldShowAutoUpdatePrompt(available, isMainScreen = false, serverMenuOpen = false))
+        assertFalse(shouldShowAutoUpdatePrompt(available, isMainScreen = true, serverMenuOpen = true))
+        assertFalse(shouldShowAutoUpdatePrompt(available.copy(isDismissed = true), isMainScreen = true, serverMenuOpen = false))
+        assertFalse(shouldShowAutoUpdatePrompt(available.copy(hasUpdate = false), isMainScreen = true, serverMenuOpen = false))
+        assertFalse(shouldShowAutoUpdatePrompt(null, isMainScreen = true, serverMenuOpen = false))
     }
 }
