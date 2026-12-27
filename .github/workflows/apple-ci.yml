@@ -1,0 +1,66 @@
+name: Frama Apple Native CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "core/**"
+      - "apple/**"
+      - "scripts/**"
+      - ".github/workflows/apple-ci.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "core/**"
+      - "apple/**"
+      - "scripts/**"
+      - ".github/workflows/apple-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frama-apple-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apple-native-build-and-audit:
+    name: Apple Native (macOS + iOS/iPadOS + LGPL Zero-GPL Gate)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust + Apple targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+
+      - name: Cache Rust cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+
+      - name: Build multi-platform EmbyCoreFFI.xcframework & UniFFI Swift bindings
+        run: ./core/scripts/build-apple.sh --release
+
+      - name: Build replaceable MH_DYLIB FramaMpvDynamic.xcframework (LGPL Shared Library)
+        run: ./apple/scripts/build-mpv-dynamic-xcframework.sh
+
+      - name: Run FramaCoreKit, FramaPlayerKit (LGPL Zero-GPL runtime audit), and FramaSharedUI tests
+        run: swift test --package-path apple
+
+      - name: Generate FramaApple.xcodeproj via XcodeGen & build FramaMac + FramaiOS
+        run: |
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          cd apple && xcodegen generate
+          xcodebuild -project FramaApple.xcodeproj -scheme FramaMac -configuration Release CODE_SIGNING_ALLOWED=NO build
+          xcodebuild -project FramaApple.xcodeproj -scheme FramaiOS -sdk iphonesimulator -configuration Debug CODE_SIGNING_ALLOWED=NO build
+
+      - name: Package & verify signed macOS Frama.app + DMG compliance
+        run: |
+          ./apple/scripts/package-macos-app.sh --release --skip-rust
+          ./apple/scripts/verify-apple-compliance.sh

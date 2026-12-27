@@ -46,6 +46,31 @@ To modify and relink `media3-ffmpeg-decoder` (`libffmpegJNI.so`) or `libass-andr
 
 ---
 
+## Apple Native Runtime Dependencies (`apple/` — macOS + iOS / iPadOS)
+
+For Apple distributions, Frama **strictly prohibits `--enable-gpl`** and enforces a strict platform compliance split:
+- **macOS Notarized DMG & Sparkle Distribution**: Links all LGPL/permissive multimedia libraries exclusively through a single replaceable **`MH_DYLIB` dynamic shared framework** (`Frama.app/Contents/Frameworks/FramaMpvDynamic.framework`, built via `apple/scripts/build-mpv-dynamic-xcframework.sh` with 0 bytes statically linked into `FramaMac`), satisfying **LGPL-2.1 §6(b) & LGPL-3.0 §4(d)(1) (Shared Library Mechanism)**.
+- **iOS / iPadOS App Store & TestFlight Distribution**: Does **NOT** link `FramaMpvDynamic` (zero `gmp` / `nettle` / `gnutls` / LGPL-3.0 code and zero third-party TLS/crypto libraries inside FairPlay packages); instead dynamically links **`FramaFFmpegDynamic.framework`** — a clean, reproducible **pure LGPL-2.1** build of **FFmpeg 7.1.1** (`--disable-gpl --disable-version3 --disable-nonfree --disable-gnutls --disable-openssl --disable-gmp`, built from official upstream source via `apple/scripts/build-ios-ffmpeg-lgpl21.sh`) paired with Apple native `VideoToolbox`, `AVSampleBufferDisplayLayer`, `AVSampleBufferAudioRenderer`, and `AVPictureInPictureController`.
+
+| Component | Version | License | Upstream Source & Platform Scope |
+| :--- | :--- | :--- | :--- |
+| **FramaFFmpegDynamic** (`FFmpeg` `libavformat`, `libavcodec`, `libavutil`, `libswresample`, `libswscale` — pure LGPL-2.1, no TLS/crypto) | `7.1.1` | **LGPL-2.1-or-later** (iOS / iPadOS dynamic `MH_DYLIB` `.framework`; 0 GPL, 0 LGPL-3.0) | https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz (`SHA-256: 733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1`) — reproducible build via `apple/scripts/build-ios-ffmpeg-lgpl21.sh` |
+| **FramaMpvDynamic** (from `MPVKit` non-GPL product; `*-GPL` & `Libsmbclient` excluded) | `1.1.1` | **LGPL-2.1-or-later / LGPL-3.0-or-later** (macOS replaceable `MH_DYLIB` `.framework` only) | https://github.com/mpvkit/MPVKit/tree/1.1.1 — verified via `avutil_configuration()` & Mach-O audit (`otool -L`) |
+| **FFmpeg** (`libavcodec`, `libavdevice`, `libavfilter`, `libavformat`, `libavutil`, `libswresample`, `libswscale`) | `8.0` | **LGPL-2.1-or-later / LGPL-3.0-or-later** (macOS dynamic framework only) | https://git.ffmpeg.org/ffmpeg.git — VideoToolbox & AudioToolbox hardware-accelerated build |
+| **libmpv** | `0.40+` | **LGPL-2.1-or-later** (macOS dynamic framework only) | https://github.com/mpv-player/mpv |
+| **libplacebo** & **libdovi** | `7.387.0` / `3.3.2` | **LGPL-2.1-or-later** / **MIT** (macOS dynamic framework only) | https://code.videolan.org/videolan/libplacebo & https://github.com/quietvoid/dovi_tool |
+| **GnuTLS** / **GMP** / **Nettle** / **Hogweed** | `3.8.11` / `6.3.0` / `3.10` | **LGPL-2.1-or-later** / **LGPL-3.0-or-later** (macOS dynamic framework only; excluded on iOS) | https://gitlab.com/gnutls/gnutls & https://gmplib.org |
+| **OpenSSL** (`libssl`, `libcrypto`) | `3.3.5` | **Apache-2.0** (macOS dynamic framework only) | https://github.com/openssl/openssl |
+| **libbluray** & **uchardet** | `1.3.4` / `0.0.8` | **LGPL-2.1-or-later** / **MPL-1.1** (macOS dynamic framework only) | https://code.videolan.org/videolan/libbluray |
+| **libass** / **HarfBuzz** / **FriBidi** / **FreeType** / **libunibreak** | `0.17.5` | **ISC** / **MIT** / **LGPL-2.1-or-later** / **FTL** / **zlib** (macOS dynamic framework only) | https://github.com/libass/libass |
+| **dav1d** / **uavs3d** / **Little-CMS 2** / **LuaJIT** | `1.5.3` / `1.2` / `2.17.0` / `2.1` | **BSD-2-Clause** / **BSD-3-Clause** / **MIT** / **MIT** (macOS dynamic framework only) | https://code.videolan.org/videolan/dav1d & https://github.com/uavs3/uavs3d |
+| **MoltenVK** & **shaderc** | `1.4.2` / `2025.5.0` | **Apache-2.0** (macOS dynamic framework only) | https://github.com/KhronosGroup/MoltenVK |
+| **Sparkle** (macOS only; excluded on iOS/iPadOS) | `2.11.1` | **MIT** | https://github.com/sparkle-project/Sparkle/tree/2.11.1 (EdDSA-verified macOS appcast updater) |
+
+To replace or relink `FramaMpvDynamic.framework` with a user-modified LGPL `libmpv` / `FFmpeg` build on macOS, overwrite `Frama.app/Contents/Frameworks/FramaMpvDynamic.framework` with a compatible `MH_DYLIB` exporting `mpv_*` and `avutil_configuration`, then re-sign via `codesign --force --sign - Frama.app/Contents/Frameworks/FramaMpvDynamic.framework && codesign --force --sign - Frama.app`.
+
+---
+
 ## Rust Core Dependencies (`core/`)
 
 All transitive Rust crates in [core/Cargo.lock](core/Cargo.lock) are enforced in CI via [core/deny.toml](core/deny.toml) and [scripts/check-rust-licenses.py](scripts/check-rust-licenses.py) to use **MPL-2.0** or permissive licenses only (zero GPL/AGPL-only Rust crates). Key crates include:

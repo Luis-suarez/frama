@@ -1,0 +1,201 @@
+name: FramaApple
+options:
+  bundleIdPrefix: io.github.luissuarez.frama
+  deploymentTarget:
+    macOS: "14.0"
+    iOS: "17.0"
+    tvOS: "17.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+  defaultConfig: Release
+
+configs:
+  Debug: debug
+  Release: release
+
+packages:
+  FramaLocalPackage:
+    path: .
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle.git
+    exactVersion: 2.11.1
+
+settings:
+  base:
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "200"
+    SWIFT_VERSION: "5.0"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+
+targets:
+  FramaMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/FramaMac
+      - path: Resources/macOS/AppIcon.icns
+        buildPhase: resources
+      - path: Resources/macOS/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: ../LICENSE
+        buildPhase: resources
+      - path: ../THIRD_PARTY_NOTICES.md
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.luissuarez.frama.macos
+        PRODUCT_NAME: "Frama"
+        EXECUTABLE_NAME: "FramaMac"
+        INFOPLIST_FILE: Resources/macOS/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Resources/macOS/FramaMac.entitlements
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
+        HARDENED_RUNTIME: YES
+    dependencies:
+      - package: FramaLocalPackage
+        product: FramaCoreKit
+      - package: FramaLocalPackage
+        product: FramaPlayerKit
+      - package: FramaLocalPackage
+        product: FramaSharedUI
+      - package: Sparkle
+        product: Sparkle
+        embed: true
+      - framework: Artifacts/FramaMpvDynamic.xcframework
+        embed: true
+    postBuildScripts:
+      - name: Strip Headers/Modules, Sparkle Downloader.xpc and Inside-Out Re-Sign for App Sandbox Compliance
+        basedOnDependencyAnalysis: false
+        script: |
+          SIGN_ID="${EXPANDED_CODE_SIGN_IDENTITY:--}"
+          for fw in "${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}"/*.framework; do
+            [[ -d "${fw}" ]] || continue
+            rm -rf "${fw}/Headers" "${fw}/PrivateHeaders" "${fw}/Modules" \
+                   "${fw}/Versions/A/Headers" "${fw}/Versions/A/PrivateHeaders" "${fw}/Versions/A/Modules" \
+                   "${fw}/Versions/B/Headers" "${fw}/Versions/B/PrivateHeaders" "${fw}/Versions/B/Modules"
+          done
+          MPV_FW="${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}/FramaMpvDynamic.framework"
+          if [[ -d "${MPV_FW}" ]]; then
+            if [[ "${SIGN_ID}" == "-" ]]; then
+              /usr/bin/codesign --force --sign - --timestamp=none "${MPV_FW}"
+            else
+              /usr/bin/codesign --force --options runtime --timestamp --sign "${SIGN_ID}" "${MPV_FW}"
+            fi
+          fi
+          SPARKLE_FW="${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}/Sparkle.framework"
+          rm -rf "${SPARKLE_FW}/Versions/B/XPCServices/Downloader.xpc"
+          rm -rf "${SPARKLE_FW}/XPCServices/Downloader.xpc"
+          if [[ -d "${SPARKLE_FW}" ]]; then
+            for nested in \
+              "${SPARKLE_FW}/Versions/B/XPCServices/Installer.xpc" \
+              "${SPARKLE_FW}/Versions/B/Autoupdate" \
+              "${SPARKLE_FW}/Versions/B/Updater.app"; do
+              if [[ -e "${nested}" ]]; then
+                if [[ "${SIGN_ID}" == "-" ]]; then
+                  /usr/bin/codesign --force --preserve-metadata=identifier --sign - --timestamp=none "${nested}"
+                else
+                  /usr/bin/codesign --force --options runtime --timestamp --preserve-metadata=identifier --sign "${SIGN_ID}" "${nested}"
+                fi
+              fi
+            done
+            if [[ "${SIGN_ID}" == "-" ]]; then
+              /usr/bin/codesign --force --sign - --timestamp=none "${SPARKLE_FW}"
+            else
+              /usr/bin/codesign --force --options runtime --timestamp --sign "${SIGN_ID}" "${SPARKLE_FW}"
+            fi
+          fi
+
+  FramaiOS:
+    type: application
+    platform: iOS
+    scheme:
+      testTargets:
+        - FramaiOSTests
+      gatherCoverageData: false
+    preBuildScripts:
+      - name: "Verify iOS EmbyCoreFFI and FramaFFmpegDynamic Slices"
+        basedOnDependencyAnalysis: false
+        script: |
+          if [[ ! -d "${SRCROOT}/Artifacts/EmbyCoreFFI.xcframework/ios-arm64" ]]; then
+            echo "error: Missing ios-arm64 slice in apple/Artifacts/EmbyCoreFFI.xcframework. Install full Xcode iPhoneOS.sdk and run ../core/scripts/build-apple.sh --release first." >&2
+            exit 1
+          fi
+          if [[ ! -d "${SRCROOT}/Artifacts/FramaFFmpegDynamic.xcframework/ios-arm64" ]]; then
+            echo "error: Missing ios-arm64 slice in apple/Artifacts/FramaFFmpegDynamic.xcframework. Run ./scripts/build-ios-ffmpeg-lgpl21.sh first." >&2
+            exit 1
+          fi
+    sources:
+      - path: Sources/FramaiOS
+      - path: Resources/iOS/Assets.xcassets
+      - path: Resources/iOS/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: ../LICENSE
+        buildPhase: resources
+      - path: ../THIRD_PARTY_NOTICES.md
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.luissuarez.frama.ios
+        PRODUCT_NAME: "Frama"
+        EXECUTABLE_NAME: "FramaiOS"
+        INFOPLIST_FILE: Resources/iOS/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Resources/iOS/FramaiOS.entitlements
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+    dependencies:
+      - package: FramaLocalPackage
+        product: FramaCoreKit
+      - package: FramaLocalPackage
+        product: FramaPlayerKit
+      - package: FramaLocalPackage
+        product: FramaSharedUI
+      - framework: Artifacts/FramaFFmpegDynamic.xcframework
+        embed: true
+    postBuildScripts:
+      - name: Strip Embedded iOS Framework Headers/Modules and Re-Sign for App Store Compliance
+        basedOnDependencyAnalysis: false
+        script: |
+          SIGN_ID="${EXPANDED_CODE_SIGN_IDENTITY:--}"
+          for fw in "${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}"/*.framework; do
+            [[ -d "${fw}" ]] || continue
+            rm -rf "${fw}/Headers" "${fw}/PrivateHeaders" "${fw}/Modules"
+            if [[ "${SIGN_ID}" == "-" ]]; then
+              /usr/bin/codesign --force --sign - --timestamp=none "${fw}"
+            else
+              /usr/bin/codesign --force --sign "${SIGN_ID}" --preserve-metadata=identifier,entitlements --timestamp=none "${fw}"
+            fi
+          done
+
+  FramaiOSTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/FramaPlayerKitTests
+        excludes:
+          - Fixtures
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.luissuarez.frama.ios.tests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Frama.app/FramaiOS"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+    dependencies:
+      - target: FramaiOS
+      - package: FramaLocalPackage
+        product: FramaPlayerKit
+      - package: FramaLocalPackage
+        product: FramaCoreKit
+
+  FramaTVStub:
+    type: application
+    platform: tvOS
+    sources:
+      - path: Sources/FramaTVStub
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.luissuarez.frama.tvos
+        PRODUCT_NAME: "Frama tvOS Stub"
+        GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - package: FramaLocalPackage
+        product: FramaCoreKit

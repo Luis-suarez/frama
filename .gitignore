@@ -33,10 +33,17 @@ google-services.json
 android-tv/src/main/jniLibs/**/*.so
 shared-ui/src/androidMain/kotlin/uniffi/
 
-# Apple / Xcode (future clients/apple)
+# Apple / Xcode / SwiftPM
 DerivedData/
 *.xcuserstate
 *.xcworkspace/xcuserdata/
+apple/.build/
+apple/.swiftpm/
+apple/Artifacts/
+apple/Sources/FramaCoreKit/Generated/
+apple/dist/
+apple/FramaApple.xcodeproj/
+*.dmg
 
 # Secrets & local env
 .env
