@@ -49,7 +49,7 @@ flowchart TB
     end
 
     subgraph Apple["Apple 阵营（全端扩展：macOS + iOS/iPadOS 优先，tvOS 预留壳层）"]
-        AppleUI["SwiftUI (macOS / iOS / tvOS)<br/>macOS: FramaMpvDynamic (LGPL MH_DYLIB · Metal/EDR + libass)<br/>iOS/iPadOS: AVFoundation (FairPlay 合规 + HLS 回环中继)"]
+        AppleUI["SwiftUI (macOS / iOS / tvOS)<br/>macOS: FramaMpvDynamic (LGPL MH_DYLIB · Metal/EDR + libass)<br/>iOS/iPadOS: FramaFFmpegDynamic (LGPL-2.1 · VideoToolbox + AVSampleBufferDisplayLayer)"]
     end
 
     subgraph Bridge["跨语言绑定层（严禁 commonMain 依赖 JNA）"]
@@ -79,7 +79,7 @@ flowchart TB
 ### 2.1 关键架构公理
 
 1. **首版即 CMP 起步，零 Android 运行时损耗**：Android 走原生 ART（不带 JRE），共享 UI 写在 `commonMain`，后续扩手机与 Windows 无需二次迁移。
-2. **Apple 全系采用统一原生 SwiftUI**：统一工程拆分为 `FramaCoreKit`（UniFFI Swift）+ `FramaPlayerKit`（`KSPlayer/MPVKit`）+ `FramaSharedUI` + 平台薄壳，一次性消灭 macOS 打包 JRE 与 CMP Desktop 叠层/HDR 难题；按真机可测闭环优先落地 `macOS + iOS/iPadOS`（Rust Tier 1/2），`tvOS`（Tier 3）预留外壳待真机/社区实测 DV/HDR/AFR 后发布。
+2. **Apple 全系采用统一原生 SwiftUI**：统一工程拆分为 `FramaCoreKit`（UniFFI Swift）+ `FramaPlayerKit`（macOS `FramaMpvDynamic` LGPL 动态库 / iOS `FramaFFmpegDynamic` LGPL-2.1 + `VideoToolbox` + `AVSampleBufferDisplayLayer`）+ `FramaSharedUI` + 平台薄壳，一次性消灭 macOS 打包 JRE 与 CMP Desktop 叠层/HDR 难题；按真机可测闭环优先落地 `macOS + iOS/iPadOS`（Rust Tier 1/2），`tvOS`（Tier 3）预留外壳待真机/社区实测 DV/HDR/AFR 后发布。
 3. **状态机精准拆分**：业务级播放会话与策略状态机（选源容灾、默认轨规则、10～15 秒节流上报、离线重试、自动下一集）放 Rust Core；播放器传输态（`BUFFERING/PLAYING`）、帧级音画同步、字幕渲染、每秒进度条与长按 Seek 预览必须留在原生 `PlayerEngine` / UI 层。
 4. **UniFFI JNA 严格隔离**：官方 `uniffi-bindgen` 生成的 Kotlin 代码依赖 JVM/Android 专属 JNA，`commonMain` 只定义纯 Kotlin 接口与模型，严禁 `import uniffi.*`。
 5. **视频字节流绝不经过 Rust FFI**：Rust Core 解析出直连 URL 与轨道元数据后，由原生播放器直接拉流硬解。
@@ -94,7 +94,7 @@ flowchart TB
 | :--- | :--- | :--- |
 | **Android TV / Android** | 当前主力核 `Media3` + FFmpeg 音频扩展 + `libass` 覆盖层；后续视分层失败样本达门槛后条件式评估 `libmpv` 容灾核 | 首版直接通过 `SurfaceView` 原生零叠层损耗落地；严禁将 HDR/DV 切给 `libmpv` |
 | **Windows（PoC 选项）** | 必须接 `libmpv`；需处理 **Swing/AWT (`SwingPanel`) 与 Skiko Compose 透明 OSD 的 Airspace 图层穿透冲突**，且需接受 `jlink` JRE 体积（约 60～120 MB） | 从架构承诺降级为 **PoC 选项**：2 天验证 W1（透明顶层 OSD），不达标即切 **W3（Compose 浏览 + mpv 自绘 OSD）** |
-| **Apple 全系** | `macOS` 采用独立可替换 `MH_DYLIB` `FramaMpvDynamic`（LGPL `libmpv` + Metal/EDR HDR + `libass`）；`iOS / iPadOS` 采用 FairPlay 合规的纯原生 `AVFoundation`（配合 Rust `frama-proxy` HLS 清单重写与服务端转封装协商） | 先真机闭环交付 `macOS + iOS/iPadOS`（复用 70%～85% 底座），`tvOS` 预留壳层待真机验证后发布 |
+| **Apple 全系** | `macOS` 采用独立可替换 `MH_DYLIB` `FramaMpvDynamic`（LGPL `libmpv` + Metal/EDR HDR + `libass`）；`iOS / iPadOS` 采用纯净 LGPL-2.1 `FramaFFmpegDynamic`（零 GPL / LGPL-3.0 / 外置 TLS）+ 原生 `VideoToolbox` + `AVSampleBufferDisplayLayer` / `AVSampleBufferAudioRenderer`（4K HDR10/HLG/Dolby Vision + 全格式 MKV 原生 PiP） | 先真机闭环交付 `macOS + iOS/iPadOS`（复用 70%～85% 底座），`tvOS` 预留壳层待真机验证后发布 |
 
 ---
 
