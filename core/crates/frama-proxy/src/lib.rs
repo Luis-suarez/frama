@@ -5061,7 +5061,14 @@ mod tests {
         let rfc8215_loopback: IpAddr = "64:ff9b:1::7f00:1".parse().unwrap();
         assert!(is_loopback_ip(rfc8215_loopback));
 
-        let rfc8215_lan: IpAddr = "64:ff9b:1::1".parse().unwrap();
+        let rfc8215_zero_net: IpAddr = "64:ff9b:1::1".parse().unwrap();
+        assert!(!is_loopback_ip(rfc8215_zero_net));
+        assert!(
+            emby_api::net_guard::is_always_blocked_cross_origin_ip(rfc8215_zero_net),
+            "RFC 8215 64:ff9b:1::1 embeds 0.0.0.1 and must stay always-blocked"
+        );
+
+        let rfc8215_lan: IpAddr = "64:ff9b:1::10.0.0.1".parse().unwrap();
         assert!(!is_loopback_ip(rfc8215_lan));
         assert!(
             is_private_lan_ip(rfc8215_lan),
@@ -5202,16 +5209,17 @@ mod tests {
             vec!["198.18.0.42:443".parse::<SocketAddr>().unwrap()]
         );
 
-        // 4. Under detected OS system HTTP proxy (e.g. Clash Mi `127.0.0.1:7890`), custom Fake-IPs
-        //    (`172.19.x.x`, `100.64.x.x`, `10.x.x.x`, `fc00::42`) and poisoned placeholders pass
-        //    validation, while metadata (`169.254.169.254`) and home LAN (`192.168.1.1`) still block!
+        // 4. Under detected OS system HTTP proxy (e.g. Clash Mi `127.0.0.1:7890`), standard Fake-IPs
+        //    (`198.18.x.x`, `172.19.x.x`, `100.64.x.x`, `fc00::42`) and sinkhole placeholders (`0.0.0.0`, `::`)
+        //    pass validation, while loopback (`127.0.0.1`), metadata (`169.254.169.254`), and unrouted
+        //    RFC1918 LAN (`10.8.0.42`, `192.168.1.1`) strictly fail closed against proxy DIRECT SSRF!
         for allowed in [
+            "198.18.0.42:443",
             "172.19.0.42:443",
             "100.64.0.88:443",
-            "10.8.0.42:443",
             "[fc00::42]:443",
-            "127.0.0.1:443",
             "0.0.0.0:443",
+            "[::]:443",
         ] {
             let resolver = Arc::new(RelayDnsResolver::with_lookup(Arc::new(
                 StaticMockDnsLookup(vec![allowed.parse().unwrap()]),
@@ -5224,8 +5232,10 @@ mod tests {
                 });
         }
         for (blocked, tag) in [
+            ("127.0.0.1:443", "(loopback)"),
             ("169.254.169.254:443", "(link-local)"),
             ("[fe80::1]:443", "(link-local-v6)"),
+            ("10.8.0.42:443", "(private-10)"),
             ("192.168.1.1:443", "(private-192.168)"),
         ] {
             let resolver = Arc::new(RelayDnsResolver::with_lookup(Arc::new(

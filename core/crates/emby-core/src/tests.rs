@@ -7428,9 +7428,28 @@ async fn offline_cached_progress_and_online_session_share_monotonic_seq_and_kids
     );
 
     // 2. Subsequent online playback in the same process resolves from 340s and writes 900s (15:00);
-    // its monotonic seq MUST be >= offline's last_seq so SQLite never rejects the online update.
+    // first verify that a non-terminal background `.progress` snapshot (iOS PiP / background audio)
+    // immediately persists to SQLite WITHOUT terminating `client_session_id` (`[R11-CD-P1-01]`)!
     let plan1 = core.resolve_playback("ep-1".into(), None).await.unwrap();
     assert_eq!(plan1.resume_position_ms, 340_000);
+
+    let wrote_bg_snapshot = core
+        .persist_stopped_playback_immediately(PlaybackEventInput {
+            server_id: Some(srv.id.clone()),
+            client_session_id: Some(plan1.client_session_id.clone()),
+            item_id: "ep-1".into(),
+            media_source_id: plan1.media_source_id.clone(),
+            play_session_id: plan1.play_session_id.clone(),
+            kind: PlaybackEventKind::Progress,
+            position_ms: 600_000,
+            is_paused: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        wrote_bg_snapshot,
+        "non-terminal background progress snapshot must persist immediately"
+    );
 
     let wrote_online = core
         .persist_stopped_playback_immediately(PlaybackEventInput {
@@ -7445,7 +7464,10 @@ async fn offline_cached_progress_and_online_session_share_monotonic_seq_and_kids
         })
         .await
         .unwrap();
-    assert!(wrote_online);
+    assert!(
+        wrote_online,
+        "final Stopped event on the SAME client_session_id must succeed after background progress snapshot"
+    );
 
     let plan2 = core.resolve_playback("ep-1".into(), None).await.unwrap();
     assert_eq!(

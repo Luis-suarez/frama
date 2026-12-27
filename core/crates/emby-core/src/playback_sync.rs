@@ -217,9 +217,13 @@ impl EmbyCore {
         }
     }
 
-    /// Immediate SQLite-only `Stopped` journal write bypassing any slow/stalled HTTP calls:
-    /// used on app termination (`⌘Q`), window close, or profile switch so the 1.4s termination
-    /// budget deterministically persists final watch position + offline replay queue in <1 ms.
+    /// Immediate SQLite-only journal write bypassing any slow/stalled HTTP calls:
+    /// - When `event.kind == PlaybackEventKind::Stopped` (app termination `⌘Q`, window close, or
+    ///   profile switch), terminates the active session and records a `"stopped"` event in <1 ms.
+    /// - When `event.kind != PlaybackEventKind::Stopped` (iOS background snapshot during PiP or
+    ///   background audio), flushes local progress & queues a non-terminal `"progress"` snapshot
+    ///   WITHOUT terminating `client_session_id`, so returning to foreground / finishing playback
+    ///   continues reporting smoothly (`[R11-CD-P1-01]`).
     pub(crate) async fn persist_stopped_playback_immediately_impl(
         &self,
         event: PlaybackEventInput,
@@ -244,6 +248,16 @@ impl EmbyCore {
             return Ok(false);
         };
 
+        let is_stopped = matches!(event.kind, PlaybackEventKind::Stopped);
+        let event_kind_str = match event.kind {
+            PlaybackEventKind::Start => "start",
+            PlaybackEventKind::Progress => "progress",
+            PlaybackEventKind::Paused => "paused",
+            PlaybackEventKind::Seeked => "seeked",
+            PlaybackEventKind::Stopped => "stopped",
+        };
+        let persisted_is_paused = if is_stopped { true } else { event.is_paused };
+
         let (seq, session_profile_id, session_server_id) =
             match self.sessions.evaluate_registered_event(
                 client_session_id,
@@ -251,7 +265,7 @@ impl EmbyCore {
                 &event.item_id,
                 &event.media_source_id,
                 &event.play_session_id,
-                true,
+                is_stopped,
                 true,
             ) {
                 SessionReportDecision::Send {
@@ -271,6 +285,7 @@ impl EmbyCore {
         let media_source_id = event.media_source_id;
         let play_session_id = event.play_session_id;
         let cs_id = client_session_id.to_string();
+        let event_kind_owned = event_kind_str.to_string();
         let now = now_epoch_secs();
 
         self.store
@@ -308,9 +323,9 @@ impl EmbyCore {
                     media_source_id,
                     play_session_id,
                     client_session_id: cs_id,
-                    event_kind: "stopped".to_string(),
+                    event_kind: event_kind_owned,
                     position_ticks,
-                    is_paused: true,
+                    is_paused: persisted_is_paused,
                     seq,
                     recorded_at: now,
                 })?;

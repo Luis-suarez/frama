@@ -1,5 +1,99 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+fn is_ipv4_always_blocked(v4: Ipv4Addr) -> bool {
+    let a = v4.octets()[0];
+    a == 0
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        || a >= 240
+}
+
+fn is_ipv4_non_zero_restricted(v4: Ipv4Addr) -> bool {
+    let a = v4.octets()[0];
+    v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        || a >= 240
+}
+
+/// Extract embedded IPv4 candidates from RFC 8215 / RFC 6052 §2.2 Local-Use NAT64 (`64:ff9b:1::/48`)
+/// across all valid prefix lengths (`/96` incl. non-zero subnets, `/48`, `/56`, `/64`) and return
+/// the first candidate that lands in a restricted range (loopback, `0.0.0.0/8`, link-local,
+/// multicast, broadcast, or `240.0.0.0/4` reserved) without false-flagging benign addresses whose
+/// inner zero bytes or trailing octet overlap another prefix length's layout.
+fn extract_restricted_local_nat64_ipv4(bytes: [u8; 16]) -> Option<Ipv4Addr> {
+    let is_restricted = |v4: Ipv4Addr| v4.is_loopback() || is_ipv4_always_blocked(v4);
+
+    // 1. Zero-subnet `/96` (`64:ff9b:1::a.b.c.d`): unambiguous `/96` encoding.
+    let zero_upper = bytes[6..12].iter().all(|&b| b == 0);
+    if zero_upper {
+        let v4 = Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]);
+        return is_restricted(v4).then_some(v4);
+    }
+
+    // 2. Non-zero subnet `/96`: only unambiguous when bytes[13..16] has a non-zero byte
+    // (cannot be `/48`, `/56`, or `/64` which require bytes[13..16] == 0 per RFC 6052 §2.2),
+    // OR when bytes[8] != 0 (cannot be `/48`, `/56`, or `/64`) and bytes[12..16] != 0.
+    let tail_low3_nonzero = (bytes[13] | bytes[14] | bytes[15]) != 0;
+    let tail_all4_nonzero = tail_low3_nonzero || bytes[12] != 0;
+    if tail_low3_nonzero || (bytes[8] != 0 && tail_all4_nonzero) {
+        let v4 = Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]);
+        if is_restricted(v4) {
+            return Some(v4);
+        }
+    }
+
+    // RFC 6052 §2.2 requires reserved byte 8 (`u`) to be 0 for `/48`, `/56`, and `/64` formats.
+    if bytes[8] == 0 {
+        let matches_48 = bytes[11] == 0
+            && bytes[12] == 0
+            && bytes[13] == 0
+            && bytes[14] == 0
+            && bytes[15] == 0
+            && (bytes[6] | bytes[7] | bytes[9] | bytes[10]) != 0;
+        let matches_56 = bytes[12] == 0
+            && bytes[13] == 0
+            && bytes[14] == 0
+            && bytes[15] == 0
+            && (bytes[7] | bytes[9] | bytes[10] | bytes[11]) != 0;
+        let matches_64 = bytes[13] == 0
+            && bytes[14] == 0
+            && bytes[15] == 0
+            && (bytes[9] | bytes[10] | bytes[11] | bytes[12]) != 0;
+
+        // 3. `/48`: bytes[6..8] + bytes[9..11], suffix bytes[11..16] == 0.
+        if matches_48 {
+            let v4 = Ipv4Addr::new(bytes[6], bytes[7], bytes[9], bytes[10]);
+            if is_restricted(v4) {
+                return Some(v4);
+            }
+        }
+        // 4. `/56`: byte[7] + bytes[9..12], suffix bytes[12..16] == 0.
+        if matches_56 {
+            let v4 = Ipv4Addr::new(bytes[7], bytes[9], bytes[10], bytes[11]);
+            // Only flag `0.0.0.0/8` when the address is not already a `/48` layout carrying a non-zero first octet.
+            if is_ipv4_non_zero_restricted(v4) || (!matches_48 && v4.octets()[0] == 0) {
+                return Some(v4);
+            }
+        }
+        // 5. `/64`: bits 72..103 = bytes[9..13], suffix bytes[13..16] == 0.
+        if matches_64 {
+            let v4 = Ipv4Addr::new(bytes[9], bytes[10], bytes[11], bytes[12]);
+            if is_ipv4_non_zero_restricted(v4)
+                || (!matches_48 && !matches_56 && v4.octets()[0] == 0)
+            {
+                return Some(v4);
+            }
+        }
+    }
+
+    None
+}
+
 /// Canonicalize mapped/NAT64 IP representations so SSRF and TUN checks cannot be bypassed by
 /// IPv4-mapped (`::ffff:0:0/96`), IPv4-compatible (`::/96`), RFC 6052 (`64:ff9b::/96`), or
 /// RFC 8215 (`64:ff9b:1::/48`) encodings.
@@ -42,30 +136,10 @@ pub fn canonicalize_ip_addr(ip: IpAddr) -> IpAddr {
                     (seg[7] & 0xff) as u8,
                 ));
             }
-            // RFC 8215 Local-Use NAT64 prefix `64:ff9b:1::/48`.
+            // RFC 8215 / RFC 6052 §2.2 Local-Use NAT64 prefix `64:ff9b:1::/48`.
             if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
-                let embedded_v4 = if seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
-                    Ipv4Addr::new(
-                        (seg[6] >> 8) as u8,
-                        (seg[6] & 0xff) as u8,
-                        (seg[7] >> 8) as u8,
-                        (seg[7] & 0xff) as u8,
-                    )
-                } else {
-                    Ipv4Addr::new(
-                        (seg[3] >> 8) as u8,
-                        (seg[3] & 0xff) as u8,
-                        (seg[4] >> 8) as u8,
-                        (seg[4] & 0xff) as u8,
-                    )
-                };
-                if embedded_v4.is_loopback()
-                    || embedded_v4.is_unspecified()
-                    || embedded_v4.is_link_local()
-                    || embedded_v4.is_broadcast()
-                    || embedded_v4.is_multicast()
-                {
-                    return IpAddr::V4(embedded_v4);
+                if let Some(restricted) = extract_restricted_local_nat64_ipv4(v6.octets()) {
+                    return IpAddr::V4(restricted);
                 }
             }
             IpAddr::V6(v6)
@@ -143,14 +217,7 @@ pub fn is_private_lan_ip(ip: IpAddr) -> bool {
 
 pub fn is_always_blocked_cross_origin_ip(ip: IpAddr) -> bool {
     match canonicalize_ip_addr(ip) {
-        IpAddr::V4(v4) => {
-            v4.is_unspecified()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4.is_documentation()
-                || v4 == Ipv4Addr::new(0, 0, 0, 0)
-        }
+        IpAddr::V4(v4) => is_ipv4_always_blocked(v4),
         IpAddr::V6(v6) => {
             v6.is_unspecified()
                 || v6.is_multicast()
@@ -168,12 +235,14 @@ pub fn blocked_cross_origin_dns_message(ip: IpAddr) -> &'static str {
             let [a, b, _, _] = v4.octets();
             if v4.is_loopback() {
                 "blocked cross-origin DNS resolution to restricted IP range (loopback)"
-            } else if v4.is_unspecified() {
+            } else if a == 0 {
                 "blocked cross-origin DNS resolution to restricted IP range (unspecified)"
             } else if v4.is_link_local() {
                 "blocked cross-origin DNS resolution to restricted IP range (link-local)"
             } else if v4.is_broadcast() || v4.is_multicast() {
                 "blocked cross-origin DNS resolution to restricted IP range (multicast)"
+            } else if a >= 240 {
+                "blocked cross-origin DNS resolution to restricted IP range (reserved-v4)"
             } else if v4.is_documentation() {
                 "blocked cross-origin DNS resolution to restricted IP range (documentation)"
             } else if a == 10 {
@@ -516,12 +585,13 @@ pub fn is_in_active_apple_non_tun_subnet(dest_ip: IpAddr) -> bool {
 /// Cross-origin DNS guard specifically when forwarding a hostname through an active OS system HTTP
 /// proxy (e.g. Clash Mi / Surge / Shadowrocket `127.0.0.1:<port>`):
 /// - Literal IP / `localhost` URLs have already been validated and blocked before reaching here.
-/// - Local DNS under an active proxy may return Fake-IPs (`198.18/15`, `172.19/16`, `100.64/10`,
-///   `10/8`, `fc00::/7`) or ISP-poisoned placeholders (`0.0.0.0`, `::`, `127.0.0.1`) that the
-///   trusted proxy itself will resolve remotely — do NOT false-block those.
-/// - Still blocks cloud metadata / link-local (`169.254/16`, `fe80::/10`), multicast/broadcast,
-///   any active physical `en*`/`bridge*` LAN subnet, and `192.168.0.0/16` (unless origin is already
-///   LAN/loopback or the IP is safely routed into a `192.168.x.x` `utun*` VPN interface).
+/// - Local DNS under an active proxy may return standard Fake-IPs (`198.18/15`, `172.19/16`,
+///   `100.64/10`, `fc00::/8`, `fdfe:dcba:9876::/48`), custom `utun*`-routed TUN IPs, or empty
+///   DNS-sinkhole placeholders (`0.0.0.0`, `::`) that the trusted proxy itself will resolve remotely.
+/// - Strictly blocks loopback (`127.0.0.0/8`, `::1`), cloud metadata / link-local (`169.254/16`,
+///   `fe80::/10`), multicast/broadcast, any active physical `en*`/`bridge*` LAN subnet, and
+///   unrouted RFC1918 LAN ranges (`10/8`, `172.16/12` outside `172.19/16`, `192.168/16`) so a
+///   proxy `DIRECT` rule can never be abused for loopback or cross-VLAN SSRF.
 pub fn is_system_proxied_dns_ip_blocked(
     ip: IpAddr,
     origin_allows_private_lan: bool,
@@ -532,7 +602,13 @@ pub fn is_system_proxied_dns_ip_blocked(
         return true;
     }
     match canon {
-        IpAddr::V4(v4) if v4.is_broadcast() || v4.is_multicast() || v4.is_documentation() => {
+        IpAddr::V4(v4)
+            if v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || v4.octets()[0] >= 240
+                || (v4.octets()[0] == 0 && v4 != Ipv4Addr::UNSPECIFIED) =>
+        {
             return true;
         }
         IpAddr::V6(v6) if v6.is_multicast() => return true,
@@ -541,24 +617,32 @@ pub fn is_system_proxied_dns_ip_blocked(
     if origin_allows_private_lan {
         return false;
     }
-    if is_tun_fake_ip_v4(canon)
-        || is_known_tun_fake_ip_v6(canon)
-        || is_unspecified_ip(canon)
-        || is_loopback_ip(canon)
-    {
+    if is_loopback_ip(canon) {
+        return true;
+    }
+    if is_tun_fake_ip_v4(canon) || is_known_tun_fake_ip_v6(canon) || is_unspecified_ip(canon) {
         return false;
+    }
+    if let IpAddr::V4(v4) = canon {
+        let [a, b, _, _] = v4.octets();
+        // Common Clash Mi / Sing-box / Tailscale Fake-IP pools (172.19/16, 100.64/10) unless
+        // explicitly colliding with an active physical non-tun LAN subnet.
+        let is_known_proxy_pool = (a == 172 && b == 19) || (a == 100 && (64..=127).contains(&b));
+        if is_known_proxy_pool {
+            if allow_runtime_iface_probe && is_in_active_apple_non_tun_subnet(canon) {
+                return true;
+            }
+            return false;
+        }
     }
     if is_private_lan_ip(canon) {
         if allow_runtime_iface_probe && is_in_active_apple_non_tun_subnet(canon) {
             return true;
         }
-        if is_rfc1918_192_168(canon) {
-            if allow_runtime_iface_probe && is_active_apple_utun_vpn_ip(canon) {
-                return false;
-            }
-            return true;
+        if allow_runtime_iface_probe && is_active_apple_utun_vpn_ip(canon) {
+            return false;
         }
-        return false;
+        return true;
     }
     false
 }
@@ -733,19 +817,92 @@ mod tests {
     }
 
     #[test]
-    fn system_proxied_dns_guard_allows_fake_ip_and_poisoned_placeholders_while_blocking_metadata_and_lan(
+    fn rfc6052_nat64_all_prefixes_and_zero_slash_8_and_reserved_240_are_strictly_blocked() {
+        // 0.0.0.0/8 (including 0.0.0.1, ::ffff:0.0.0.1, 64:ff9b::0.0.0.1) & 240.0.0.0/4 MUST stay blocked
+        for blocked in [
+            "0.0.0.1",
+            "::ffff:0.0.0.1",
+            "64:ff9b::0.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                is_always_blocked_cross_origin_ip(ip),
+                "Expected {blocked} to be always blocked"
+            );
+            assert!(
+                is_system_proxied_dns_ip_blocked(ip, false, false),
+                "Expected {blocked} to be blocked under system proxy"
+            );
+        }
+
+        // `/48`: 64:ff9b:1:7f00:0000:0100:: embeds 127.0.0.1
+        assert_eq!(
+            canonicalize_ip_addr("64:ff9b:1:7f00:0000:0100::".parse().unwrap()),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))
+        );
+        // `/48`: 64:ff9b:1:a9fe:00a9:fe00:: embeds 169.254.169.254
+        assert_eq!(
+            canonicalize_ip_addr("64:ff9b:1:a9fe:00a9:fe00::".parse().unwrap()),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))
+        );
+        // `/48`: 64:ff9b:1:ffff:00ff:ff00:: embeds 255.255.255.255
+        let nat64_bcast: IpAddr = "64:ff9b:1:ffff:00ff:ff00::".parse().unwrap();
+        assert_eq!(
+            canonicalize_ip_addr(nat64_bcast),
+            IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255))
+        );
+        assert!(is_always_blocked_cross_origin_ip(nat64_bcast));
+
+        // `/56`: 64:ff9b:1:017f:0000:0001:: embeds 127.0.0.1 (byte[7]=0x7f, byte[8]=0x00, bytes[9..12]=00,00,01)
+        assert_eq!(
+            canonicalize_ip_addr("64:ff9b:1:017f:0000:0001::".parse().unwrap()),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))
+        );
+        // `/64`: 64:ff9b:1:0001:00a9:fea9:fe00:: embeds 169.254.169.254 (byte[8]=0x00, bytes[9..13]=a9,fe,a9,fe)
+        assert_eq!(
+            canonicalize_ip_addr("64:ff9b:1:0001:00a9:fea9:fe00::".parse().unwrap()),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))
+        );
+        // Non-zero subnet `/96`: 64:ff9b:1:1::127.0.0.1 & 64:ff9b:1:1::0.0.0.1
+        assert_eq!(
+            canonicalize_ip_addr("64:ff9b:1:1::7f00:1".parse().unwrap()),
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))
+        );
+        assert_eq!(
+            canonicalize_ip_addr("64:ff9b:1:1::1".parse().unwrap()),
+            IpAddr::V4(Ipv4Addr::new(0, 0, 0, 1))
+        );
+
+        // Legitimate public/LAN local-use NAT64 addresses MUST NOT be false-flagged as restricted IPv4
+        for benign in [
+            "64:ff9b:1:1::8.8.8.8",
+            "64:ff9b:1:0808:0008:0800::",
+            "64:ff9b:1::10.0.0.1",
+            "64:ff9b:1:0001:000a:0000:0100::",
+        ] {
+            let ip: IpAddr = benign.parse().unwrap();
+            assert!(
+                !is_always_blocked_cross_origin_ip(ip) && !is_loopback_ip(ip),
+                "Legitimate local NAT64 {benign} must not false-block"
+            );
+            assert!(is_private_lan_ip(ip));
+        }
+    }
+
+    #[test]
+    fn system_proxied_dns_guard_allows_fake_ip_and_sinkhole_while_blocking_loopback_metadata_and_unrouted_lan(
     ) {
-        // Fake-IPs & DNS-poisoned placeholders pass through to the user-trusted system HTTP proxy
+        // Standard Fake-IPs & DNS sinkhole placeholders pass through to the user-trusted system HTTP proxy
         for allowed in [
             "198.18.0.42",
             "172.19.0.42",
             "100.64.0.88",
-            "10.8.0.1",
             "fc00::42",
             "fdfe:dcba:9876::42",
             "0.0.0.0",
             "::",
-            "127.0.0.1",
             "93.184.216.34",
         ] {
             assert!(
@@ -754,8 +911,17 @@ mod tests {
             );
         }
 
-        // Cloud metadata, link-local, and home router 192.168.x.x stay blocked
-        for blocked in ["169.254.169.254", "fe80::1", "192.168.1.1", "224.0.0.1"] {
+        // Loopback, cloud metadata, link-local, and unrouted RFC1918 LAN stay strictly blocked
+        for blocked in [
+            "127.0.0.1",
+            "::1",
+            "169.254.169.254",
+            "fe80::1",
+            "192.168.1.1",
+            "10.8.0.1",
+            "172.16.0.5",
+            "224.0.0.1",
+        ] {
             assert!(
                 is_system_proxied_dns_ip_blocked(blocked.parse().unwrap(), false, false),
                 "Expected {blocked} to stay blocked even under system HTTP proxy"
@@ -777,7 +943,10 @@ mod tests {
             ("::", "(unspecified-v6)"),
             ("fe80::1", "(link-local-v6)"),
             ("fd12:3456::1", "(ula-v6)"),
-            ("64:ff9b:1::1", "(nat64-local)"),
+            ("64:ff9b:1::10.0.0.1", "(nat64-local)"),
+            ("64:ff9b:1::1", "(unspecified)"),
+            ("0.0.0.1", "(unspecified)"),
+            ("240.0.0.1", "(reserved-v4)"),
         ];
         for (ip_str, expected_tag) in samples {
             let msg = blocked_cross_origin_dns_message(ip_str.parse().unwrap());
