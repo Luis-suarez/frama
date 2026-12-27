@@ -16,10 +16,11 @@ core/
 │   ├── emby-api/               # 多后端协议客户端与 DTO（Emby/Jellyfin client.rs、plex.rs、fnos.rs；唯一允许构造 reqwest::Client，含流式中继构造器）
 │   ├── emby-store/             # SQLite（rusqlite bundled）WAL 单写者 DB Actor、XChaCha20-Poly1305 凭据静态加密、Schema V14 幂等迁移、多用户 Profile 隔离、多服/多线路/按账号独立 HTTP 代理、评分缓存、播放选轨记忆、按剧集自定义片头尾、本地脱敏播放失败样本库、本地新鲜进度保护与离线队列
 │   ├── lan-pairing/            # 临时局域网扫码配置 HTTP 服务（axum，支持四服表单与一次性原子消费，用完即关）
-│   ├── frama-proxy/            # 极简白名单 Rust 本地回环媒体中继（仅 127.0.0.1:0 懒启动、GET/HEAD /r/{grant_token}、零字节缓存纯流式透传、四服同源动态签名、跨源 302 剥离与单会话 IP 隔离 HTTP/2 复用）
+│   ├── frama-proxy/            # 极简白名单 Rust 本地回环媒体中继（仅 127.0.0.1:0 懒启动、GET/HEAD /r/{grant_token} 及 HLS .m3u8 清单子分片重写、零字节缓存流式透传、四服同源动态签名、跨源 302 剥离与单会话 IP 隔离 HTTP/2 复用）
 │   └── emby-core/              # 对外 Facade（lib.rs）与模块化子包（types/capabilities/diagnostics/mappers/backends/{MediaProvider Trait,emby,plex,fnos}/playback/playback_extras/playback_sync/proxy/reconcile/routing/transfer/session）及四服脱敏 Golden Fixtures 一致性套件（tests/provider_conformance.rs），非测试单文件严格 < 1,000 行
 └── scripts/
-    └── build-android.sh        # cargo-ndk 编译 armeabi-v7a / arm64-v8a / x86_64 + 从未 strip 宿主库生成 Kotlin 绑定
+    ├── build-android.sh        # cargo-ndk 编译 armeabi-v7a / arm64-v8a / x86_64 + 从未 strip 宿主库生成 Kotlin 绑定
+    └── build-apple.sh          # 编译 macOS Universal (+ 可选 iOS/Simulator/tvOS) staticlib 组装 EmbyCoreFFI.xcframework 与 Swift 绑定
 ```
 
 * **TLS 与体积约束**：`reqwest` 必须使用 `rustls-tls-webpki-roots`（**禁用 OpenSSL**）；单 ABI `.so` 体积控制在约 3～4.6 MB。
@@ -44,12 +45,12 @@ core/
 
 `EmbyCore`（`#[uniffi::export(async_runtime = "tokio")]`）对外提供以下能力分组：
 
-1. **版本、能力矩阵与鉴权上下文**：`core_version()`、`get_backend_capabilities(server_kind)`（四服 4 层真实能力矩阵，供 UI 诚实显隐收藏/合集/PIN 等能力）、`verify_server`、`start_plex_pin_auth` / `poll_plex_pin_auth`、`get_active_server_auth_context`（供原生图片/播放层同源注入请求头）。
-2. **多用户空间、多服与多线路/独立代理管理**：`list_profiles`、`create_profile`、`switch_profile`、`delete_profile`（本地家庭成员空间隔离）；`list_servers`、`add_and_login_server`、`switch_active_server`、`remove_server`、`list_server_endpoints`、`add_server_endpoint`、`remove_server_endpoint`、`probe_server_endpoints`（手动串行+60s 冷却）、`select_server_endpoint`、`update_server_proxy`、`test_server_proxy`（当前支持按账号独立无密码 HTTP 代理，严格禁止代理不可用时自动直连；测试失败保留原配置；配置变更精准吊销该服务器旧中继句柄，登录前 `verify_server`/Plex PIN 与离线补报均按归属服务器走独立代理；应用更新、扫码配对与本地回环入口始终直连）。
-3. **局域网扫码配服**：`start_lan_pairing`、`poll_lan_pairing_result`、`stop_lan_pairing`（仅配对页存活，随机端口 + 5 分钟过期一次性 token + 原子单次消费）。
+1. **版本、能力矩阵、脱敏与鉴权上下文**：`core_version()`、`get_backend_capabilities(server_kind)`（四服 4 层真实能力矩阵，供 UI 诚实显隐收藏/合集/PIN 等能力）、`validate_tv_proxy_url`、`redact_diagnostic_text` / `redact_diagnostic_url`、`verify_server`、`start_plex_pin_auth` / `poll_plex_pin_auth`、`get_active_server_auth_context`（供原生图片/播放层同源注入请求头）及 Apple 系统网络构造函数 `new_apple_with_managed_credential_key`。
+2. **多用户空间、多服与多线路/独立代理管理**：`list_profiles`、`create_profile`、`switch_profile`、`delete_profile`（本地家庭成员空间隔离）；`list_servers`、`add_and_login_server`、`switch_active_server`、`remove_server`、`list_server_endpoints`、`add_server_endpoint`、`remove_server_endpoint`、`probe_server_endpoints`（手动串行+60s 冷却）、`select_server_endpoint`、`update_server_proxy`、`test_server_proxy`（TV 端支持按账号独立无密码 HTTP 代理且严格 Fail-Closed，Apple 端统一跟随系统网络栈）。
+3. **局域网扫码配服与反向推 TV**：`start_lan_pairing`、`poll_lan_pairing_result`、`stop_lan_pairing`（TV 配对页随机端口 + 5 分钟一次性 token + 原子单次消费）以及 `push_server_to_lan_tv`（手机/Mac 局域网直连反向推送四服配置与可选 TV 专用代理至客厅电视）。
 4. **浏览、筛选、搜索与交互**：`get_library_views`、`get_home_data`、`get_library_items`（含类型/年代/排序/升降序/只看未看）、`get_item_detail`、`get_seasons`、`get_episodes`、`get_person_items`、`search_items`、`set_item_played`、`set_item_favorite`。
 5. **播放解析与业务会话**：`get_episode_playback_context`、`resolve_playback`（复用 15s 内新鲜详情缓存免去重复详情 RTT，停播/标记已看/收藏/下字幕立即失效；直连流与默认开启的 `frama-proxy` 本地回环句柄 `relay_stream_url`/`relay_url`、多版本源、内封/外挂字幕、版本源/音轨/字幕记忆恢复、按剧集自定义片头片尾安全合并与时长缓存）、`revoke_playback_relay`（退出/切源即刻吊销会话句柄并清空会话连接池，切服/切成员自动全局吊销）、`save_playback_selection`（单影片精确 + 剧集跨集继承持久化）、`save_series_skip_preference`（按剧集/影片持久化自定义片头结束与片尾时长）、`search_remote_subtitles` / `download_remote_subtitle`（Emby/Jellyfin 远程外挂字幕搜下，受 `supports_remote_subtitle_search` 能力矩阵严格拦截）、`report_playback_event`、`flush_offline_playback_events`、`get_offline_queue_count`。
-6. **应用偏好、加密配置迁移、诊断统计与更新检查**：`get_app_preferences`、`save_app_preferences`（含 `enable_auto_frame_rate` 默认 `false`、`auto_check_update` 默认 `true`）、`export_encrypted_config`、`import_encrypted_config`（PBKDF2-HMAC-SHA256 + XChaCha20-Poly1305 纯配置加密包，零 Token/密码/device_id）、`record_playback_failure_sample` / `get_playback_diagnostics_summary` / `clear_playback_failure_samples`（全脱敏本地失败样本统计，上限 500 条，100 条作为未来引擎评估阈值）、`check_app_update`（默认走 OCI 东京官方加速静态清单并支持内联 `assets[].sha256` 单次请求，异常/缺摘要自动无缝回退 GitHub Releases）、`check_app_update_auto`（受 `auto_check_update` 开关与 12 小时成功冷却保护）与 `dismiss_app_update`（忽略指定版本直至发布更高版本）。
+6. **应用偏好、加密配置迁移、诊断统计与更新检查**：`get_app_preferences`、`save_app_preferences`（含 `enable_auto_frame_rate` 默认 `false`、`auto_check_update` 默认 `true`）、`export_encrypted_config`、`import_encrypted_config` / `import_encrypted_config_for_apple`（PBKDF2-HMAC-SHA256 + XChaCha20-Poly1305 纯配置加密包，零 Token/密码/device_id，Apple 导入自动剥离 TV 代理）、`record_playback_failure_sample` / `get_playback_diagnostics_summary` / `clear_playback_failure_samples`（全脱敏本地失败样本统计，上限 500 条，100 条作为未来引擎评估阈值）、`check_app_update`（默认走 OCI 东京官方加速静态清单并支持内联 `assets[].sha256` 单次请求，异常/缺摘要自动无缝回退 GitHub Releases）、`check_app_update_auto`（受 `auto_check_update` 开关与 12 小时成功冷却保护）与 `dismiss_app_update`（忽略指定版本直至发布更高版本）。
 
 * **状态机边界**：选源容灾、默认音轨/字幕语言策略、10～15 秒节流上报、离线队列合并补发与本地短期新鲜进度保护归 Rust Core；传输态、音画同步、字幕渲染与逐秒进度条留在原生播放器层。
 * **错误契约**：全链路使用强类型 `CoreError`（字段命名 `detail`，禁名 `message`），生产代码禁止随意 `.unwrap()` / `.expect()`。

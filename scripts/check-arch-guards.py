@@ -23,6 +23,9 @@ ALLOWLIST: dict[str, set[str]] = {
     "commonmain-purity": set(),
     "domain-state-no-ui": set(),
     "ui-no-direct-emby-http": set(),
+    "apple-ui-no-direct-media-http": set(),
+    "apple-no-gpl-contamination": set(),
+    "apple-ios-no-hot-update": set(),
     "rust-single-http-client": set(),
     "no-unredacted-secret-logs": set(),
 }
@@ -50,8 +53,24 @@ EMBY_REST_PATHS = (
     "/library/sections",
     "/hubs/continueWatching",
     "/v/api/v1/user/loginByPassword",
+    "/v/api/v2/user/loginByPassword",
     "/v/api/v1/mediadb/list",
     "/v/api/v1/item/list",
+    "plex.tv/api/v2/pins",
+)
+
+APPLE_GPL_FORBIDDEN_PATTERNS = (
+    (re.compile(r"\bMPVKit-GPL\b"), "GPL MPVKit product forbidden in Apple build (use LGPL MPVKit only)"),
+    (re.compile(r"\b_MPVKit-GPL\b"), "GPL _MPVKit-GPL target forbidden in Apple build"),
+    (re.compile(r"\b_FFmpeg-GPL\b"), "GPL _FFmpeg-GPL target forbidden in Apple build"),
+    (re.compile(r"\bLib(?:mpv|avcodec|avdevice|avfilter|avformat|avutil|swresample|swscale)-GPL\b"), "GPL XCFramework binary forbidden in Apple build"),
+    (re.compile(r"\bLibsmbclient\b"), "GPLv3 Libsmbclient forbidden in Apple build"),
+    (re.compile(r"--enable-gpl\b"), "--enable-gpl build flag forbidden in Apple build"),
+)
+
+APPLE_IOS_HOT_UPDATE_PATTERNS = (
+    (re.compile(r"itms-services://\?action=download-manifest", re.IGNORECASE), "In-app enterprise IPA OTA manifest install forbidden on iOS"),
+    (re.compile(r"\bdlopen\s*\("), "Dynamic binary code loading (dlopen) forbidden in FramaiOS shell"),
 )
 
 RUST_RAW_REQWEST_PATTERNS = (
@@ -66,13 +85,16 @@ RUST_HTTP_CLIENT_ALLOWED_FILES = {
 }
 
 LOG_CALL_RE = re.compile(
-    r"(?:\b(?:tracing|log)::(?:trace|debug|info|warn|error)!|\b(?:println|eprintln)!|\bLog\.(?:v|d|i|w|e)\s*\(|\bprintln\s*\()"
+    r"(?:\b(?:tracing|log)::(?:trace|debug|info|warn|error)!|\b(?:println|eprintln)!|\bLog\.(?:v|d|i|w|e)\s*\(|\bprintln\s*\(|\bprint\s*\(|\bNSLog\s*\(|\bos_log\s*\(|\b(?:logger|log)\.(?:trace|debug|info|notice|warning|error|critical|fault)\s*\()"
 )
 SENSITIVE_IDENT_RE = re.compile(
-    r"\b(?:api_key|access_token|x_plex_token|x_emby_token|authx|auth_extra|fnosSigningSecret|password|passwd|secret_token)\b",
+    r"\b(?:api_key|access_token|x_plex_token|x_emby_token|authx|auth_extra|fnosSigningSecret|fnos_signing_secret|authorizationHeader|authorization_header|password|passwd|secret_token)\b",
     re.IGNORECASE,
 )
-REDACTION_HINT_RE = re.compile(r"\b(?:redact|redacted|mask|masked|sanitize|sanitized)\w*", re.IGNORECASE)
+REDACTION_HINT_RE = re.compile(
+    r"(?:\b(?:redact|redacted|mask|masked|sanitize|sanitized)\w*|privacy:\s*\.private)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -105,6 +127,7 @@ def _iter_non_comment_lines(text: str, *, stop_at_cfg_test: bool = False) -> lis
             break
         line = raw_line
         cleaned_chars: list[str] = []
+        in_string = False
         i = 0
         n = len(line)
         while i < n:
@@ -114,6 +137,21 @@ def _iter_non_comment_lines(text: str, *, stop_at_cfg_test: bool = False) -> lis
                     i += 2
                 else:
                     i += 1
+                continue
+            if in_string:
+                if line[i] == "\\" and i + 1 < n:
+                    cleaned_chars.append(line[i : i + 2])
+                    i += 2
+                    continue
+                if line[i] == '"':
+                    in_string = False
+                cleaned_chars.append(line[i])
+                i += 1
+                continue
+            if line[i] == '"':
+                in_string = True
+                cleaned_chars.append(line[i])
+                i += 1
                 continue
             if line[i : i + 2] == "/*":
                 in_block_comment = True
@@ -127,6 +165,21 @@ def _iter_non_comment_lines(text: str, *, stop_at_cfg_test: bool = False) -> lis
         if cleaned.strip():
             result.append((idx, cleaned))
     return result
+
+
+def _is_swift_test_path(rel_posix: str) -> bool:
+    parts = set(rel_posix.split("/"))
+    return "Tests" in parts or rel_posix.endswith("Tests.swift")
+
+
+def _iter_non_hash_comment_lines(text: str) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    for idx, raw_line in enumerate(text.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        out.append((idx, raw_line))
+    return out
 
 
 def _is_allowed(rule: str, rel_posix: str) -> bool:
@@ -182,6 +235,80 @@ def check_repo(root: Path) -> list[Violation]:
                             )
                         )
 
+    # Rule 2b: apple-ui-no-direct-media-http, apple-no-gpl-contamination, apple-ios-no-hot-update
+    apple_root = root / "apple"
+    if apple_root.is_dir():
+        for apple_ui_dir in (
+            apple_root / "Sources" / "FramaSharedUI",
+            apple_root / "Sources" / "FramaMac",
+            apple_root / "Sources" / "FramaiOS",
+            apple_root / "Sources" / "FramaTVStub",
+            apple_root / "Sources" / "FramaPlayerKit",
+        ):
+            if not apple_ui_dir.is_dir():
+                continue
+            for swift_file in sorted(apple_ui_dir.rglob("*.swift")):
+                rel = swift_file.relative_to(root).as_posix()
+                if _is_swift_test_path(rel) or _is_allowed("apple-ui-no-direct-media-http", rel):
+                    continue
+                text = swift_file.read_text(encoding="utf-8")
+                for line_no, line in _iter_non_comment_lines(text):
+                    for endpoint in EMBY_REST_PATHS:
+                        if endpoint in line:
+                            violations.append(
+                                Violation(
+                                    "apple-ui-no-direct-media-http",
+                                    rel,
+                                    line_no,
+                                    f"Direct media server endpoint '{endpoint}' forbidden in Swift UI/Player layer; route via FramaCoreKit",
+                                )
+                            )
+
+        for ios_scan_dir in (
+            apple_root / "Sources" / "FramaiOS",
+            apple_root / "Sources" / "FramaTVStub",
+            apple_root / "Sources" / "FramaCoreKit",
+            apple_root / "Sources" / "FramaPlayerKit",
+            apple_root / "Sources" / "FramaSharedUI",
+        ):
+            if not ios_scan_dir.is_dir():
+                continue
+            for swift_file in sorted(ios_scan_dir.rglob("*.swift")):
+                rel = swift_file.relative_to(root).as_posix()
+                if _is_swift_test_path(rel) or _is_allowed("apple-ios-no-hot-update", rel):
+                    continue
+                text = swift_file.read_text(encoding="utf-8")
+                for line_no, line in _iter_non_comment_lines(text):
+                    for pattern, msg in APPLE_IOS_HOT_UPDATE_PATTERNS:
+                        if pattern.search(line):
+                            violations.append(Violation("apple-ios-no-hot-update", rel, line_no, msg))
+
+        gpl_scan_files: list[tuple[Path, bool]] = []
+        for manifest_name, is_hash in (("Package.swift", False), ("project.yml", True)):
+            mp = apple_root / manifest_name
+            if mp.is_file():
+                gpl_scan_files.append((mp, is_hash))
+        apple_scripts_dir = apple_root / "scripts"
+        if apple_scripts_dir.is_dir():
+            for sh_file in sorted(apple_scripts_dir.rglob("*.sh")):
+                if sh_file.name == "verify-apple-compliance.sh":
+                    continue
+                gpl_scan_files.append((sh_file, True))
+        apple_sources_dir = apple_root / "Sources"
+        if apple_sources_dir.is_dir():
+            for swift_file in sorted(apple_sources_dir.rglob("*.swift")):
+                gpl_scan_files.append((swift_file, False))
+        for scan_path, is_hash in gpl_scan_files:
+            rel = scan_path.relative_to(root).as_posix()
+            if _is_allowed("apple-no-gpl-contamination", rel):
+                continue
+            text = scan_path.read_text(encoding="utf-8")
+            lines = _iter_non_hash_comment_lines(text) if is_hash else _iter_non_comment_lines(text)
+            for line_no, line in lines:
+                for pattern, msg in APPLE_GPL_FORBIDDEN_PATTERNS:
+                    if pattern.search(line):
+                        violations.append(Violation("apple-no-gpl-contamination", rel, line_no, msg))
+
     # Rule 3: rust-single-http-client
     rust_crates_dir = root / "core" / "crates"
     if rust_crates_dir.is_dir():
@@ -206,25 +333,53 @@ def check_repo(root: Path) -> list[Violation]:
                             )
                         )
 
+    # Rule 3b: emby-core non-test source files (including subdirectories) must remain strictly < 1,000 lines
+    emby_core_src = root / "core" / "crates" / "emby-core" / "src"
+    if emby_core_src.is_dir():
+        for rs_file in sorted(emby_core_src.rglob("*.rs")):
+            rel = rs_file.relative_to(root).as_posix()
+            if (
+                rs_file.name == "tests.rs"
+                or rs_file.name.endswith("_tests.rs")
+                or rs_file.name.endswith("_test.rs")
+                or _is_rust_test_path(rel)
+                or _is_allowed("emby-core-max-file-lines", rel)
+            ):
+                continue
+            line_count = len(rs_file.read_text(encoding="utf-8").splitlines())
+            if line_count >= 1000:
+                violations.append(
+                    Violation(
+                        "emby-core-max-file-lines",
+                        rel,
+                        line_count,
+                        f"emby-core non-test file has {line_count} lines (must be strictly < 1000)",
+                    )
+                )
+
     # Rule 4: no-unredacted-secret-logs
     source_globs = (
-        (root / "core" / "crates", "*.rs", True),
-        (root / "shared-domain", "*.kt", False),
-        (root / "shared-state", "*.kt", False),
-        (root / "shared-ui", "*.kt", False),
-        (root / "android-tv", "*.kt", False),
+        (root / "core" / "crates", "*.rs", "rust"),
+        (root / "shared-domain", "*.kt", "kotlin"),
+        (root / "shared-state", "*.kt", "kotlin"),
+        (root / "shared-ui", "*.kt", "kotlin"),
+        (root / "android-tv", "*.kt", "kotlin"),
+        (root / "apple" / "Sources", "*.swift", "swift"),
     )
-    for base_dir, pattern, is_rust in source_globs:
+    for base_dir, pattern, lang in source_globs:
         if not base_dir.is_dir():
             continue
         for src_file in sorted(base_dir.rglob(pattern)):
             rel = src_file.relative_to(root).as_posix()
-            if (is_rust and _is_rust_test_path(rel)) or (not is_rust and _is_kotlin_test_path(rel)):
-                continue
-            if _is_allowed("no-unredacted-secret-logs", rel):
+            is_test = (
+                (lang == "rust" and _is_rust_test_path(rel))
+                or (lang == "kotlin" and _is_kotlin_test_path(rel))
+                or (lang == "swift" and _is_swift_test_path(rel))
+            )
+            if is_test or _is_allowed("no-unredacted-secret-logs", rel):
                 continue
             text = src_file.read_text(encoding="utf-8")
-            for line_no, line in _iter_non_comment_lines(text, stop_at_cfg_test=is_rust):
+            for line_no, line in _iter_non_comment_lines(text, stop_at_cfg_test=(lang == "rust")):
                 if (
                     LOG_CALL_RE.search(line)
                     and SENSITIVE_IDENT_RE.search(line)

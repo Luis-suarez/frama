@@ -48,8 +48,8 @@ flowchart TB
         CommonUI -.-> WinDesk
     end
 
-    subgraph Apple["Apple 阵营（全端扩展：macOS + iOS 优先，tvOS 预留壳层）"]
-        AppleUI["SwiftUI (macOS / iOS / tvOS)<br/>+ KSPlayer / MPVKit (LGPL 构建 · Metal / EDR HDR)"]
+    subgraph Apple["Apple 阵营（全端扩展：macOS + iOS/iPadOS 优先，tvOS 预留壳层）"]
+        AppleUI["SwiftUI (macOS / iOS / tvOS)<br/>macOS: FramaMpvDynamic (LGPL MH_DYLIB · Metal/EDR + libass)<br/>iOS/iPadOS: AVFoundation (FairPlay 合规 + HLS 回环中继)"]
     end
 
     subgraph Bridge["跨语言绑定层（严禁 commonMain 依赖 JNA）"]
@@ -94,7 +94,7 @@ flowchart TB
 | :--- | :--- | :--- |
 | **Android TV / Android** | 当前主力核 `Media3` + FFmpeg 音频扩展 + `libass` 覆盖层；后续视分层失败样本达门槛后条件式评估 `libmpv` 容灾核 | 首版直接通过 `SurfaceView` 原生零叠层损耗落地；严禁将 HDR/DV 切给 `libmpv` |
 | **Windows（PoC 选项）** | 必须接 `libmpv`；需处理 **Swing/AWT (`SwingPanel`) 与 Skiko Compose 透明 OSD 的 Airspace 图层穿透冲突**，且需接受 `jlink` JRE 体积（约 60～120 MB） | 从架构承诺降级为 **PoC 选项**：2 天验证 W1（透明顶层 OSD），不达标即切 **W3（Compose 浏览 + mpv 自绘 OSD）** |
-| **Apple 全系** | 系统 `AVPlayer` 不支持 MKV/DTS/TrueHD/ASS，统一接 LGPL 合规构建的 `KSPlayer` / `MPVKit`（Metal/EDR HDR） | 先真机闭环交付 `macOS + iOS/iPadOS`（复用 70%～85% 底座），`tvOS` 预留壳层待真机验证后发布 |
+| **Apple 全系** | `macOS` 采用独立可替换 `MH_DYLIB` `FramaMpvDynamic`（LGPL `libmpv` + Metal/EDR HDR + `libass`）；`iOS / iPadOS` 采用 FairPlay 合规的纯原生 `AVFoundation`（配合 Rust `frama-proxy` HLS 清单重写与服务端转封装协商） | 先真机闭环交付 `macOS + iOS/iPadOS`（复用 70%～85% 底座），`tvOS` 预留壳层待真机验证后发布 |
 
 ---
 
@@ -113,7 +113,8 @@ frama/
 ├── shared-state/                    # 纯 KMP 跨形态状态机（PlaybackSessionController、多用户/加密迁移协调器）
 ├── shared-ui/                       # CMP 共享 UI（commonMain Compose）与 androidMain 平台胶水层（UniFFI/Media3）
 ├── android-tv/                      # Android TV 启动壳（io.github.luissuarez.frama）
-└── .github/workflows/               # CI：Rust 三架构 .so 交叉编译 + CMP Android TV APK 打包与 Release 发布
+├── apple/                           # Apple 统一原生工程（FramaCoreKit / FramaPlayerKit / FramaSharedUI / FramaMac / FramaiOS）
+└── .github/workflows/               # CI：Rust 交叉编译 + Android TV APK 与 Apple 原生构建打包流水线
 ```
 
 ---

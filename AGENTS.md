@@ -14,6 +14,7 @@
 | 全局架构、模块边界、跨端分工、里程碑 | [docs/architecture.md](docs/architecture.md)、[docs/pitfalls.md](docs/pitfalls.md) |
 | `core/`（Rust Core、Emby API、SQLite、扫码配服、UniFFI） | [docs/specs/rust-core-spec.md](docs/specs/rust-core-spec.md)、[docs/pitfalls.md](docs/pitfalls.md) |
 | `shared-ui/`、`android-tv/`（CMP UI、D-pad 焦点、Media3 播放、真机性能） | [docs/specs/android-tv-spec.md](docs/specs/android-tv-spec.md)、[docs/pitfalls.md](docs/pitfalls.md) |
+| `apple/`（macOS + iOS/iPadOS 原生 SwiftUI、FramaCoreKit、FramaPlayerKit LGPL） | [docs/specs/apple-native-spec.md](docs/specs/apple-native-spec.md)、[docs/pitfalls.md](docs/pitfalls.md) |
 | `docs/`、`AGENTS.md`、`scripts/`、`Makefile` | [docs/README.md](docs/README.md)、[scripts/check-docs-layout.py](scripts/check-docs-layout.py) |
 
 > `docs/proposals/` 存放调研报告与未落地提案（`> Status: proposal`），已由 `.cursorindexingignore` 排除后台索引，**不得作为现网实现契约**。

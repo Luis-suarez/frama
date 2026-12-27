@@ -115,9 +115,44 @@ class CheckArchGuardsTests(unittest.TestCase):
             "android-tv/src/main/kotlin/App.kt",
             'fun log(api_key: String) { Log.d("Frama", "key=$api_key") }\n',
         )
+        self._write(
+            "apple/Sources/FramaCoreKit/Client.swift",
+            'func log(access_token: String) {\n'
+            '    logger.info("tok=\\(access_token)")\n'
+            '    logger.info("tok=\\(redactSecret(access_token))")\n'
+            '}\n',
+        )
         violations = mod.check_repo(self.root)
-        self.assertEqual(len(violations), 2)
+        self.assertEqual(len(violations), 3)
         self.assertTrue(all(v.rule == "no-unredacted-secret-logs" for v in violations))
+
+    def test_apple_guards_block_direct_http_gpl_and_ios_hot_update(self) -> None:
+        self._write(
+            "apple/Sources/FramaSharedUI/BadView.swift",
+            'let url = "\\(base)/Users/AuthenticateByName"\n',
+        )
+        self._write(
+            "apple/Package.swift",
+            '.product(name: "MPVKit-GPL", package: "MPVKit")\n',
+        )
+        self._write(
+            "apple/Sources/FramaiOS/HotUpdate.swift",
+            'let ota = "itms-services://?action=download-manifest&url=https://x/a.plist"\n',
+        )
+        self._write(
+            "apple/Sources/FramaPlayerKit/GoodPlayer.swift",
+            '// LGPL MPVKit only\nimport MPVKit\n',
+        )
+        violations = mod.check_repo(self.root)
+        rules = sorted(v.rule for v in violations)
+        self.assertEqual(
+            rules,
+            [
+                "apple-ios-no-hot-update",
+                "apple-no-gpl-contamination",
+                "apple-ui-no-direct-media-http",
+            ],
+        )
 
 
 if __name__ == "__main__":

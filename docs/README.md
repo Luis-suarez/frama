@@ -13,6 +13,7 @@
 | [pitfalls.md](pitfalls.md) | 活跃避坑 | 160 行 | 跨模块高频避坑速查卡（按 `##` 分章归类） |
 | [specs/rust-core-spec.md](specs/rust-core-spec.md) | `active` | 260 行 | Rust Core Workspace、Emby API、UniFFI 边界、扫码配服与脱敏规范 |
 | [specs/android-tv-spec.md](specs/android-tv-spec.md) | `active` | 260 行 | CMP 模块分层、`PlayerEngine`、Media3 硬件调优、10-foot TV UI 与遥控器规范 |
+| [specs/apple-native-spec.md](specs/apple-native-spec.md) | `active` | 260 行 | Apple 全端原生 SwiftUI 分层、LGPL `MPVKit` Metal/EDR 播放核、去 TV 化与商店合规规范 |
 | [proposals/frontend-selection-research.md](proposals/frontend-selection-research.md) | `proposal` | — | 20+ 同类多端播放器前端选型调研归档（历史背景，非现网契约） |
 
 ---
