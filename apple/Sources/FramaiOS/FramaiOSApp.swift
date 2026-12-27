@@ -17,19 +17,34 @@ enum FramaMobileHaptics {
     }
 }
 
-// MARK: - Native AirPlay Route Picker Wrapper
+// MARK: - Native AirPlay Route Picker Wrapper (Centered 0pt Hit Layer + Route Active State `[A8-P1-03]`)
 
 struct AirPlayRoutePickerButton: UIViewRepresentable {
     func makeUIView(context: Context) -> AVRoutePickerView {
         let picker = AVRoutePickerView()
-        picker.activeTintColor = UIColor(red: 0xF5 / 255.0, green: 0xC5 / 255.0, blue: 0x42 / 255.0, alpha: 1.0)
-        picker.tintColor = UIColor.white
-        picker.prioritizesVideoDevices = true
-        picker.accessibilityLabel = "隔空播放"
+        // Keep the native `AVRoutePickerView` transparent while `CinemaPlayerViews` renders a pixel-matched
+        // centered SF Symbol `airplayaudio` (30x30 portrait / 36x36 landscape) with live gold active tint!
+        picker.activeTintColor = .clear
+        picker.tintColor = .clear
+        picker.alpha = 0.02
+        picker.prioritizesVideoDevices = false
+        picker.accessibilityLabel = "音频输出设备（隔空播放音频 / 蓝牙）"
         return picker
     }
 
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+
+    static func hasActiveExternalAudioRoute() -> Bool {
+        let externalTypes: Set<AVAudioSession.Port> = [
+            .airPlay,
+            .bluetoothA2DP,
+            .bluetoothHFP,
+            .bluetoothLE,
+            .HDMI,
+            .carAudio,
+        ]
+        return AVAudioSession.sharedInstance().currentRoute.outputs.contains { externalTypes.contains($0.portType) }
+    }
 }
 
 // MARK: - Camera QR Scanner for Pushing Server Config TO Living-Room Android TV
@@ -81,14 +96,36 @@ struct LivingRoomTvQRScannerSheet: View {
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
                             .strokeBorder(ObsidianPalette.borderHairline, lineWidth: 1.0)
                     )
+                } else if cameraAuthStatus == .notDetermined {
+                    // Wait for explicit authorization before creating `AVCaptureDeviceInput` to avoid black viewfinder (`[C-P2-01]`)
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .tint(ObsidianPalette.textSecondary)
+                        Text("正在请求相机访问权限…")
+                            .obsidianFont(size: 14, weight: .semibold, maxScale: 1.2)
+                            .foregroundStyle(ObsidianPalette.textPrimary)
+                        Text("允许访问相机即可扫描客厅电视上的局域网配服二维码。")
+                            .obsidianFont(size: 12.5, maxScale: 1.2)
+                            .foregroundStyle(ObsidianPalette.textSecondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 16)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 300)
+                    .background(ObsidianPalette.bgElevated, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .strokeBorder(ObsidianPalette.borderHairline, lineWidth: 1.0)
+                    )
                 } else {
                     CameraQRPreviewRepresentable { code in
                         if code.hasPrefix("http://") || code.hasPrefix("https://") {
                             FramaMobileHaptics.lightImpact()
                             onScannedPairURL(code)
-                            dismiss()
+                            return true
                         } else {
-                            errorHint = "识别到的二维码不是客厅电视局域网配服地址"
+                            errorHint = "识别到的二维码不是客厅电视局域网配服地址，请对准配服二维码重试"
+                            return false
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -98,41 +135,52 @@ struct LivingRoomTvQRScannerSheet: View {
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
                             .strokeBorder(Color.white.opacity(0.28), lineWidth: 1.0)
                     )
+                    .accessibilityLabel("二维码扫码取景框")
                 }
 
                 Text("将取景框对准客厅电视「局域网扫码配服」页面上的二维码，即可把手机已连接的服务器一键推送至电视。")
-                    .font(.system(size: 13.5))
+                    .obsidianFont(size: 13.5, relativeTo: .subheadline)
                     .foregroundStyle(ObsidianPalette.textSecondary)
                     .multilineTextAlignment(.center)
 
                 if let errorHint {
                     Text(errorHint)
-                        .font(.system(size: 12.5, weight: .medium))
+                        .obsidianFont(size: 12.5, weight: .medium, relativeTo: .footnote)
                         .foregroundStyle(ObsidianPalette.dangerRose)
                 }
 
                 HStack(spacing: 10) {
-                    TextField("例如 http://192.168.1.88:18920/pair/...", text: $manualFallbackURL)
+                    TextField(
+                        "",
+                        text: $manualFallbackURL,
+                        prompt: Text("例如 http://192.168.1.88:18920/pair/...").foregroundColor(ObsidianPalette.textMuted)
+                    )
                         .textFieldStyle(.plain)
+                        .keyboardType(.URL)
+                        .textContentType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
                         .obsidianFont(size: 13, design: .monospaced, maxScale: 1.25)
                         .foregroundStyle(ObsidianPalette.textPrimary)
                         .focused($isManualFieldFocused)
                         .padding(.horizontal, 12)
                         .frame(minHeight: 44)
-                        .background(ObsidianPalette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .obsidianInputFieldChrome(isFocused: isManualFieldFocused, cornerRadius: 10, fillColor: ObsidianPalette.bgElevated)
 
-                    Button("下一步") {
+                    Button {
                         let trimmed = manualFallbackURL.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmed.isEmpty else { return }
                         onScannedPairURL(trimmed)
-                        dismiss()
+                    } label: {
+                        Text("下一步")
+                            .obsidianFont(size: 13.5, weight: .bold, maxScale: 1.2)
+                            .foregroundStyle(ObsidianPalette.ctaText)
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                            .background(ObsidianPalette.ctaFill, in: Capsule())
+                            .contentShape(Capsule())
                     }
                     .obsidianPrimaryCTAButton()
-                    .obsidianFont(size: 13.5, weight: .bold, maxScale: 1.2)
-                    .foregroundStyle(ObsidianPalette.ctaText)
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 44)
-                    .background(ObsidianPalette.ctaFill, in: Capsule())
                 }
 
                 Spacer()
@@ -168,7 +216,9 @@ struct LivingRoomTvQRScannerSheet: View {
 }
 
 struct CameraQRPreviewRepresentable: UIViewControllerRepresentable {
-    let onDetected: (String) -> Void
+    /// Returns `true` when code was accepted (halts scanning); returns `false` for invalid QR codes
+    /// so scanner recovers automatically after a 1.2s cooldown instead of permanently blinding (`[C-P1-4]`).
+    let onDetected: (String) -> Bool
 
     func makeUIViewController(context: Context) -> ScannerVC {
         let vc = ScannerVC()
@@ -179,7 +229,7 @@ struct CameraQRPreviewRepresentable: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: ScannerVC, context: Context) {}
 
     final class ScannerVC: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
-        var onDetected: ((String) -> Void)?
+        var onDetected: ((String) -> Bool)?
         private let session = AVCaptureSession()
         private var previewLayer: AVCaptureVideoPreviewLayer?
         private var didEmit = false
@@ -239,18 +289,121 @@ struct CameraQRPreviewRepresentable: UIViewControllerRepresentable {
                 return
             }
             didEmit = true
-            onDetected?(value)
+            let accepted = onDetected?(value) ?? true
+            if !accepted {
+                // Recover camera recognition after 1.2s cooldown when user accidentally scans an unrelated QR (`[C-P1-4]`)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                    self?.didEmit = false
+                }
+            }
+        }
+    }
+}
+
+// MARK: - iOS / iPadOS Orientation Lock AppDelegate (Zero Auto-Bounce Fullscreen!)
+
+final class FramaIOSAppDelegate: NSObject, UIApplicationDelegate {
+    @MainActor
+    static var orientationLock: UIInterfaceOrientationMask = {
+        UIDevice.current.userInterfaceIdiom == .pad ? .all : .portrait
+    }()
+
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        MainActor.assumeIsolated {
+            Self.orientationLock
+        }
+    }
+
+    @MainActor
+    static func activeForegroundWindowScene() -> UIWindowScene? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first(where: { $0.activationState == .foregroundActive })
+            ?? scenes.first(where: { $0.activationState == .foregroundInactive })
+            ?? scenes.first
+    }
+
+    @MainActor
+    static func applyOrientationLock(
+        _ mask: UIInterfaceOrientationMask,
+        preferredGeometry: UIInterfaceOrientationMask? = nil
+    ) {
+        orientationLock = mask
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            }
+            // Only force a geometry transition when `preferredGeometry` is explicitly requested (fullscreen toggle,
+            // entering/leaving player, or touch-lock) — NEVER cause unwanted rotation bounce when unlocking (`[A7-P2-5]`)!
+            if let target = preferredGeometry, scene === activeForegroundWindowScene() || preferredGeometry != nil {
+                windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { error in
+                    FramaLog.warning(FramaLog.ui, "Orientation geometry update notice: \(error.localizedDescription)")
+                }
+            }
         }
     }
 }
 
 // MARK: - iOS / iPadOS Main Application Entry
 
+@MainActor
+private final class IOSBackgroundGraceTaskCoordinator: ObservableObject {
+    private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var pendingTask: Task<Void, Never>?
+
+    func beginBackgroundWork(
+        name: String,
+        operation: @escaping @MainActor () async -> Void
+    ) {
+        cancelAndEnd()
+        var localID: UIBackgroundTaskIdentifier = .invalid
+        localID = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            Task { @MainActor in
+                self?.endIfMatching(localID)
+            }
+        }
+        bgTaskID = localID
+        pendingTask = Task { @MainActor [weak self] in
+            await operation()
+            self?.endIfMatching(localID)
+        }
+    }
+
+    func cancelAndEnd() {
+        pendingTask?.cancel()
+        pendingTask = nil
+        if bgTaskID != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTaskID)
+            bgTaskID = .invalid
+        }
+    }
+
+    private func endIfMatching(_ id: UIBackgroundTaskIdentifier) {
+        guard id != .invalid, bgTaskID == id else { return }
+        UIApplication.shared.endBackgroundTask(id)
+        bgTaskID = .invalid
+        pendingTask = nil
+    }
+}
+
 @main
 struct FramaiOSApp: App {
+    @UIApplicationDelegateAdaptor(FramaIOSAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var coordinator = FramaAppCoordinator()
-    @State private var prefersLandscapeFullscreen = false
+    @StateObject private var bgGraceCoordinator = IOSBackgroundGraceTaskCoordinator()
+    @State private var manuallyLockedLandscape = false
+    @State private var manuallyLockedPortrait = false
+    @State private var isGeneratingOrientationNotifications = false
+    @State private var isBootstrapReady = false
+    @State private var pendingOpenURLs: [URL] = []
+
+    private var isPad: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -259,109 +412,169 @@ struct FramaiOSApp: App {
                 onRequestCameraQRScan: {
                     coordinator.requestTvQRScanner()
                 },
-                onRequestLandscapeToggle: UIDevice.current.userInterfaceIdiom == .pad ? nil : {
-                    if let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
+                onRequestLandscapeToggle: isPad ? nil : {
+                    if let windowScene = FramaIOSAppDelegate.activeForegroundWindowScene() {
                         let currentlyLandscape = windowScene.interfaceOrientation.isLandscape
-                        prefersLandscapeFullscreen = !currentlyLandscape
-                        let mask: UIInterfaceOrientationMask = prefersLandscapeFullscreen ? .landscape : .portrait
-                        windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: mask))
-                        // Re-open `.allButUpsideDown` 500ms after BOTH landscape and portrait transitions (unless touch-locked)
-                        // so rotating the physical iPhone naturally switches back to portrait or landscape (`[A12-P1-04]`)!
-                        Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 500_000_000)
-                            if !coordinator.isPlayerTouchLocked,
-                               let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
-                            {
-                                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .allButUpsideDown))
-                            }
+                        if currentlyLandscape {
+                            // User explicitly tapped Exit Fullscreen -> stay in portrait cleanly until physically upright (`[A-R2-P1-4, C-P1-5]`)!
+                            manuallyLockedLandscape = false
+                            manuallyLockedPortrait = true
+                            FramaIOSAppDelegate.applyOrientationLock(.portrait, preferredGeometry: .portrait)
+                        } else {
+                            // User explicitly tapped Enter Fullscreen -> honor current physical grip side,
+                            // defaulting to `.landscapeRight`, and lock firmly in landscape (NEVER auto-bounce!).
+                            manuallyLockedPortrait = false
+                            manuallyLockedLandscape = true
+                            let phys = UIDevice.current.orientation
+                            let preferredSide: UIInterfaceOrientationMask = (phys == .landscapeRight) ? .landscapeLeft : .landscapeRight
+                            FramaIOSAppDelegate.applyOrientationLock(.landscape, preferredGeometry: preferredSide)
                         }
                     } else {
-                        prefersLandscapeFullscreen.toggle()
+                        manuallyLockedLandscape.toggle()
                     }
                 },
                 airPlayButtonBuilder: {
-                    AnyView(AirPlayRoutePickerButton().accessibilityLabel("隔空播放"))
+                    AnyView(AirPlayRoutePickerButton())
                 }
             )
-            .sheet(isPresented: $coordinator.isPresentingTvQRScanner) {
+            .onAppear {
+                coordinator.isExternalAudioRouteActive = AirPlayRoutePickerButton.hasActiveExternalAudioRoute()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { _ in
+                let wasExternal = coordinator.isExternalAudioRouteActive
+                let isExternal = AirPlayRoutePickerButton.hasActiveExternalAudioRoute()
+                coordinator.isExternalAudioRouteActive = isExternal
+                let isAirPlay = AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
+                if !wasExternal && isAirPlay && coordinator.hasActivePlaybackSession {
+                    coordinator.emitTransientPlayerHUD(
+                        systemImage: "hifispeaker.2.fill",
+                        text: "已切换至隔空音频输出（画面保留本机硬解）"
+                    )
+                }
+            }
+            .sheet(isPresented: $coordinator.isPresentingTvQRScanner, onDismiss: {
+                coordinator.flushPendingFollowUpModalIfNeeded()
+            }) {
                 LivingRoomTvQRScannerSheet(coordinator: coordinator) { scannedPairURL in
-                    guard !coordinator.isKidsModeActive && !coordinator.isSwitchingProfile else { return }
-                    coordinator.pendingScannedTvPairURL = scannedPairURL
-                    coordinator.isPresentingTvPushWizard = true
+                    coordinator.requestTvPushWizardAfterQRScan(scannedPairURL: scannedPairURL)
                 }
             }
             .onOpenURL { incomingURL in
-                if coordinator.isKidsModeActive || coordinator.isSwitchingProfile {
-                    coordinator.presentToast("儿童模式下已锁定外部文件导入与打开")
+                if !isBootstrapReady {
+                    pendingOpenURLs.append(incomingURL)
                     return
                 }
-                if incomingURL.isFileURL {
-                    let ext = incomingURL.pathExtension.lowercased()
-                    let lowerName = incomingURL.lastPathComponent.lowercased()
-                    if ["ass", "ssa", "srt", "vtt", "sub"].contains(ext) {
-                        coordinator.mountScopedLocalSubtitle(fileURL: incomingURL)
-                    } else if FramaAppCoordinator.supportedLocalVideoExtensions.contains(ext) {
-                        Task { await coordinator.openLocalVideoFile(incomingURL) }
-                    } else if ext == "frama" || lowerName.hasSuffix(".frama.txt") {
-                        let scoped = incomingURL.startAccessingSecurityScopedResource()
-                        defer { if scoped { incomingURL.stopAccessingSecurityScopedResource() } }
-                        do {
-                            let validated = try FramaBackupFileReader.readValidatedBackupText(from: incomingURL)
-                            coordinator.handleIncomingEncryptedBackupPayload(validated)
-                        } catch {
-                            coordinator.presentToast(error.localizedDescription)
-                        }
-                    } else {
-                        coordinator.presentToast("暂不支持打开 .\(ext) 文件（支持本地影片、外挂字幕或 .frama 备份包）")
-                    }
-                } else if incomingURL.scheme?.lowercased() == "frama" {
-                    coordinator.presentToast("已接收系统安全授权回调")
+                Task { @MainActor in
+                    await handleIncomingURL(incomingURL)
                 }
             }
             .onChange(of: coordinator.isPresentingPlayer) { _, presenting in
-                if !presenting && prefersLandscapeFullscreen {
-                    prefersLandscapeFullscreen = false
-                    if let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
-                        windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .allButUpsideDown))
+                guard !isPad else { return }
+                if presenting {
+                    // Explicitly enable hardware orientation sensor notifications (`[C-P1-02]`)
+                    if !isGeneratingOrientationNotifications {
+                        UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+                        isGeneratingOrientationNotifications = true
+                    }
+                    manuallyLockedLandscape = false
+                    manuallyLockedPortrait = false
+                    // Honor current physical grip orientation when launching playback (`[A8-P2-08]`)!
+                    FramaIOSAppDelegate.applyOrientationLock(.allButUpsideDown, preferredGeometry: nil)
+                } else {
+                    if isGeneratingOrientationNotifications {
+                        UIDevice.current.endGeneratingDeviceOrientationNotifications()
+                        isGeneratingOrientationNotifications = false
+                    }
+                    manuallyLockedLandscape = false
+                    manuallyLockedPortrait = false
+                    FramaIOSAppDelegate.applyOrientationLock(.portrait, preferredGeometry: .portrait)
+                }
+            }
+            .onChange(of: coordinator.isPlayerTouchLocked) { _, locked in
+                guard !isPad, coordinator.isPresentingPlayer else { return }
+                if locked, let windowScene = FramaIOSAppDelegate.activeForegroundWindowScene() {
+                    // Lock to the EXACT single current side so lying on side NEVER flips 180° (`[A-04]`)!
+                    let exactMask: UIInterfaceOrientationMask
+                    switch windowScene.interfaceOrientation {
+                    case .landscapeLeft: exactMask = .landscapeLeft
+                    case .landscapeRight: exactMask = .landscapeRight
+                    default: exactMask = .portrait
+                    }
+                    FramaIOSAppDelegate.applyOrientationLock(exactMask, preferredGeometry: exactMask)
+                } else if !locked {
+                    // Precisely restore pre-touch-lock orientation policy instead of getting stuck on one side (`[A-R2-P1-4, C-P1-5]`)!
+                    if manuallyLockedLandscape {
+                        FramaIOSAppDelegate.applyOrientationLock(.landscape)
+                    } else if manuallyLockedPortrait {
+                        FramaIOSAppDelegate.applyOrientationLock(.portrait)
+                    } else {
+                        FramaIOSAppDelegate.applyOrientationLock(.allButUpsideDown)
                     }
                 }
             }
-            .onChange(of: scenePhase) { _, phase in
-                switch phase {
-                case .background:
-                    coordinator.handleAppEnteredBackground()
-                case .active:
-                    coordinator.handleAppBecameActive()
-                default:
-                    break
+            .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+                guard !isPad, coordinator.isPresentingPlayer, !coordinator.isPlayerTouchLocked else { return }
+                let phys = UIDevice.current.orientation
+                guard phys == .portrait || phys == .landscapeLeft || phys == .landscapeRight else { return }
+                if manuallyLockedLandscape && (phys == .landscapeLeft || phys == .landscapeRight) {
+                    manuallyLockedLandscape = false
+                    FramaIOSAppDelegate.orientationLock = .allButUpsideDown
+                    for scene in UIApplication.shared.connectedScenes {
+                        guard let ws = scene as? UIWindowScene else { continue }
+                        ws.windows.forEach { $0.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations() }
+                    }
+                } else if manuallyLockedPortrait && phys == .portrait {
+                    // Unlock manual portrait lock ONLY once phone physically returns upright to `.portrait`
+                    // (prevents 1s horizontal bed-tilt bounce-back `[A-R2-P1-4, C-P1-5]`)!
+                    manuallyLockedPortrait = false
+                    FramaIOSAppDelegate.orientationLock = .allButUpsideDown
+                    for scene in UIApplication.shared.connectedScenes {
+                        guard let ws = scene as? UIWindowScene else { continue }
+                        ws.windows.forEach { $0.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations() }
+                    }
                 }
             }
             .onChange(of: scenePhase) { _, newPhase in
-                guard coordinator.isPresentingPlayer else { return }
                 switch newPhase {
                 case .background:
-                    if coordinator.playerEngine.isAudioOnlyBackground {
-                        coordinator.playerEngine.setAudioOnlyBackgroundMode(true)
-                    } else if !coordinator.pipController.isActive {
+                    coordinator.handleAppEnteredBackground()
+                    guard coordinator.hasActivePlaybackSession else {
+                        bgGraceCoordinator.beginBackgroundWork(name: "FramaBackgroundPlaybackSync") {
+                            await coordinator.flushPendingImmediatePersistence()
+                        }
+                        return
+                    }
+                    if !coordinator.playerEngine.isAudioOnlyBackground && !coordinator.pipController.isStartingOrActive {
                         if !coordinator.pipController.isSupportedAndReady {
                             coordinator.playerEngine.pause()
+                            bgGraceCoordinator.beginBackgroundWork(name: "FramaBackgroundPlaybackSync") {
+                                await coordinator.flushPendingImmediatePersistence()
+                            }
                         } else {
-                            // If iOS system settings disabled "Start PiP Automatically", `isSupportedAndReady` is true
-                            // yet PiP never activates: re-check after 220ms and pause cleanly (`[A8-P2-12]`)!
-                            Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 220_000_000)
-                                guard scenePhase == .background,
-                                      coordinator.isPresentingPlayer,
+                            // Guard the 600ms inline PiP grace window & deterministic SQLite flush under MainActor-owned
+                            // `IOSBackgroundGraceTaskCoordinator`, cancelled immediately upon returning `.active` (`[R13-CD-P2-1]`)!
+                            bgGraceCoordinator.beginBackgroundWork(name: "FramaBackgroundPlaybackSync") {
+                                await coordinator.flushPendingImmediatePersistence()
+                                try? await Task.sleep(nanoseconds: 600_000_000)
+                                guard !Task.isCancelled,
+                                      UIApplication.shared.applicationState == .background,
+                                      coordinator.hasActivePlaybackSession,
                                       !coordinator.playerEngine.isAudioOnlyBackground,
-                                      !coordinator.pipController.isActive
+                                      !coordinator.pipController.isStartingOrActive
                                 else { return }
                                 coordinator.playerEngine.pause()
                             }
                         }
+                    } else {
+                        bgGraceCoordinator.beginBackgroundWork(name: "FramaBackgroundPlaybackSync") {
+                            await coordinator.flushPendingImmediatePersistence()
+                        }
                     }
                 case .active:
-                    if !coordinator.playerEngine.isAudioOnlyBackground {
-                        coordinator.playerEngine.setAudioOnlyBackgroundMode(false)
+                    bgGraceCoordinator.cancelAndEnd()
+                    coordinator.handleAppBecameActive()
+                    if coordinator.hasActivePlaybackSession && !coordinator.playerEngine.isAudioOnlyBackground {
+                        coordinator.playerEngine.recoverForegroundRenderingIfNeeded()
                     }
                 default:
                     break
@@ -369,7 +582,56 @@ struct FramaiOSApp: App {
             }
             .task {
                 await coordinator.bootstrap()
+                isBootstrapReady = true
+                if !pendingOpenURLs.isEmpty {
+                    let queued = pendingOpenURLs
+                    pendingOpenURLs.removeAll()
+                    for url in queued {
+                        await handleIncomingURL(url)
+                    }
+                }
+                FramaAppCoordinator.sanitizeDocumentsInboxIfNeeded(
+                    excludingActiveURL: coordinator.activeLocalSecurityScopedURL,
+                    excludingURLs: pendingOpenURLs,
+                    minAgeSeconds: 120
+                )
             }
+        }
+    }
+
+    @MainActor
+    private func handleIncomingURL(_ incomingURL: URL) async {
+        if coordinator.isKidsModeActive || coordinator.isSwitchingProfile {
+            FramaAppCoordinator.removeTemporaryInboxCopyIfApplicable(incomingURL)
+            coordinator.presentToast("儿童模式下已锁定外部文件导入与打开")
+            return
+        }
+        if incomingURL.isFileURL {
+            let ext = incomingURL.pathExtension.lowercased()
+            let lowerName = incomingURL.lastPathComponent.lowercased()
+            if ["ass", "ssa", "srt", "vtt", "sub"].contains(ext) {
+                coordinator.mountScopedLocalSubtitle(fileURL: incomingURL)
+                FramaAppCoordinator.removeTemporaryInboxCopyIfApplicable(incomingURL)
+            } else if FramaAppCoordinator.supportedLocalVideoExtensions.contains(ext) {
+                await coordinator.openLocalVideoFile(incomingURL)
+            } else if ext == "frama" || lowerName.hasSuffix(".frama.txt") {
+                let scoped = incomingURL.startAccessingSecurityScopedResource()
+                defer {
+                    if scoped { incomingURL.stopAccessingSecurityScopedResource() }
+                    FramaAppCoordinator.removeTemporaryInboxCopyIfApplicable(incomingURL)
+                }
+                do {
+                    let validated = try FramaBackupFileReader.readValidatedBackupText(from: incomingURL)
+                    coordinator.handleIncomingEncryptedBackupPayload(validated)
+                } catch {
+                    coordinator.presentToast(error.localizedDescription)
+                }
+            } else {
+                FramaAppCoordinator.removeTemporaryInboxCopyIfApplicable(incomingURL)
+                coordinator.presentToast("暂不支持打开 .\(ext) 文件（支持本地影片、外挂字幕或 .frama 备份包）")
+            }
+        } else if incomingURL.scheme?.lowercased() == "frama" {
+            coordinator.presentToast("已接收系统安全授权回调")
         }
     }
 }

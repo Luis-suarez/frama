@@ -229,24 +229,73 @@ public actor OriginSafeImageLoader {
                     | UInt32(bytes[15])
                 return classifyIPv4UInt32(mappedV4)
             }
-            // RFC 8215 Local-Use NAT64 `64:ff9b:1::/48` (`[D10-P2-03]`): never treat as public internet
+            // RFC 8215 / RFC 6052 §2.2 Local-Use NAT64 `64:ff9b:1::/48`: check all valid prefix
+            // lengths (`/96` incl. non-zero subnets, `/48`, `/56`, `/64`) and fail closed whenever
+            // any valid embedded IPv4 candidate falls in loopback/0.0.0.0/8/link-local/multicast/reserved.
             if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b
                 && bytes[4] == 0x00 && bytes[5] == 0x01
             {
-                let embeddedV4: UInt32
-                if bytes[6..<12].allSatisfy({ $0 == 0 }) {
-                    embeddedV4 = (UInt32(bytes[12]) << 24)
+                let zeroUpper = bytes[6..<12].allSatisfy { $0 == 0 }
+                if zeroUpper {
+                    let v4_96 = (UInt32(bytes[12]) << 24)
                         | (UInt32(bytes[13]) << 16)
                         | (UInt32(bytes[14]) << 8)
                         | UInt32(bytes[15])
-                } else {
-                    embeddedV4 = (UInt32(bytes[6]) << 24)
-                        | (UInt32(bytes[7]) << 16)
-                        | (UInt32(bytes[9]) << 8)
-                        | UInt32(bytes[10])
+                    return classifyIPv4UInt32(v4_96) == .loopbackOrBlocked ? .loopbackOrBlocked : .privateLan
                 }
-                if classifyIPv4UInt32(embeddedV4) == .loopbackOrBlocked {
-                    return .loopbackOrBlocked
+
+                let tailLow3NonZero = (bytes[13] | bytes[14] | bytes[15]) != 0
+                let tailAll4NonZero = tailLow3NonZero || bytes[12] != 0
+                if tailLow3NonZero || (bytes[8] != 0 && tailAll4NonZero) {
+                    let v4_96 = (UInt32(bytes[12]) << 24)
+                        | (UInt32(bytes[13]) << 16)
+                        | (UInt32(bytes[14]) << 8)
+                        | UInt32(bytes[15])
+                    if classifyIPv4UInt32(v4_96) == .loopbackOrBlocked {
+                        return .loopbackOrBlocked
+                    }
+                }
+
+                if bytes[8] == 0 {
+                    let matches48 = bytes[11] == 0 && bytes[12] == 0 && bytes[13] == 0 && bytes[14] == 0 && bytes[15] == 0
+                        && (bytes[6] | bytes[7] | bytes[9] | bytes[10]) != 0
+                    let matches56 = bytes[12] == 0 && bytes[13] == 0 && bytes[14] == 0 && bytes[15] == 0
+                        && (bytes[7] | bytes[9] | bytes[10] | bytes[11]) != 0
+                    let matches64 = bytes[13] == 0 && bytes[14] == 0 && bytes[15] == 0
+                        && (bytes[9] | bytes[10] | bytes[11] | bytes[12]) != 0
+
+                    let isNonZeroBlocked: (UInt32) -> Bool = { addr in
+                        let a = (addr >> 24) & 0xff
+                        return a != 0 && classifyIPv4UInt32(addr) == .loopbackOrBlocked
+                    }
+
+                    if matches48 {
+                        let v4_48 = (UInt32(bytes[6]) << 24)
+                            | (UInt32(bytes[7]) << 16)
+                            | (UInt32(bytes[9]) << 8)
+                            | UInt32(bytes[10])
+                        if classifyIPv4UInt32(v4_48) == .loopbackOrBlocked {
+                            return .loopbackOrBlocked
+                        }
+                    }
+                    if matches56 {
+                        let v4_56 = (UInt32(bytes[7]) << 24)
+                            | (UInt32(bytes[9]) << 16)
+                            | (UInt32(bytes[10]) << 8)
+                            | UInt32(bytes[11])
+                        if isNonZeroBlocked(v4_56) || (!matches48 && ((v4_56 >> 24) & 0xff) == 0) {
+                            return .loopbackOrBlocked
+                        }
+                    }
+                    if matches64 {
+                        let v4_64 = (UInt32(bytes[9]) << 24)
+                            | (UInt32(bytes[10]) << 16)
+                            | (UInt32(bytes[11]) << 8)
+                            | UInt32(bytes[12])
+                        if isNonZeroBlocked(v4_64) || (!matches48 && !matches56 && ((v4_64 >> 24) & 0xff) == 0) {
+                            return .loopbackOrBlocked
+                        }
+                    }
                 }
                 return .privateLan
             }
@@ -264,11 +313,49 @@ public actor OriginSafeImageLoader {
         return .publicOrDomainHost
     }
 
+    /// Returns `true` ONLY for literal loopback hosts (`localhost`, `127.0.0.0/8`, `::1`, or mapped/NAT64 `127.0.0.0/8`) —
+    /// NEVER matches `0.0.0.0/8`, link-local `169.254.0.0/16` / `fe80::/10`, multicast, reserved `240/4`, or RFC 5737 docs (`[C-P2-02]`).
+    public nonisolated static func isStrictlyLoopbackHost(_ rawHost: String) -> Bool {
+        let host = rawHost
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .lowercased()
+        if host == "localhost" || host.hasSuffix(".localhost") {
+            return true
+        }
+        var v4 = in_addr()
+        if host.withCString({ Darwin.inet_pton(AF_INET, $0, &v4) }) == 1 {
+            let addr = UInt32(bigEndian: v4.s_addr)
+            return ((addr >> 24) & 0xff) == 127
+        }
+        let cleanV6 = host.split(separator: "%", maxSplits: 1).first.map(String.init) ?? host
+        var v6 = in6_addr()
+        if cleanV6.withCString({ Darwin.inet_pton(AF_INET6, $0, &v6) }) == 1 {
+            let bytes: [UInt8] = withUnsafeBytes(of: &v6) { Array($0) }
+            if bytes[0..<15].allSatisfy({ $0 == 0 }) && bytes[15] == 1 {
+                return true
+            }
+            let isV4Mapped = bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff
+            let isV4Compatible = bytes[0..<12].allSatisfy({ $0 == 0 }) && !(bytes[12] == 0 && bytes[13] == 0 && bytes[14] == 0 && bytes[15] == 0)
+            let isNAT64WellKnown = bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b
+                && bytes[4..<12].allSatisfy({ $0 == 0 })
+            if isV4Mapped || isV4Compatible || isNAT64WellKnown {
+                return bytes[12] == 127
+            }
+        }
+        return false
+    }
+
     private nonisolated static func classifyIPv4UInt32(_ addr: UInt32) -> FramaHostSecurityZone {
         let a = (addr >> 24) & 0xff
         let b = (addr >> 16) & 0xff
-        // 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16 (Link-Local), >= 224.0.0.0 (Multicast/Broadcast)
-        if a == 0 || a == 127 || (a == 169 && b == 254) || a >= 224 {
+        let c = (addr >> 8) & 0xff
+        // 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16 (Link-Local), >= 224.0.0.0 (Multicast/Broadcast/Reserved 240/4),
+        // and RFC 5737 documentation blocks (192.0.2/24, 198.51.100/24, 203.0.113/24) matching Rust `net_guard.rs` (`[C-P2-02]`)
+        let isRFC5737Doc = (a == 192 && b == 0 && c == 2)
+            || (a == 198 && b == 51 && c == 100)
+            || (a == 203 && b == 0 && c == 113)
+        if a == 0 || a == 127 || (a == 169 && b == 254) || a >= 224 || isRFC5737Doc {
             return .loopbackOrBlocked
         }
         // RFC1918 + Tailscale CGNAT 100.64.0.0/10
@@ -298,12 +385,14 @@ public actor OriginSafeImageLoader {
         }
         let targetZone = classifyHostSecurityZone(host)
         let originZone = authContext.map { classifyHostSecurityZone($0.originHost) } ?? .publicOrDomainHost
+        let originIsStrictLoopback = authContext.map { isStrictlyLoopbackHost($0.originHost) } ?? false
         switch targetZone {
         case .loopbackOrBlocked:
-            // Cross-origin access to loopback/link-local is blocked unless origin itself is loopback (local mock test)
-            return originZone == .loopbackOrBlocked && !host.contains("169.254.") && !host.lowercased().hasPrefix("fe80")
+            // Only allow cross-origin loopback when BOTH origin and target are strictly loopback (`127/8` or `::1`);
+            // `0/8`, `169.254/16`, `fe80::/10`, `224/4`, `240/4`, RFC 5737 & NAT64-mapped blocked ranges ALWAYS fail closed!
+            return originIsStrictLoopback && isStrictlyLoopbackHost(host)
         case .privateLan:
-            return originZone == .privateLan || originZone == .loopbackOrBlocked
+            return originZone == .privateLan || originIsStrictLoopback
         case .publicOrDomainHost:
             return true
         }
@@ -695,9 +784,10 @@ public final class OriginSafeRedirectDelegate: NSObject, URLSessionTaskDelegate,
         let nextZone = OriginSafeImageLoader.classifyHostSecurityZone(nextHost)
         let enteredPublic = priorEnteredPublic || origZone == .publicOrDomainHost || prevZone == .publicOrDomainHost
 
+        let origIsStrictLoopback = OriginSafeImageLoader.isStrictlyLoopbackHost(origHost)
         switch nextZone {
         case .loopbackOrBlocked:
-            if enteredPublic || origZone != .loopbackOrBlocked || nextHost.contains("169.254.") || nextHost.hasPrefix("fe80") {
+            if enteredPublic || !origIsStrictLoopback || !OriginSafeImageLoader.isStrictlyLoopbackHost(nextHost) {
                 return nil
             }
         case .privateLan:

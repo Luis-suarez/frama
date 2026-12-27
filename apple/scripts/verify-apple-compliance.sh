@@ -11,7 +11,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 APPLE_DIR="${ROOT_DIR}/apple"
 APP_DIR="${APPLE_DIR}/dist/Frama.app"
 
-echo "==> [Compliance 1/5] Linting Info.plist, PrivacyInfo.xcprivacy, Entitlements, UTIs & App Store keys"
+echo "==> [Compliance 1/6] Linting Info.plist, PrivacyInfo.xcprivacy, Entitlements, UTIs & App Store keys"
 for plist_file in \
   "${APPLE_DIR}/Resources/macOS/Info.plist" \
   "${APPLE_DIR}/Resources/macOS/PrivacyInfo.xcprivacy" \
@@ -62,6 +62,8 @@ assert not (apple_dir / "Resources/macOS/FramaMac.AppStore.entitlements").exists
     "FAIL: Stale FramaMac.AppStore.entitlements must not exist (macOS distribution is locked to Developer ID Notarized DMG + Sparkle 2)"
 )
 assert "AppStore:" not in project_yml, "FAIL: project.yml must not declare half-baked macOS AppStore config linking Sparkle"
+assert "ENABLE_HARDENED_RUNTIME: YES" in project_yml, "FAIL: apple/project.yml FramaMac must set ENABLE_HARDENED_RUNTIME: YES (not misspelled HARDENED_RUNTIME)"
+assert ios_info.get("LSSupportsOpeningDocumentsInPlace") is True, "FAIL: iOS Info.plist must set LSSupportsOpeningDocumentsInPlace=true to prevent Documents/Inbox bloat"
 for label, info_dict in [("macOS", mac_info), ("iOS", ios_info)]:
     exported_utis = [u.get("UTTypeIdentifier") for u in info_dict.get("UTExportedTypeDeclarations", [])]
     assert "io.github.luissuarez.frama.backup" in exported_utis, (
@@ -121,7 +123,7 @@ if [[ ! -d "${APP_DIR}" ]]; then
   exit 1
 fi
 
-echo "==> [Compliance 2/5] Verifying embedded PrivacyInfo, LICENSE, Resources Bundle & THIRD_PARTY_NOTICES in Frama.app"
+echo "==> [Compliance 2/6] Verifying embedded PrivacyInfo, LICENSE, Resources Bundle & THIRD_PARTY_NOTICES in Frama.app"
 if grep -rn "Bundle\.module" "${APPLE_DIR}/Sources/FramaSharedUI" | grep -vE ":[0-9]+:[[:space:]]*//" >/dev/null; then
   echo "FAIL: Raw SwiftPM Bundle.module usage detected in FramaSharedUI (crashes in sandboxed macOS .app; use FramaSharedResources.bundle instead)" >&2
   exit 1
@@ -129,7 +131,6 @@ fi
 for required_res in \
   "${APP_DIR}/Contents/Info.plist" \
   "${APP_DIR}/Contents/Resources/PrivacyInfo.xcprivacy" \
-  "${APP_DIR}/Contents/Resources/FramaApple_FramaSharedUI.bundle/poster-desert.jpg" \
   "${APP_DIR}/Contents/Frameworks/FramaMpvDynamic.framework/Versions/A/Resources/PrivacyInfo.xcprivacy" \
   "${APP_DIR}/Contents/Resources/LICENSE" \
   "${APP_DIR}/Contents/Resources/THIRD_PARTY_NOTICES.md"; do
@@ -138,7 +139,33 @@ for required_res in \
     exit 1
   fi
 done
+SHARED_UI_RES_BUNDLE="${APP_DIR}/Contents/Resources/FramaApple_FramaSharedUI.bundle"
+if [[ ! -s "${SHARED_UI_RES_BUNDLE}/poster-desert.jpg" && ! -s "${SHARED_UI_RES_BUNDLE}/Contents/Resources/poster-desert.jpg" ]]; then
+  echo "FAIL: Missing required poster-desert.jpg inside ${SHARED_UI_RES_BUNDLE}" >&2
+  exit 1
+fi
 plutil -lint "${APP_DIR}/Contents/Frameworks/FramaMpvDynamic.framework/Versions/A/Resources/PrivacyInfo.xcprivacy" >/dev/null
+python3 - "${APP_DIR}/Contents/Frameworks/FramaMpvDynamic.framework/Versions/A/Resources/PrivacyInfo.xcprivacy" "${APPLE_DIR}/Artifacts/FramaFFmpegDynamic.xcframework/ios-arm64/FramaFFmpegDynamic.framework/PrivacyInfo.xcprivacy" "${APPLE_DIR}/Artifacts/FramaFFmpegDynamic.xcframework/ios-arm64_x86_64-simulator/FramaFFmpegDynamic.framework/PrivacyInfo.xcprivacy" <<'PY'
+import pathlib, plistlib, sys
+
+for arg in sys.argv[1:]:
+    p = pathlib.Path(arg)
+    if not p.is_file():
+        continue
+    data = plistlib.loads(p.read_bytes())
+    apis = {item["NSPrivacyAccessedAPIType"]: set(item.get("NSPrivacyAccessedAPITypeReasons", [])) for item in data.get("NSPrivacyAccessedAPITypes", [])}
+    forbidden_cats = {"NSPrivacyAccessedAPICategoryUserDefaults", "NSPrivacyAccessedAPICategoryDiskSpace"}
+    leaked = forbidden_cats.intersection(apis.keys())
+    if leaked:
+        raise SystemExit(f"FAIL: Framework {p} must NOT declare host-app-only privacy categories: {sorted(leaked)}")
+    ts_reasons = apis.get("NSPrivacyAccessedAPICategoryFileTimestamp", set())
+    if not {"C617.1", "3B52.1"}.issubset(ts_reasons):
+        raise SystemExit(f"FAIL: Framework {p} FileTimestamp reasons missing C617.1/3B52.1: {ts_reasons}")
+    boot_reasons = apis.get("NSPrivacyAccessedAPICategorySystemBootTime", set())
+    if "35F9.1" not in boot_reasons:
+        raise SystemExit(f"FAIL: Framework {p} SystemBootTime reason missing 35F9.1: {boot_reasons}")
+print("    Verified embedded framework PrivacyInfo.xcprivacy manifests: strictly minimal (zero UserDefaults/DiskSpace leakage).")
+PY
 for fw_dir in "${APP_DIR}/Contents/Frameworks"/*.framework; do
   [[ -d "${fw_dir}" ]] || continue
   for forbidden_sub in Headers PrivateHeaders Modules Versions/A/Headers Versions/A/PrivateHeaders Versions/A/Modules Versions/B/Headers Versions/B/PrivateHeaders Versions/B/Modules; do
@@ -156,6 +183,12 @@ if echo "${OTOOL_OUT}" | grep -E "(/opt/homebrew|/usr/local)" >/dev/null; then
   echo "${OTOOL_OUT}" >&2
   exit 1
 fi
+LEAKED_RPATHS="$(otool -l "${APP_DIR}/Contents/MacOS/FramaMac" | awk '/cmd LC_RPATH/{flag=1;next} flag && $1=="path"{print $2; flag=0}' | grep -E '^(/Applications/Xcode|/Users/)' || true)"
+if [[ -n "${LEAKED_RPATHS}" ]]; then
+  echo "FAIL: Host build-machine absolute LC_RPATH leaked in FramaMac:" >&2
+  echo "${LEAKED_RPATHS}" >&2
+  exit 1
+fi
 if ! echo "${OTOOL_OUT}" | grep -q "@rpath/FramaMpvDynamic.framework/Versions/A/FramaMpvDynamic"; then
   echo "FAIL: FramaMac is NOT dynamically linked against @rpath/FramaMpvDynamic.framework (LGPL shared library mechanism violated):" >&2
   echo "${OTOOL_OUT}" >&2
@@ -167,7 +200,7 @@ if [[ ! -f "${MPV_BUNDLED}" ]] || ! file "${MPV_BUNDLED}" | grep -q "dynamically
   exit 1
 fi
 
-echo "==> [Compliance 4/5] Auditing all embedded Mach-O binaries for ZERO --enable-gpl contamination"
+echo "==> [Compliance 4/6] Auditing all embedded Mach-O binaries for ZERO --enable-gpl contamination"
 python3 - "${APP_DIR}" <<'PY'
 import pathlib, subprocess, sys
 
@@ -259,7 +292,80 @@ for rel in [
 print("    Verified 2 iOS FramaFFmpegDynamic MH_DYLIB slices: Pure LGPL-2.1 (0 GPL, 0 LGPL-3.0, 0 external TLS).")
 PY
 
-echo "==> [Compliance 6/6] Verifying code signature & DMG SHA-256 checksum"
+echo "==> [Compliance 6/6] Verifying PrivacyInfo Required-Reason APIs, code signature & DMG SHA-256 checksum"
+for pinfo in "${APPLE_DIR}/Resources/iOS/PrivacyInfo.xcprivacy" "${APPLE_DIR}/Resources/macOS/PrivacyInfo.xcprivacy"; do
+  plutil -lint "${pinfo}" >/dev/null
+  if ! grep -q "85F4.1" "${pinfo}"; then
+    echo "FAIL: Missing DiskSpace Required Reason API code 85F4.1 in ${pinfo}" >&2
+    exit 1
+  fi
+done
+if grep -q -- '--preserve-metadata=identifier,entitlements --timestamp=none' "${APPLE_DIR}/project.yml"; then
+  echo "FAIL: project.yml strips signing timestamp on non-adhoc Apple Distribution iOS frameworks" >&2
+  exit 1
+fi
+if [[ "${1:-}" == "--ios-app" && -n "${2:-}" && -d "${2}" ]]; then
+  IOS_APP_DIR="${2}"
+  echo "==> [Compliance iOS App Audit] Inspecting ${IOS_APP_DIR}"
+  IOS_BIN="${IOS_APP_DIR}/FramaiOS"
+  if [[ ! -f "${IOS_BIN}" ]]; then
+    echo "FAIL: Missing FramaiOS binary inside ${IOS_APP_DIR}" >&2
+    exit 1
+  fi
+  IOS_OTOOL="$(otool -L "${IOS_BIN}")"
+  if echo "${IOS_OTOOL}" | grep -E "(Sparkle|FramaMpvDynamic|/opt/homebrew|/usr/local)" >/dev/null; then
+    echo "FAIL: Forbidden linkage in FramaiOS binary:" >&2
+    echo "${IOS_OTOOL}" >&2
+    exit 1
+  fi
+  IOS_RPATHS="$(otool -l "${IOS_BIN}" | awk '/cmd LC_RPATH/{f=2;next} f>0{f--; if(/path /) print $2}')"
+  if echo "${IOS_RPATHS}" | grep -E "^(/Users/|/opt/|/usr/local|/Applications/Xcode|/var/)" >/dev/null; then
+    echo "FAIL: Host absolute LC_RPATH leaked in FramaiOS binary:" >&2
+    echo "${IOS_RPATHS}" >&2
+    exit 1
+  fi
+  for req_ios in PrivacyInfo.xcprivacy LICENSE THIRD_PARTY_NOTICES.md; do
+    if [[ ! -f "${IOS_APP_DIR}/${req_ios}" ]]; then
+      echo "FAIL: Missing required App Store compliance resource ${req_ios} in ${IOS_APP_DIR}" >&2
+      exit 1
+    fi
+  done
+  IOS_FF_BIN="${IOS_APP_DIR}/Frameworks/FramaFFmpegDynamic.framework/FramaFFmpegDynamic"
+  if [[ ! -f "${IOS_FF_BIN}" ]]; then
+    echo "FAIL: Missing embedded FramaFFmpegDynamic.framework binary in ${IOS_APP_DIR}" >&2
+    exit 1
+  fi
+  if strings "${IOS_FF_BIN}" | grep -E "(--enable-gpl|--enable-nonfree|--enable-version3|libx264|libx265|libmbedtls|libssl|libcrypto|libgnutls)" >/dev/null; then
+    echo "FAIL: Forbidden GPL/LGPL-3.0/external-TLS symbol detected in embedded ${IOS_FF_BIN}" >&2
+    exit 1
+  fi
+  IOS_FF_PINFO="${IOS_APP_DIR}/Frameworks/FramaFFmpegDynamic.framework/PrivacyInfo.xcprivacy"
+  if [[ ! -f "${IOS_FF_PINFO}" ]]; then
+    echo "FAIL: Missing PrivacyInfo.xcprivacy inside embedded FramaFFmpegDynamic.framework" >&2
+    exit 1
+  fi
+  plutil -lint "${IOS_FF_PINFO}" >/dev/null
+  for ios_fw in "${IOS_APP_DIR}/Frameworks"/*.framework; do
+    [[ -d "${ios_fw}" ]] || continue
+    fw_name="$(basename "${ios_fw}" .framework)"
+    if [[ -f "${ios_fw}/${fw_name}" ]]; then
+      fw_rpaths="$(otool -l "${ios_fw}/${fw_name}" | awk '/cmd LC_RPATH/{f=2;next} f>0{f--; if(/path /) print $2}')"
+      if echo "${fw_rpaths}" | grep -E "^(/Users/|/opt/|/usr/local|/Applications/Xcode|/var/)" >/dev/null; then
+        echo "FAIL: Host absolute LC_RPATH leaked in embedded iOS framework ${ios_fw}:" >&2
+        echo "${fw_rpaths}" >&2
+        exit 1
+      fi
+    fi
+    for forbidden_sub in Headers PrivateHeaders Modules; do
+      if [[ -e "${ios_fw}/${forbidden_sub}" ]]; then
+        echo "FAIL: Embedded iOS framework still contains ${forbidden_sub}: ${ios_fw}/${forbidden_sub}" >&2
+        exit 1
+      fi
+    done
+  done
+  plutil -lint "${IOS_APP_DIR}/PrivacyInfo.xcprivacy" >/dev/null
+  echo "    Verified FramaiOS binary + FramaFFmpegDynamic.framework (0 host LC_RPATH, pure LGPL-2.1, PrivacyInfo valid)."
+fi
 codesign --verify --deep --strict "${APP_DIR}"
 (
   cd "${APPLE_DIR}/dist"

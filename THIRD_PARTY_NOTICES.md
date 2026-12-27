@@ -90,7 +90,10 @@ All transitive Rust crates in [core/Cargo.lock](core/Cargo.lock) are enforced in
 
 ## Full License Texts & Bundled Notices
 
-Both [LICENSE](LICENSE) and this `THIRD_PARTY_NOTICES.md` file are bundled inside every released Android TV APK under `assets/licenses/` alongside preserved `META-INF/AL2.0` and `META-INF/LGPL2.1` notices.
+Both [LICENSE](LICENSE) and this `THIRD_PARTY_NOTICES.md` file are bundled inside every released distribution artifact:
+- **Android TV APK**: `assets/licenses/` alongside preserved `META-INF/AL2.0` and `META-INF/LGPL2.1` notices.
+- **macOS App & DMG**: `Frama.app/Contents/Resources/` alongside the embedded `FramaMpvDynamic.framework` and `Sparkle.framework` notices.
+- **iOS / iPadOS App**: `Frama.app/` main bundle root alongside the in-app "开源许可与第三方声明" viewer and `FramaFFmpegDynamic.framework` (pure LGPL-2.1) notice.
 
 - **MPL-2.0**: [LICENSE](LICENSE)
 - **Apache-2.0**: https://www.apache.org/licenses/LICENSE-2.0

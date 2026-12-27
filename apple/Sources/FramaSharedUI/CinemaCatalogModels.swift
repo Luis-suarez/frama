@@ -355,11 +355,13 @@ public struct CinemaCastMember: Identifiable, Equatable, Sendable {
     public let id: String
     public let name: String
     public let roleName: String
+    public let imageUrl: String?
 
-    public init(id: String, name: String, roleName: String) {
+    public init(id: String, name: String, roleName: String, imageUrl: String? = nil) {
         self.id = id
         self.name = name
         self.roleName = roleName
+        self.imageUrl = imageUrl
     }
 }
 
@@ -569,7 +571,7 @@ public enum BuiltinShowcaseCatalog {
         [
             CinemaServerDescriptor(
                 id: "showcase-emby-main",
-                name: "客厅星云影库 · 体验库",
+                name: "客厅星云影库",
                 serverKind: .emby,
                 hostSummary: "内置 4K HDR 体验片单",
                 username: "suarez",
@@ -582,7 +584,7 @@ public enum BuiltinShowcaseCatalog {
             ),
             CinemaServerDescriptor(
                 id: "showcase-fnos-nas",
-                name: "书房飞牛 NAS · 体验库",
+                name: "书房飞牛 NAS",
                 serverKind: .fnOs,
                 hostSummary: "内置音乐与纪实样片",
                 username: "cinema",
@@ -607,7 +609,7 @@ public enum BuiltinShowcaseCatalog {
                     seriesId: "item-orbital-horizon",
                     seasonNumber: s,
                     episodeNumber: e,
-                    title: e == 1 ? "轨道黎明与引力盲区" : "远日点回声 #\(s * 10 + e)",
+                    title: e == 1 ? "轨道黎明与引力盲区" : "远日点回声 #\(e)",
                     overview: "测绘船在木卫二冰壳裂隙捕捉到异常低频脉冲，舰桥团队必须在日食窗口关闭前完成姿态校准。",
                     durationSec: dur,
                     watchedSec: watched,
@@ -631,7 +633,7 @@ public enum BuiltinShowcaseCatalog {
             "重返极地子午线",
         ]
         let fjordEpisodeOverviews: [String] = [
-            "科考队抵达北纬 78 度斯瓦尔巴正午冰原，在强高光雪地实测百年航标方位与冰川退缩基线。",
+            "科考队抵达北纬 78 度斯瓦尔巴正午冰原，迎着极昼强光勘测百年航标方位与冰川退缩基线。",
             "破冰考察船贴着巴伦支海逆光浮冰线航行，记录北极暖流交汇处海鸟群落与碎冰声景。",
             "在废弃木质气象站暗房内抢救出二十世纪初银盐玻璃干板，还原百年前极地航线坐标。",
             "顶着八级极地信风徒步穿越海岸冰脊，为三座失联的古航标重新校准太阳能信标灯。",
@@ -876,7 +878,7 @@ public enum BuiltinShowcaseCatalog {
                 genres: ["科幻", "剧集", "悬疑"],
                 durationSec: 3120,
                 resumePositionSec: 1480,
-                resumeEpisodeLabel: "S01E03 · 远日点回声 #13",
+                resumeEpisodeLabel: "S01E03 · 远日点回声 #3",
                 isWatched: false,
                 isFavorite: true,
                 posterArtwork: "bundle://poster-orbital.jpg",
@@ -973,7 +975,7 @@ public enum BuiltinShowcaseCatalog {
                 isKidsFriendly: true,
                 genres: ["纪录", "自然", "家庭"],
                 durationSec: 2880,
-                posterArtwork: "bundle://poster-nordic-fjord.jpg",
+                posterArtwork: SyntheticArtworkPreset.alpineGlacierExpress.rawValue,
                 backdropArtwork: SyntheticArtworkPreset.alpineGlacierExpress.rawValue,
                 hdrBadge: "4K HDR",
                 sources: [

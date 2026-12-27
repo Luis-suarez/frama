@@ -124,17 +124,22 @@ final class FramaMacAppDelegate: NSObject, NSApplicationDelegate {
             }
 
             let keyCode = event.keyCode
-            // Reject Shift+Letter/Digit chords so e.g. Shift+S / Shift+F never trigger single-key shortcuts
-            if modifiers.contains(.shift) && keyCode != 33 && keyCode != 30 {
+            // Reject ALL Shift+key chords so Shift+S / Shift+F / Shift+[ ({) / Shift+] (}) NEVER trigger single-key shortcuts (`[B-P1-04]`)
+            if modifiers.contains(.shift) {
                 return event
             }
 
             let consumed = MainActor.assumeIsolated { () -> Bool in
                 guard let coordinator = self?.coordinator else { return false }
-                let hasModalSheet = coordinator.hasAnyModalPresented
-                    || (NSApp.keyWindow?.attachedSheet != nil)
-                // Never fire background player single-key shortcuts (F / Space / M / S) while any modal sheet is open!
-                if hasModalSheet {
+                // Hard Window & System Modal Panel Guard (`[MAC-P0-01]`):
+                // NEVER hijack keys destined for `NSOpenPanel`, `.fileImporter`, or independent `Settings` window!
+                guard NSApp.modalWindow == nil,
+                      let keyWin = NSApp.keyWindow,
+                      event.window === keyWin,
+                      keyWin.identifier?.rawValue == "frama-main-workbench",
+                      keyWin.attachedSheet == nil,
+                      !coordinator.hasAnyModalPresented
+                else {
                     return false
                 }
                 // Hard TextInputFocusGuard: NEVER hijack Space/F/M/H/Arrows/Brackets while typing or in IME composition!
@@ -143,81 +148,72 @@ final class FramaMacAppDelegate: NSObject, NSApplicationDelegate {
                 }
 
                 switch keyCode {
-                case 49: // Space
+                case 49: // Space: only pass through to non-slider focused buttons/toggles (`[B-P1-03]` — focused Sliders NEVER swallow Space!)
+                    if coordinator.isNonSliderInteractiveControlFocused || (keyWin.firstResponder is NSControl) {
+                        return false
+                    }
                     return coordinator.handleSingleKeyShortcut("space")
-                case 123: // Left Arrow
+                case 123: // Left Arrow (pass through when Inspector slider/interactive control owns keyboard focus `[B7-P1-03]`)
+                    if coordinator.isInteractiveControlFocused || (keyWin.firstResponder is NSControl) { return false }
                     return coordinator.handleSingleKeyShortcut("left")
                 case 124: // Right Arrow
+                    if coordinator.isInteractiveControlFocused || (keyWin.firstResponder is NSControl) { return false }
                     return coordinator.handleSingleKeyShortcut("right")
-                case 126: // Up Arrow
+                case 126: // Up Arrow: only pass through to non-slider controls (Sliders only consume Left/Right `[B-P1-03]`)
+                    if coordinator.isNonSliderInteractiveControlFocused || (keyWin.firstResponder is NSControl) { return false }
                     return coordinator.handleSingleKeyShortcut("up")
                 case 125: // Down Arrow
+                    if coordinator.isNonSliderInteractiveControlFocused || (keyWin.firstResponder is NSControl) { return false }
                     return coordinator.handleSingleKeyShortcut("down")
-                case 3: // F -> Toggle Fullscreen
-                    if coordinator.isPresentingPlayer {
-                        if coordinator.isPlayerTouchLocked {
-                            coordinator.emitTransientPlayerHUD(systemImage: "lock.fill", text: "屏幕已锁定，点击右上角锁头解锁")
-                            return true
-                        }
-                        if coordinator.isMiniPlayerModeEnabled {
-                            coordinator.isMiniPlayerModeEnabled = false
-                        }
-                        NSApp.keyWindow?.toggleFullScreen(nil)
-                        return true
+                case 48: // Tab -> Skip Intro ONLY when Inspector is closed and keyboard navigation is NOT focused on controls (`[B7-P1-03]`)!
+                    if coordinator.isPlayerInspectorVisible || coordinator.isInteractiveControlFocused || (keyWin.firstResponder is NSControl) {
+                        return false
                     }
-                    return false
-                case 46: // M -> Mute
-                    return coordinator.handleSingleKeyShortcut("m")
-                case 4: // H -> Pure Clean Cinema HUD toggle
-                    return coordinator.handleSingleKeyShortcut("h")
-                case 33: // [ -> Speed -0.25x
-                    return coordinator.handleSingleKeyShortcut("[")
-                case 30: // ] -> Speed +0.25x
-                    return coordinator.handleSingleKeyShortcut("]")
-                case 29: // 0 -> Reset 1.0x speed
-                    return coordinator.handleSingleKeyShortcut("0")
-                case 0: // A -> Cycle audio track
-                    return coordinator.handleSingleKeyShortcut("a")
-                case 1: // S -> Cycle subtitle track
-                    return coordinator.handleSingleKeyShortcut("s")
-                case 6: // Z -> Subtitle delay -0.1s
-                    return coordinator.handleSingleKeyShortcut("z")
-                case 7: // X -> Subtitle delay +0.1s
-                    return coordinator.handleSingleKeyShortcut("x")
-                case 47: // . -> Frame step forward
-                    return coordinator.handleSingleKeyShortcut(".")
-                case 43: // , -> Frame step backward
-                    return coordinator.handleSingleKeyShortcut(",")
-                case 48: // Tab -> Skip Intro when intro prompt is active
                     return coordinator.handleSingleKeyShortcut("tab")
-                case 45: // N -> Next episode
-                    return coordinator.handleSingleKeyShortcut("n")
-                case 35: // P -> Previous episode
-                    return coordinator.handleSingleKeyShortcut("p")
                 case 53: // Escape -> 1) Lock hint, 2) Close inspector, 3) Exit Fullscreen, 4) Exit Mini Player, 5) Close player, 6) Back from detail!
                     if coordinator.isPresentingPlayer && coordinator.isPlayerTouchLocked {
                         coordinator.emitTransientPlayerHUD(systemImage: "lock.fill", text: "屏幕已锁定，点击右上角锁头解锁")
                         return true
                     }
-                    if coordinator.isPlayerInspectorVisible {
+                    if coordinator.isPlayerInspectorVisible && !coordinator.isMiniPlayerModeEnabled && !coordinator.isCompactMacPlayerWindow {
                         coordinator.isPlayerInspectorVisible = false
                         return true
                     } else if coordinator.isPresentingPlayer {
                         if let window = NSApp.keyWindow, window.styleMask.contains(.fullScreen) {
                             window.toggleFullScreen(nil)
-                        } else if coordinator.isMiniPlayerModeEnabled {
+                        } else if coordinator.isMiniPlayerModeEnabled || coordinator.isCompactMacPlayerWindow {
                             coordinator.toggleMiniPlayerMode()
                         } else {
                             Task { await coordinator.stopAndClosePlayer() }
                         }
                         return true
                     } else if coordinator.activeDetailItemID != nil {
-                        coordinator.activeDetailItemID = nil
+                        coordinator.popDetailNavigation()
                         return true
                     }
                     return false
                 default:
-                    return false
+                    // Layout-agnostic character matching (supports AZERTY / QWERTZ / international keyboards `[B-P3-03]`)
+                    guard let ch = event.charactersIgnoringModifiers?.lowercased(), ch.count == 1 else {
+                        return false
+                    }
+                    switch ch {
+                    case "f":
+                        if coordinator.isPresentingPlayer {
+                            if coordinator.isPlayerTouchLocked {
+                                coordinator.emitTransientPlayerHUD(systemImage: "lock.fill", text: "屏幕已锁定，点击右上角锁头解锁")
+                                return true
+                            }
+                            coordinator.prepareEnterFullscreenFromMiniWindow()
+                            keyWin.toggleFullScreen(nil)
+                            return true
+                        }
+                        return false
+                    case "m", "h", "[", "]", "0", "=", "a", "s", "z", "x", ".", ",", "n", "p":
+                        return coordinator.handleSingleKeyShortcut(ch)
+                    default:
+                        return false
+                    }
                 }
             }
             return consumed ? nil : event
@@ -291,149 +287,299 @@ struct FramaMacApp: App {
                 }
                 .keyboardShortcut("s", modifiers: [.command, .option])
                 .disabled(coordinator.isPresentingPlayer)
+            }
 
-                Button("进入 / 退出全屏") {
-                    NSApp.keyWindow?.toggleFullScreen(nil)
+            CommandGroup(after: .textEditing) {
+                Divider()
+                Button("在片库中搜索…") {
+                    focusMainWorkbenchWindow()
+                    coordinator.requestFocusSearchField()
                 }
-                .keyboardShortcut("f", modifiers: [.command, .control])
+                .keyboardShortcut("f", modifiers: [.command])
+                .disabled(coordinator.isPresentingPlayer || coordinator.hasAnyModalPresented)
             }
 
             CommandGroup(replacing: .newItem) {
                 Button("打开本地影片…") {
+                    focusMainWorkbenchWindow()
                     presentOpenLocalVideoPanel()
                 }
                 .keyboardShortcut("o", modifiers: [.command])
-                .disabled(coordinator.isKidsModeActive || coordinator.isSwitchingProfile)
+                .disabled(coordinator.isKidsModeActive || coordinator.isSwitchingProfile || coordinator.hasAnyModalPresented)
 
                 Button("连接媒体服务器…") {
+                    focusMainWorkbenchWindow()
                     coordinator.isPresentingAddServer = true
                 }
                 .keyboardShortcut("n", modifiers: [.command])
-                .disabled(coordinator.isKidsModeActive || coordinator.isSwitchingProfile)
+                .disabled(coordinator.isPresentingPlayer || coordinator.isKidsModeActive || coordinator.isSwitchingProfile || coordinator.hasAnyModalPresented)
 
                 Button("快速搜索与命令跳转…") {
+                    focusMainWorkbenchWindow()
                     coordinator.isPresentingCommandPalette.toggle()
                 }
                 .keyboardShortcut("k", modifiers: [.command])
+                .disabled(coordinator.isPresentingPlayer || (coordinator.hasAnyModalPresented && !coordinator.isPresentingCommandPalette))
 
                 Divider()
 
                 Button("跨设备配置备份 & 推送客厅电视…") {
+                    focusMainWorkbenchWindow()
                     coordinator.openTvPushWizard()
                 }
-                .disabled(coordinator.isKidsModeActive || coordinator.isSwitchingProfile)
+                .disabled(coordinator.isPresentingPlayer || coordinator.isKidsModeActive || coordinator.isSwitchingProfile)
+            }
+
+            CommandMenu("前往") {
+                let navAllowed = !coordinator.isPresentingPlayer && !coordinator.hasAnyModalPresented
+                Button("返回上一页") {
+                    focusMainWorkbenchWindow()
+                    coordinator.popDetailNavigation()
+                }
+                .keyboardShortcut("[", modifiers: [.command])
+                .disabled(!navAllowed || coordinator.activeDetailItemID == nil)
+
+                Divider()
+
+                Button("首页") {
+                    focusMainWorkbenchWindow()
+                    coordinator.activeDetailItemID = nil
+                    coordinator.selectedSection = .home
+                }
+                .keyboardShortcut("1", modifiers: [.command])
+                .disabled(!navAllowed)
+
+                Button("电影") {
+                    focusMainWorkbenchWindow()
+                    coordinator.activeDetailItemID = nil
+                    coordinator.selectedSection = .movies
+                }
+                .keyboardShortcut("2", modifiers: [.command])
+                .disabled(!navAllowed)
+
+                Button("剧集") {
+                    focusMainWorkbenchWindow()
+                    coordinator.activeDetailItemID = nil
+                    coordinator.selectedSection = .series
+                }
+                .keyboardShortcut("3", modifiers: [.command])
+                .disabled(!navAllowed)
+
+                Button("收藏") {
+                    focusMainWorkbenchWindow()
+                    coordinator.activeDetailItemID = nil
+                    coordinator.selectedSection = .favorites
+                }
+                .keyboardShortcut("4", modifiers: [.command])
+                .disabled(!navAllowed)
+
+                Button("离线缓存") {
+                    focusMainWorkbenchWindow()
+                    coordinator.activeDetailItemID = nil
+                    coordinator.selectedSection = .downloads
+                }
+                .keyboardShortcut("5", modifiers: [.command])
+                .disabled(!navAllowed)
+
+                Button("搜索") {
+                    focusMainWorkbenchWindow()
+                    coordinator.requestFocusSearchField()
+                }
+                .keyboardShortcut("6", modifiers: [.command])
+                .disabled(!navAllowed)
             }
 
             CommandMenu("播放控制") {
-                let playerUnlocked = coordinator.isPresentingPlayer && !coordinator.isPlayerTouchLocked
+                let playerUnlocked = coordinator.isPresentingPlayer
+                    && !coordinator.isPlayerTouchLocked
+                    && !coordinator.hasAnyModalPresented
 
-                Button(coordinator.playerEngine.state.isActivePlaying ? "暂停 (Space)" : "播放 (Space)") {
+                Button(coordinator.playerEngine.state.isActivePlaying ? "暂停" : "播放") {
                     _ = coordinator.handleSingleKeyShortcut("space")
                 }
                 .disabled(!playerUnlocked)
 
-                Button("快退 10 秒 (←)") {
+                Button("快退 10 秒") {
                     _ = coordinator.handleSingleKeyShortcut("left")
                 }
                 .disabled(!playerUnlocked)
 
-                Button("快进 10 秒 (→)") {
+                Button("快进 10 秒") {
                     _ = coordinator.handleSingleKeyShortcut("right")
                 }
                 .disabled(!playerUnlocked)
 
-                Button("上一帧 (,)") {
+                let canStepFrame = playerUnlocked && !coordinator.playerEngine.state.isFailed
+                Button("上一帧") {
                     _ = coordinator.handleSingleKeyShortcut(",")
                 }
-                .disabled(!playerUnlocked)
+                .disabled(!canStepFrame)
 
-                Button("下一帧 (.)") {
+                Button("下一帧") {
                     _ = coordinator.handleSingleKeyShortcut(".")
                 }
-                .disabled(!playerUnlocked)
+                .disabled(!canStepFrame)
 
-                Button("跳过片头 (Tab)") {
+                Button("跳过片头") {
                     _ = coordinator.handleSingleKeyShortcut("tab")
                 }
                 .disabled(!playerUnlocked)
 
-                Button("播放上一集 (P)") {
+                Button("播放上一集") {
                     coordinator.triggerPreviousEpisode()
                 }
                 .disabled(!playerUnlocked || !coordinator.canPlayPreviousEpisode)
 
-                Button("播放下一集 (N)") {
+                Button("播放下一集") {
                     coordinator.triggerNextEpisode()
                 }
                 .disabled(!playerUnlocked || !coordinator.canPlayNextEpisode)
 
                 Divider()
 
-                Button("减慢播放倍速 (-0.25×) ([)") {
+                Button("增大音量") {
+                    _ = coordinator.handleSingleKeyShortcut("up")
+                }
+                .disabled(!playerUnlocked)
+
+                Button("减小音量") {
+                    _ = coordinator.handleSingleKeyShortcut("down")
+                }
+                .disabled(!playerUnlocked)
+
+                Button(coordinator.playerEngine.isMuted ? "取消静音" : "静音") {
+                    _ = coordinator.handleSingleKeyShortcut("m")
+                }
+                .disabled(!playerUnlocked)
+
+                Divider()
+
+                Button("降低播放速度") {
                     _ = coordinator.handleSingleKeyShortcut("[")
                 }
                 .disabled(!playerUnlocked)
 
-                Button("加快播放倍速 (+0.25×) (])") {
+                Button("提高播放速度") {
                     _ = coordinator.handleSingleKeyShortcut("]")
                 }
                 .disabled(!playerUnlocked)
 
-                Button("恢复 1.0× 原速 (0)") {
+                Button("恢复 1.0× 原速") {
                     _ = coordinator.handleSingleKeyShortcut("0")
                 }
                 .disabled(!playerUnlocked)
 
+                Menu("播放倍速") {
+                    ForEach([0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0], id: \.self) { spd in
+                        Button {
+                            coordinator.playerEngine.setSpeed(spd)
+                        } label: {
+                            if abs(coordinator.playerEngine.playbackSpeed - spd) < 0.01 {
+                                Label(String(format: "%.2g×", spd), systemImage: "checkmark")
+                            } else {
+                                Text(String(format: "%.2g×", spd))
+                            }
+                        }
+                    }
+                }
+                .disabled(!playerUnlocked)
+
                 Divider()
 
-                Button("切换音轨 (A)") {
+                Button("切换音轨") {
                     _ = coordinator.handleSingleKeyShortcut("a")
                 }
                 .disabled(!playerUnlocked)
 
-                Button("切换字幕轨道 (S)") {
+                Button("切换字幕轨道") {
                     _ = coordinator.handleSingleKeyShortcut("s")
                 }
                 .disabled(!playerUnlocked)
 
-                Button("字幕提前 0.1 秒 (Z)") {
+                Button("加载本地外挂字幕…") {
+                    focusMainWorkbenchWindow()
+                    presentOpenLocalSubtitlePanel()
+                }
+                .disabled(!playerUnlocked || coordinator.isKidsModeActive)
+
+                Button("字幕提前 0.1 秒") {
                     _ = coordinator.handleSingleKeyShortcut("z")
                 }
                 .disabled(!playerUnlocked)
 
-                Button("字幕延后 0.1 秒 (X)") {
+                Button("字幕延后 0.1 秒") {
                     _ = coordinator.handleSingleKeyShortcut("x")
+                }
+                .disabled(!playerUnlocked)
+
+                Menu("画面比例") {
+                    ForEach(FramaAspectMode.allCases) { mode in
+                        Button {
+                            coordinator.updateAspectModePreference(mode)
+                        } label: {
+                            if coordinator.playerEngine.aspectMode == mode {
+                                Label(mode.label, systemImage: "checkmark")
+                            } else {
+                                Text(mode.label)
+                            }
+                        }
+                    }
+                }
+                .disabled(!playerUnlocked)
+
+                Button("进入 / 退出全屏") {
+                    focusMainWorkbenchWindow()
+                    coordinator.prepareEnterFullscreenFromMiniWindow()
+                    let mainWin = NSApp.windows.first(where: { $0.identifier?.rawValue == "frama-main-workbench" }) ?? NSApp.keyWindow
+                    mainWin?.toggleFullScreen(nil)
+                }
+                .disabled(!playerUnlocked)
+
+                Menu("HDR 色调映射") {
+                    ForEach(FramaToneMappingMode.allCases) { mode in
+                        Button {
+                            coordinator.updateToneMappingPreference(mode)
+                        } label: {
+                            if coordinator.playerEngine.toneMappingMode == mode {
+                                Label(mode.title, systemImage: "checkmark")
+                            } else {
+                                Text(mode.title)
+                            }
+                        }
+                    }
                 }
                 .disabled(!playerUnlocked)
 
                 Divider()
 
-                Button(coordinator.isPlayerPureCleanMode ? "显示播放控制栏 (H)" : "隐藏控制栏纯享模式 (H)") {
+                Button(coordinator.isPlayerPureCleanMode ? "显示播放控制栏" : "隐藏控制栏纯享模式") {
                     _ = coordinator.handleSingleKeyShortcut("h")
                 }
                 .disabled(!playerUnlocked)
 
+                Button(coordinator.isPlayerInspectorVisible ? "收起播放检查器" : "显示播放检查器") {
+                    coordinator.isPlayerInspectorVisible.toggle()
+                }
+                .keyboardShortcut("i", modifiers: [.command])
+                .disabled(!playerUnlocked || coordinator.isMiniPlayerModeEnabled || coordinator.isCompactMacPlayerWindow)
+
                 Button(coordinator.isFloatOnTopEnabled ? "取消窗口置顶" : "保持当前窗口置顶") {
-                    coordinator.isFloatOnTopEnabled.toggle()
-                    coordinator.emitTransientPlayerHUD(
-                        systemImage: coordinator.isFloatOnTopEnabled ? "pin.fill" : "pin.slash",
-                        text: coordinator.isFloatOnTopEnabled ? "已开启窗口置顶" : "已取消窗口置顶"
-                    )
+                    coordinator.toggleFloatOnTopWithHUD()
                 }
                 .keyboardShortcut("t", modifiers: [.command, .shift])
-                .disabled(!coordinator.isPresentingPlayer)
+                .disabled(!playerUnlocked)
 
-                Button(coordinator.isMiniPlayerModeEnabled ? "退出迷你悬浮小窗" : "切换迷你悬浮小窗") {
+                Button((coordinator.isMiniPlayerModeEnabled || coordinator.isCompactMacPlayerWindow) ? "还原标准播放窗口" : "切换迷你悬浮小窗") {
                     coordinator.toggleMiniPlayerMode()
                 }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
-                .disabled(!coordinator.isPresentingPlayer)
+                .disabled(!playerUnlocked)
 
                 Button("保存当前画面无损截帧") {
                     Task { await coordinator.captureCurrentFrameWithFeedback() }
                 }
                 .keyboardShortcut("s", modifiers: [.command])
-                .disabled(!coordinator.isPresentingPlayer)
+                .disabled(!playerUnlocked)
             }
 
             CommandMenu("观看空间") {
@@ -456,6 +602,14 @@ struct FramaMacApp: App {
                 isStandaloneSettingsScene: true
             )
             .preferredColorScheme(.dark)
+        }
+        .windowResizability(.contentSize)
+    }
+
+    @MainActor
+    private func focusMainWorkbenchWindow() {
+        if let mainWin = NSApp.windows.first(where: { $0.identifier?.rawValue == "frama-main-workbench" }) {
+            mainWin.makeKeyAndOrderFront(nil)
         }
     }
 
@@ -480,6 +634,21 @@ struct FramaMacApp: App {
         panel.allowedContentTypes = contentTypes
         if panel.runModal() == .OK, let selectedURL = panel.url {
             Task { await coordinator.openLocalVideoFile(selectedURL) }
+        }
+    }
+
+    @MainActor
+    private func presentOpenLocalSubtitlePanel() {
+        guard coordinator.isPresentingPlayer, !coordinator.isKidsModeActive else { return }
+        let panel = NSOpenPanel()
+        panel.title = "加载外挂字幕文件"
+        panel.prompt = "挂载字幕"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowedContentTypes = FramaSubtitleContentTypes.allowed
+        if panel.runModal() == .OK, let selectedURL = panel.url {
+            coordinator.mountScopedLocalSubtitle(fileURL: selectedURL)
         }
     }
 }

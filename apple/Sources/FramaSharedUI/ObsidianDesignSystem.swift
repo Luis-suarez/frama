@@ -37,9 +37,9 @@ public enum ObsidianPalette {
     public static let accentGold = Color(red: 0xF5 / 255.0, green: 0xC5 / 255.0, blue: 0x42 / 255.0)
     /// `#E8A938` — Warm amber secondary gradient stop
     public static let accentWarm = Color(red: 0xE8 / 255.0, green: 0xA9 / 255.0, blue: 0x38 / 255.0)
-    /// `#FF5B6E` — Favorite coral-rose heart & destructive alert accent
+    /// `#FF5B6E` — Favorite coral-rose heart; `#FF6B6B` — Error/destructive accent per DESIGN_SYSTEM.md `--error`
     public static let favoriteRose = Color(red: 0xFF / 255.0, green: 0x5B / 255.0, blue: 0x6E / 255.0)
-    public static let dangerRose = favoriteRose
+    public static let dangerRose = Color(red: 0xFF / 255.0, green: 0x6B / 255.0, blue: 0x6B / 255.0)
     /// `#28B963` — Toggle switch on & healthy latency emerald
     public static let switchOn = Color(red: 0x28 / 255.0, green: 0xB9 / 255.0, blue: 0x63 / 255.0)
     public static let successEmerald = switchOn
@@ -74,6 +74,11 @@ public enum ObsidianPalette {
         case .fnOs: return "飞牛影视"
         }
     }
+
+    /// High-contrast WCAG AA (`>= 5.3:1` on bgCard/bgElevated) TextField/SecureField prompt (`[UX-03]`).
+    public static func prompt(_ text: String) -> Text {
+        Text(text).foregroundColor(textMuted)
+    }
 }
 
 public enum ObsidianMetrics {
@@ -87,25 +92,49 @@ public enum ObsidianMetrics {
     public static let desktopHudDockMaxWidth: CGFloat = 780
 }
 
+// MARK: - Interactive Control Keyboard Focus Token Sink (Eliminates Space/Arrow/Tab Hijack `[B7-P1-03]`)
+
+private struct FramaControlFocusSinkKey: EnvironmentKey {
+    static let defaultValue: (@MainActor (Bool, UUID) -> Void)? = nil
+}
+
+private struct FramaSliderFocusSinkKey: EnvironmentKey {
+    static let defaultValue: (@MainActor (Bool, UUID) -> Void)? = nil
+}
+
+public extension EnvironmentValues {
+    var framaControlFocusSink: (@MainActor (Bool, UUID) -> Void)? {
+        get { self[FramaControlFocusSinkKey.self] }
+        set { self[FramaControlFocusSinkKey.self] = newValue }
+    }
+
+    var framaSliderFocusSink: (@MainActor (Bool, UUID) -> Void)? {
+        get { self[FramaSliderFocusSinkKey.self] }
+        set { self[FramaSliderFocusSinkKey.self] = newValue }
+    }
+}
+
 // MARK: - Dual-Layer High-Luminance Text Shadow & Light-Transparent Scrims
 
 public struct CinemaDualTextShadowModifier: ViewModifier {
     let intensity: Double
+    let compact: Bool
 
-    public init(intensity: Double = 1.0) {
+    public init(intensity: Double = 1.0, compact: Bool = false) {
         self.intensity = intensity
+        self.compact = compact
     }
 
     public func body(content: Content) -> some View {
         content
-            .shadow(color: Color.black.opacity(0.94 * intensity), radius: 1.5, x: 0, y: 1)
-            .shadow(color: Color.black.opacity(0.76 * intensity), radius: 8.5, x: 0, y: 2)
+            .shadow(color: Color.black.opacity((compact ? 0.92 : 0.95) * intensity), radius: compact ? 1.0 : 1.4, x: 0, y: compact ? 0.8 : 1.0)
+            .shadow(color: Color.black.opacity((compact ? 0.62 : 0.72) * intensity), radius: compact ? 3.2 : 4.5, x: 0, y: compact ? 1.2 : 1.6)
     }
 }
 
 public extension View {
-    func cinemaDualTextShadow(intensity: Double = 1.0) -> some View {
-        modifier(CinemaDualTextShadowModifier(intensity: intensity))
+    func cinemaDualTextShadow(intensity: Double = 1.0, compact: Bool = false) -> some View {
+        modifier(CinemaDualTextShadowModifier(intensity: intensity, compact: compact))
     }
 
     func higTouchTarget(
@@ -151,12 +180,32 @@ public extension View {
         buttonStyle(ObsidianPrimaryCTAButtonStyle())
     }
 
-    func obsidianGlassButton() -> some View {
-        buttonStyle(ObsidianGlassControlButtonStyle())
+    func obsidianGlassButton(cornerRadius: CGFloat? = nil) -> some View {
+        buttonStyle(ObsidianGlassControlButtonStyle(cornerRadius: cornerRadius))
     }
 
-    func obsidianRowButton() -> some View {
-        buttonStyle(ObsidianListRowButtonStyle())
+    func obsidianRowButton(cornerRadius: CGFloat = 10) -> some View {
+        buttonStyle(ObsidianListRowButtonStyle(cornerRadius: cornerRadius))
+    }
+
+    /// Unified Obsidian Cinema input chrome (`[B9-P2-03, B-P2-08]`): replaces default macOS blue focus rings
+    /// with a refined cinema-white focus border that stays subordinate to the pure-white primary CTA.
+    func obsidianInputFieldChrome(
+        isFocused: Bool,
+        cornerRadius: CGFloat = 10,
+        fillColor: Color = ObsidianPalette.bgCard
+    ) -> some View {
+        self
+            .focusEffectDisabled()
+            .background(fillColor, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        isFocused ? Color.white.opacity(0.52) : ObsidianPalette.borderHairline,
+                        lineWidth: isFocused ? 1.25 : 0.8
+                    )
+            )
+            .shadow(color: isFocused ? Color.white.opacity(0.10) : .clear, radius: 3, x: 0, y: 0)
     }
 }
 
@@ -173,7 +222,7 @@ public struct ObsidianScaledFontModifier: ViewModifier {
         weight: Font.Weight = .regular,
         design: Font.Design = .default,
         textStyle: Font.TextStyle = .body,
-        maxScale: CGFloat = 1.38
+        maxScale: CGFloat = 1.90
     ) {
         self.baseSize = baseSize
         self.weight = weight
@@ -189,11 +238,13 @@ public struct ObsidianScaledFontModifier: ViewModifier {
         case .medium: return 0.96
         case .large: return 1.00
         case .xLarge: return 1.08
-        case .xxLarge: return 1.15
-        case .xxxLarge: return 1.22
-        case .accessibility1: return 1.30
-        case .accessibility2: return 1.34
-        case .accessibility3, .accessibility4, .accessibility5: return 1.38
+        case .xxLarge: return 1.18
+        case .xxxLarge: return 1.32
+        case .accessibility1: return 1.52
+        case .accessibility2: return 1.68
+        case .accessibility3: return 1.82
+        case .accessibility4: return 1.90
+        case .accessibility5: return 2.00
         @unknown default: return 1.00
         }
     }
@@ -210,7 +261,11 @@ public struct ObsidianScaledFontModifier: ViewModifier {
 
 public struct ObsidianPrimaryCTAButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.framaControlFocusSink) private var focusSink
+    @Environment(\.framaSliderFocusSink) private var sliderFocusSink
     @State private var isHovered = false
+    @State private var focusToken = UUID()
 
     public init() {}
 
@@ -218,6 +273,18 @@ public struct ObsidianPrimaryCTAButtonStyle: ButtonStyle {
         configuration.label
             .brightness(configuration.isPressed ? -0.07 : (isHovered ? -0.025 : 0))
             .scaleEffect((configuration.isPressed && !reduceMotion) ? 0.968 : ((isHovered && !reduceMotion) ? 1.012 : 1.0))
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(Color.white.opacity(isFocused ? 0.86 : 0.0), lineWidth: 2)
+                    .padding(-2)
+            )
+            .focusEffectDisabled()
+            .onChange(of: isFocused) { _, focused in
+                focusSink?(focused, focusToken)
+            }
+            .onDisappear {
+                focusSink?(false, focusToken)
+            }
             .animation(reduceMotion ? nil : .spring(response: 0.20, dampingFraction: 0.80), value: configuration.isPressed)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
             .onHover { isHovered = $0 }
@@ -229,15 +296,40 @@ public struct ObsidianPrimaryCTAButtonStyle: ButtonStyle {
 
 public struct ObsidianGlassControlButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.framaControlFocusSink) private var focusSink
+    @Environment(\.framaSliderFocusSink) private var sliderFocusSink
     @State private var isHovered = false
+    @State private var focusToken = UUID()
+    private let cornerRadius: CGFloat?
 
-    public init() {}
+    public init(cornerRadius: CGFloat? = nil) {
+        self.cornerRadius = cornerRadius
+    }
 
     public func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .brightness(configuration.isPressed ? -0.04 : (isHovered ? 0.08 : 0))
             .opacity(configuration.isPressed ? 0.88 : 1.0)
             .scaleEffect((configuration.isPressed && !reduceMotion) ? 0.945 : 1.0)
+            .overlay {
+                if let r = cornerRadius {
+                    RoundedRectangle(cornerRadius: r, style: .continuous)
+                        .strokeBorder(Color.white.opacity(isFocused ? 0.82 : 0.0), lineWidth: 1.8)
+                        .padding(1)
+                } else {
+                    Capsule(style: .continuous)
+                        .strokeBorder(Color.white.opacity(isFocused ? 0.82 : 0.0), lineWidth: 1.8)
+                        .padding(3)
+                }
+            }
+            .focusEffectDisabled()
+            .onChange(of: isFocused) { _, focused in
+                focusSink?(focused, focusToken)
+            }
+            .onDisappear {
+                focusSink?(false, focusToken)
+            }
             .animation(reduceMotion ? nil : .spring(response: 0.18, dampingFraction: 0.82), value: configuration.isPressed)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
             .onHover { isHovered = $0 }
@@ -249,16 +341,34 @@ public struct ObsidianGlassControlButtonStyle: ButtonStyle {
 
 public struct ObsidianListRowButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.framaControlFocusSink) private var focusSink
+    @Environment(\.framaSliderFocusSink) private var sliderFocusSink
     @State private var isHovered = false
+    @State private var focusToken = UUID()
+    private let cornerRadius: CGFloat
 
-    public init() {}
+    public init(cornerRadius: CGFloat = 10) {
+        self.cornerRadius = cornerRadius
+    }
 
     public func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(Color.white.opacity(configuration.isPressed ? 0.09 : (isHovered ? 0.045 : 0.0)))
             )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Color.white.opacity(isFocused ? 0.82 : 0.0), lineWidth: 1.8)
+            )
+            .focusEffectDisabled()
+            .onChange(of: isFocused) { _, focused in
+                focusSink?(focused, focusToken)
+            }
+            .onDisappear {
+                focusSink?(false, focusToken)
+            }
             .scaleEffect((configuration.isPressed && !reduceMotion) ? 0.992 : 1.0)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovered)
@@ -322,16 +432,19 @@ private struct CinemaInteractiveEdgePopModifier: ViewModifier {
             .overlay(alignment: .leading) {
                 if isEnabled {
                     Color.clear
-                        .frame(width: 26)
+                        // Generous 24pt edge strip (matches iOS HIG for cased iPhones) inset 96pt from top so
+                        // top-left `< 返回` and Downloads back buttons NEVER lose hits (`[A7-P1-2]`)!
+                        .frame(width: 24)
                         .frame(maxHeight: .infinity)
+                        .padding(.top, 96)
                         .contentShape(Rectangle())
                         .highPriorityGesture(
-                            DragGesture(minimumDistance: 14, coordinateSpace: .global)
+                            DragGesture(minimumDistance: 8, coordinateSpace: .global)
                                 .updating($gestureDragX) { value, state, _ in
                                     let dx = value.translation.width
                                     let dy = value.translation.height
                                     if state == nil {
-                                        guard dx > 10 && abs(dx) > abs(dy) * 1.2 else { return }
+                                        guard dx > 6 && abs(dx) > abs(dy) * 1.15 else { return }
                                     }
                                     state = max(0, dx)
                                 }
@@ -351,7 +464,7 @@ private struct CinemaInteractiveEdgePopModifier: ViewModifier {
                                     didFireThresholdHaptic = false
                                     let dx = value.translation.width
                                     let dy = value.translation.height
-                                    guard dx > 10 && abs(dx) > abs(dy) * 1.1 else { return }
+                                    guard dx > 8 && abs(dx) > abs(dy) * 1.1 else { return }
                                     let predicted = value.predictedEndTranslation.width
                                     let shouldCommit = dx > commitThreshold || predicted > 190
                                     guard shouldCommit else { return }
@@ -368,9 +481,14 @@ private struct CinemaInteractiveEdgePopModifier: ViewModifier {
                                         commitTask = Task { @MainActor in
                                             try? await Task.sleep(nanoseconds: 165_000_000)
                                             guard !Task.isCancelled else { return }
-                                            commitSlideOutX = nil
+                                            // Keep view slid off-screen and disable outer `.transition` on pop
+                                            // so the detail page NEVER flashes back to x=0 and flies out twice (`[A7-P1-2]`)!
                                             if capturedIdentity == identity {
-                                                onPop()
+                                                var tx = Transaction()
+                                                tx.disablesAnimations = true
+                                                withTransaction(tx) {
+                                                    onPop()
+                                                }
                                             }
                                         }
                                     }
@@ -397,21 +515,33 @@ public struct ObsidianSettingsSlider: View {
     @Binding public var value: Double
     public let range: ClosedRange<Double>
     public let step: Double
+    public let defaultValue: Double?
     public let accessibilityTitle: String
     public let valueFormatter: ((Double) -> String)?
+    public let onFocusChange: ((Bool) -> Void)?
+
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.framaControlFocusSink) private var focusSink
+    @Environment(\.framaSliderFocusSink) private var sliderFocusSink
+    @State private var isHovered = false
+    @State private var focusToken = UUID()
 
     public init(
         value: Binding<Double>,
         in range: ClosedRange<Double>,
         step: Double = 0.05,
+        defaultValue: Double? = 1.0,
         accessibilityTitle: String,
-        valueFormatter: ((Double) -> String)? = nil
+        valueFormatter: ((Double) -> String)? = nil,
+        onFocusChange: ((Bool) -> Void)? = nil
     ) {
         self._value = value
         self.range = range
         self.step = max(0.001, step)
+        self.defaultValue = defaultValue
         self.accessibilityTitle = accessibilityTitle
         self.valueFormatter = valueFormatter
+        self.onFocusChange = onFocusChange
     }
 
     public var body: some View {
@@ -420,22 +550,52 @@ public struct ObsidianSettingsSlider: View {
             let span = max(0.0001, range.upperBound - range.lowerBound)
             let clamped = min(range.upperBound, max(range.lowerBound, value))
             let ratio = (clamped - range.lowerBound) / span
+            #if os(macOS)
+            let trackH: CGFloat = 3.5
+            let baseKnob: CGFloat = 12.5
+            let activeKnob: CGFloat = 14.0
+            let tickH: CGFloat = 10.5
+            #else
+            let trackH: CGFloat = 4.5
+            let baseKnob: CGFloat = 15.0
+            let activeKnob: CGFloat = 17.0
+            let tickH: CGFloat = 11.0
+            #endif
+            let currentKnob = (isHovered || isFocused) ? activeKnob : baseKnob
             ZStack(alignment: .leading) {
                 Capsule()
-                    .fill(Color.white.opacity(0.18))
-                    .frame(height: 5)
+                    .fill(Color.white.opacity(isHovered ? 0.24 : 0.16))
+                    .frame(height: trackH)
+                if let def = defaultValue, range.contains(def), abs(clamped - def) >= max(step * 0.6, 0.005) {
+                    let defRatio = (def - range.lowerBound) / span
+                    RoundedRectangle(cornerRadius: 0.75, style: .continuous)
+                        .fill(Color.white.opacity(0.42))
+                        .frame(width: 1.5, height: tickH)
+                        .offset(x: max(0, min(w - 1.5, w * CGFloat(defRatio) - 0.75)))
+                }
                 Capsule()
-                    .fill(Color.white.opacity(0.92))
-                    .frame(width: max(6, w * CGFloat(ratio)), height: 5)
+                    .fill(Color.white.opacity(0.78))
+                    .frame(width: max(trackH + 2, w * CGFloat(ratio)), height: trackH)
                 Circle()
                     .fill(Color.white)
-                    .frame(width: 15, height: 15)
-                    .overlay(Circle().strokeBorder(Color.black.opacity(0.32), lineWidth: 0.8))
-                    .shadow(color: Color.black.opacity(0.45), radius: 2.5, x: 0, y: 1)
-                    .offset(x: max(0, min(w - 15, w * CGFloat(ratio) - 7.5)))
+                    .frame(width: currentKnob, height: currentKnob)
+                    .overlay(Circle().strokeBorder(Color.black.opacity(0.28), lineWidth: 0.7))
+                    .shadow(color: Color.black.opacity(0.42), radius: 2.2, x: 0, y: 1)
+                    .offset(x: max(0, min(w - currentKnob, w * CGFloat(ratio) - currentKnob * 0.5)))
             }
             .frame(maxHeight: .infinity)
+            .padding(.horizontal, 2)
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color.white.opacity(isFocused ? 0.80 : 0.0), lineWidth: 1.8)
+            )
             .contentShape(Rectangle())
+            .onHover { isHovered = $0 }
+            .onTapGesture(count: 2) {
+                if let def = defaultValue, range.contains(def) {
+                    value = def
+                }
+            }
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { drag in
@@ -447,6 +607,34 @@ public struct ObsidianSettingsSlider: View {
             )
         }
         .frame(minHeight: ObsidianMetrics.minTouchTarget)
+        #if os(macOS)
+        .focusable()
+        .focusEffectDisabled()
+        .onChange(of: isFocused) { _, focused in
+            onFocusChange?(focused)
+            if let sliderFocusSink {
+                sliderFocusSink(focused, focusToken)
+            } else {
+                focusSink?(focused, focusToken)
+            }
+        }
+        .onDisappear {
+            onFocusChange?(false)
+            if let sliderFocusSink {
+                sliderFocusSink(false, focusToken)
+            } else {
+                focusSink?(false, focusToken)
+            }
+        }
+        .onKeyPress(.leftArrow) {
+            value = max(range.lowerBound, value - step)
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            value = min(range.upperBound, value + step)
+            return .handled
+        }
+        #endif
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityTitle)
         .accessibilityValue(valueFormatter?(value) ?? "\(Int((value * 100).rounded()))%")
@@ -463,18 +651,29 @@ public struct ObsidianSettingsSlider: View {
     }
 }
 
-/// Top edge exponential scrim (`<= 0.48` peak alpha) leaving the center 66% completely clear (`0%` mask).
+/// Top edge exponential scrim (`<= 0.50` peak alpha) leaving the center 66% completely clear (`0%` mask).
 public struct CinemaTopEdgeScrim: View {
-    public init() {}
+    public let isCompactLandscape: Bool
+
+    public init(isCompactLandscape: Bool = false) {
+        self.isCompactLandscape = isCompactLandscape
+    }
 
     public var body: some View {
         LinearGradient(
-            stops: [
-                .init(color: Color.black.opacity(0.48), location: 0.0),
-                .init(color: Color.black.opacity(0.24), location: 0.42),
-                .init(color: Color.black.opacity(0.06), location: 0.78),
-                .init(color: Color.clear, location: 1.0),
-            ],
+            stops: isCompactLandscape
+                ? [
+                    .init(color: Color.black.opacity(0.50), location: 0.0),
+                    .init(color: Color.black.opacity(0.36), location: 0.52),
+                    .init(color: Color.black.opacity(0.12), location: 0.80),
+                    .init(color: Color.clear, location: 1.0),
+                ]
+                : [
+                    .init(color: Color.black.opacity(0.50), location: 0.0),
+                    .init(color: Color.black.opacity(0.28), location: 0.46),
+                    .init(color: Color.black.opacity(0.08), location: 0.78),
+                    .init(color: Color.clear, location: 1.0),
+                ],
             startPoint: .top,
             endPoint: .bottom
         )
@@ -507,23 +706,50 @@ public struct CinemaBottomEdgeScrim: View {
 private struct MacWithinWindowVibrancyBackground: NSViewRepresentable {
     let cornerRadius: CGFloat
 
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let effect = NSVisualEffectView()
-        effect.material = .popover
+    final class ClampedVibrancyEffectView: NSVisualEffectView {
+        var desiredCornerRadius: CGFloat = 14 {
+            didSet {
+                if oldValue != desiredCornerRadius {
+                    updateClampedMask()
+                }
+            }
+        }
+
+        override func layout() {
+            super.layout()
+            updateClampedMask()
+        }
+
+        func updateClampedMask() {
+            wantsLayer = true
+            guard let layer else { return }
+            let maxR = max(0, min(bounds.width, bounds.height) * 0.5)
+            let clamped = maxR > 0 ? min(desiredCornerRadius, maxR) : desiredCornerRadius
+            layer.cornerRadius = clamped
+            // Use exact `.circular` curve for full pills & circles so CALayer never shrinks into a superellipse
+            // inside `Circle().strokeBorder(...)` (eliminates 1px light seam on bright snow `[B8-P2-01]`)!
+            layer.cornerCurve = (maxR > 0 && desiredCornerRadius >= maxR - 0.5) ? .circular : .continuous
+            layer.masksToBounds = true
+        }
+    }
+
+    func makeNSView(context: Context) -> ClampedVibrancyEffectView {
+        let effect = ClampedVibrancyEffectView()
+        // `.fullScreenUI` preserves genuine color refraction over bright highlights instead of `.hudWindow`'s
+        // heavy near-opaque charcoal slab (`[R11-B-P1-2]`).
+        effect.material = .fullScreenUI
         effect.blendingMode = .withinWindow
         effect.state = .active
         effect.appearance = NSAppearance(named: .vibrantDark)
-        effect.alphaValue = 0.56
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = cornerRadius
-        effect.layer?.cornerCurve = .continuous
-        effect.layer?.masksToBounds = true
+        effect.alphaValue = 0.76
+        effect.desiredCornerRadius = cornerRadius
+        effect.updateClampedMask()
         return effect
     }
 
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.layer?.cornerRadius = cornerRadius
-        nsView.layer?.cornerCurve = .continuous
+    func updateNSView(_ nsView: ClampedVibrancyEffectView, context: Context) {
+        nsView.desiredCornerRadius = cornerRadius
+        nsView.updateClampedMask()
     }
 }
 #endif
@@ -554,11 +780,11 @@ public struct LiquidGlassPanel<Content: View>: View {
                     #if os(macOS)
                     MacWithinWindowVibrancyBackground(cornerRadius: cornerRadius)
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(Color(red: 14 / 255.0, green: 16 / 255.0, blue: 24 / 255.0).opacity(0.44 + tintOpacity * 0.35))
+                        .fill(Color(red: 12 / 255.0, green: 14 / 255.0, blue: 22 / 255.0).opacity(0.12 + tintOpacity * 0.18))
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .fill(
                             LinearGradient(
-                                colors: [Color.white.opacity(0.09), Color.clear],
+                                colors: [Color.white.opacity(0.15), Color.white.opacity(0.02), Color.clear],
                                 startPoint: .top,
                                 endPoint: .center
                             )
@@ -577,15 +803,101 @@ public struct LiquidGlassPanel<Content: View>: View {
                         LinearGradient(
                             colors: [
                                 Color.white.opacity(0.28),
-                                Color.white.opacity(0.10),
+                                Color.white.opacity(0.08),
                             ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
+                            startPoint: .top,
+                            endPoint: .bottom
                         ),
                         lineWidth: 0.85
                     )
             )
-            .shadow(color: Color.black.opacity(0.34), radius: 18, x: 0, y: 7)
+            .shadow(color: Color.black.opacity(0.36), radius: 20, x: 0, y: 8)
+    }
+}
+
+/// Unified Obsidian dark-glass dropdown menu selector for desktop & tablet settings (replaces jarring grey NSPopUpButton).
+public struct ObsidianDropdownMenu<Option: Hashable>: View {
+    public let title: String
+    @Binding public var selection: Option
+    public let options: [Option]
+    public let label: (Option) -> String
+    public let minWidth: CGFloat
+
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.framaControlFocusSink) private var focusSink
+    @Environment(\.framaSliderFocusSink) private var sliderFocusSink
+    @State private var isHovered = false
+    @State private var focusToken = UUID()
+
+    public init(
+        title: String,
+        selection: Binding<Option>,
+        options: [Option],
+        minWidth: CGFloat = 148,
+        label: @escaping (Option) -> String
+    ) {
+        self.title = title
+        self._selection = selection
+        self.options = options
+        self.minWidth = minWidth
+        self.label = label
+    }
+
+    public var body: some View {
+        Menu {
+            ForEach(options, id: \.self) { option in
+                Button {
+                    selection = option
+                } label: {
+                    if selection == option {
+                        Label(label(option), systemImage: "checkmark")
+                    } else {
+                        Text(label(option))
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Text(label(selection))
+                    .obsidianFont(size: 12.5, weight: .medium, maxScale: 1.2)
+                    .foregroundStyle(ObsidianPalette.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(ObsidianPalette.textSecondary)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .frame(minWidth: minWidth, minHeight: 30)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isHovered ? Color.white.opacity(0.11) : ObsidianPalette.bgSurface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(
+                                isFocused ? Color.white.opacity(0.78) : (isHovered ? Color.white.opacity(0.28) : ObsidianPalette.borderHairline),
+                                lineWidth: isFocused ? 1.8 : 0.85
+                            )
+                    )
+            )
+            .contentShape(Rectangle())
+            .higTouchTarget(minWidth: minWidth, minHeight: ObsidianMetrics.minTouchTarget)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .focusEffectDisabled()
+        .onChange(of: isFocused) { _, focused in
+            focusSink?(focused, focusToken)
+        }
+        .onDisappear {
+            focusSink?(false, focusToken)
+        }
+        .onHover { isHovered = $0 }
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityLabel(title)
+        .accessibilityValue(label(selection))
     }
 }
 
@@ -601,16 +913,29 @@ public struct LiquidGlassCapsuleBackground: View {
     }
 
     public var body: some View {
+        let isCircularPill = cornerRadius >= 999
         ZStack {
             #if os(macOS)
             MacWithinWindowVibrancyBackground(cornerRadius: cornerRadius)
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(Color(red: 12 / 255.0, green: 14 / 255.0, blue: 20 / 255.0).opacity(tintOpacity))
+            if isCircularPill {
+                Capsule(style: .circular)
+                    .fill(Color(red: 12 / 255.0, green: 14 / 255.0, blue: 20 / 255.0).opacity(tintOpacity * 0.62))
+            } else {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(Color(red: 12 / 255.0, green: 14 / 255.0, blue: 20 / 255.0).opacity(tintOpacity * 0.62))
+            }
             #else
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(.ultraThinMaterial)
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(Color(red: 12 / 255.0, green: 14 / 255.0, blue: 20 / 255.0).opacity(tintOpacity))
+            if isCircularPill {
+                Capsule(style: .circular)
+                    .fill(.ultraThinMaterial)
+                Capsule(style: .circular)
+                    .fill(Color(red: 12 / 255.0, green: 14 / 255.0, blue: 20 / 255.0).opacity(tintOpacity))
+            } else {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(Color(red: 12 / 255.0, green: 14 / 255.0, blue: 20 / 255.0).opacity(tintOpacity))
+            }
             #endif
         }
     }
@@ -620,6 +945,11 @@ public struct LiquidGlassCapsuleBackground: View {
 
 public struct ObsidianSwitchToggleStyle: ToggleStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.framaControlFocusSink) private var focusSink
+    @Environment(\.framaSliderFocusSink) private var sliderFocusSink
+    @State private var isHovered = false
+    @State private var focusToken = UUID()
 
     public init() {}
 
@@ -628,9 +958,9 @@ public struct ObsidianSwitchToggleStyle: ToggleStyle {
     private let trackHeight: CGFloat = 31
     private let knobDiameter: CGFloat = 27
     #else
-    private let trackWidth: CGFloat = 44
-    private let trackHeight: CGFloat = 25
-    private let knobDiameter: CGFloat = 21
+    private let trackWidth: CGFloat = 30
+    private let trackHeight: CGFloat = 17
+    private let knobDiameter: CGFloat = 13
     #endif
 
     public func makeBody(configuration: Configuration) -> some View {
@@ -649,13 +979,15 @@ public struct ObsidianSwitchToggleStyle: ToggleStyle {
 
                 ZStack(alignment: configuration.isOn ? .trailing : .leading) {
                     Capsule(style: .continuous)
-                        .fill(configuration.isOn ? ObsidianPalette.switchOn : Color.white.opacity(0.16))
+                        .fill(configuration.isOn ? ObsidianPalette.switchOn : Color.white.opacity(isHovered ? 0.24 : 0.16))
                         .frame(width: trackWidth, height: trackHeight)
                         .overlay(
                             Capsule(style: .continuous)
                                 .strokeBorder(
-                                    configuration.isOn ? Color.white.opacity(0.18) : ObsidianPalette.borderHairline,
-                                    lineWidth: 0.8
+                                    isFocused
+                                        ? Color.white.opacity(0.82)
+                                        : (configuration.isOn ? Color.white.opacity(0.18) : ObsidianPalette.borderHairline),
+                                    lineWidth: isFocused ? 1.8 : 0.8
                                 )
                         )
 
@@ -668,9 +1000,16 @@ public struct ObsidianSwitchToggleStyle: ToggleStyle {
             }
             .frame(minHeight: ObsidianMetrics.minTouchTarget)
             .contentShape(Rectangle())
+            .onHover { isHovered = $0 }
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
+        .onChange(of: isFocused) { _, focused in
+            focusSink?(focused, focusToken)
+        }
+        .onDisappear {
+            focusSink?(false, focusToken)
+        }
         .accessibilityElement(children: .combine)
         .accessibilityValue(configuration.isOn ? "已开启" : "已关闭")
         .accessibilityAddTraits(configuration.isOn ? [.isButton, .isSelected] : [.isButton])
@@ -843,6 +1182,9 @@ public struct FramaArtworkView: View {
     /// When set on widescreen Hero containers displaying portrait poster fallbacks, aligns the upper-third
     /// visual landmark (`~0.28`) cleanly into the upper golden viewport with zero letterbox gaps.
     public let focalVerticalUnit: CGFloat?
+    /// Controls image scaling mode (`.fill` for posters/heroes, `.fit` for cinema player stages so
+    /// 16:9 frames are NEVER violently cropped on portrait iPads `[A-06]`).
+    public let contentMode: ContentMode
 
     #if os(macOS)
     @State private var decodedRemoteImage: NSImage?
@@ -862,7 +1204,8 @@ public struct FramaArtworkView: View {
         expectedServerID: String? = nil,
         fallbackTitle: String = "",
         focalAlignment: Alignment = .center,
-        focalVerticalUnit: CGFloat? = nil
+        focalVerticalUnit: CGFloat? = nil,
+        contentMode: ContentMode = .fill
     ) {
         self.artworkSource = artworkSource
         self.role = role
@@ -871,6 +1214,7 @@ public struct FramaArtworkView: View {
         self.fallbackTitle = fallbackTitle
         self.focalAlignment = focalAlignment
         self.focalVerticalUnit = focalVerticalUnit
+        self.contentMode = contentMode
     }
 
     public var body: some View {
@@ -1232,30 +1576,46 @@ public struct FramaArtworkView: View {
     }
 
     #if os(macOS)
+    @ViewBuilder
     private func platformImageView(_ image: NSImage) -> some View {
-        Image(nsImage: image)
-            .resizable()
-            .interpolation(.high)
-            .scaledToFill()
+        if contentMode == .fit {
+            Image(nsImage: image)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+        } else {
+            Image(nsImage: image)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFill()
+        }
     }
 
     @ViewBuilder
     private func positionedPlatformImage(_ image: NSImage, containerSize: CGSize) -> some View {
-        let offsetY = computeFocalVerticalOffset(imageSize: image.size, containerSize: containerSize)
+        let offsetY = contentMode == .fit ? 0 : computeFocalVerticalOffset(imageSize: image.size, containerSize: containerSize)
         platformImageView(image)
             .offset(y: offsetY)
     }
     #elseif canImport(UIKit)
+    @ViewBuilder
     private func platformImageView(_ image: UIImage) -> some View {
-        Image(uiImage: image)
-            .resizable()
-            .interpolation(.high)
-            .scaledToFill()
+        if contentMode == .fit {
+            Image(uiImage: image)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+        } else {
+            Image(uiImage: image)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFill()
+        }
     }
 
     @ViewBuilder
     private func positionedPlatformImage(_ image: UIImage, containerSize: CGSize) -> some View {
-        let offsetY = computeFocalVerticalOffset(imageSize: image.size, containerSize: containerSize)
+        let offsetY = contentMode == .fit ? 0 : computeFocalVerticalOffset(imageSize: image.size, containerSize: containerSize)
         platformImageView(image)
             .offset(y: offsetY)
     }

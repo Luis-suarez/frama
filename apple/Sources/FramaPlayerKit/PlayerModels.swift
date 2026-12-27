@@ -14,6 +14,11 @@ public enum FramaPlaybackState: Equatable, Sendable {
         if case .playing = self { return true }
         return false
     }
+
+    public var isFailed: Bool {
+        if case .failed = self { return true }
+        return false
+    }
 }
 
 public enum FramaToneMappingMode: String, CaseIterable, Identifiable, Sendable {

@@ -54,6 +54,10 @@ public final class AppleKeychainMasterKeyProvider: CredentialMasterKeyProviding,
     }
 
     public func loadOrCreateMasterKey(dataDirectory: URL) throws -> MasterKeyMaterial {
+        try loadOrCreateMasterKey(dataDirectory: dataDirectory, retryCount: 0)
+    }
+
+    private func loadOrCreateMasterKey(dataDirectory: URL, retryCount: Int) throws -> MasterKeyMaterial {
         try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
         let sealMarkerURL = dataDirectory.appendingPathComponent(".db_sealed_v1")
         let hadSealMarker = FileManager.default.fileExists(atPath: sealMarkerURL.path)
@@ -97,8 +101,11 @@ public final class AppleKeychainMasterKeyProvider: CredentialMasterKeyProviding,
         ]
         let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
         if addStatus == errSecDuplicateItem {
-            // Concurrent process won the race; re-read without rotating.
-            return try loadOrCreateMasterKey(dataDirectory: dataDirectory)
+            // Bounded single retry prevents unbounded recursion on pathological Keychain ACL conflicts (`[C9-P3-01]`).
+            guard retryCount < 1 else {
+                throw KeychainProviderError.transientAccessFailure(addStatus)
+            }
+            return try loadOrCreateMasterKey(dataDirectory: dataDirectory, retryCount: retryCount + 1)
         }
         guard addStatus == errSecSuccess else {
             throw KeychainProviderError.transientAccessFailure(addStatus)
@@ -165,6 +172,10 @@ public final class InMemoryMasterKeyProvider: CredentialMasterKeyProviding, @unc
     }
 
     public func loadOrCreateMasterKey(dataDirectory: URL) throws -> MasterKeyMaterial {
+        try loadOrCreateMasterKey(dataDirectory: dataDirectory, retryCount: 0)
+    }
+
+    private func loadOrCreateMasterKey(dataDirectory: URL, retryCount: Int) throws -> MasterKeyMaterial {
         try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
         let sealURL = dataDirectory.appendingPathComponent(".db_sealed_v1")
         let hadSeal = FileManager.default.fileExists(atPath: sealURL.path)
@@ -472,19 +483,32 @@ public final class AppleKeychainParentalPinVault: ParentalPinVaultProviding, @un
         return writeRecord(sealed, accountName: account)
     }
 
+    private let verifyLock = NSLock()
+
     public func verifyPin(_ candidate: String) -> Bool {
+        // Serialize PIN verification attempts on a dedicated lock so concurrent submissions can NEVER bypass
+        // the 5-attempt lockout ceiling, while keeping `lock` free for instant `lockoutRemainingSeconds()` reads (`[C9-P2-05]`)!
+        verifyLock.lock()
+        defer { verifyLock.unlock() }
+
         lock.lock()
-        defer { lock.unlock() }
         hydrateLockoutIfNeededLocked()
         if let until = lockoutUntil {
             if until.timeIntervalSinceNow > 0 {
+                lock.unlock()
                 return false
             }
             lockoutUntil = nil
             persistLockoutStateLocked()
         }
-        guard case .found(let record) = lookupRecord(accountName: account) else { return false }
+        let lookup = lookupRecord(accountName: account)
+        lock.unlock()
+
+        guard case .found(let record) = lookup else { return false }
         let ok = ParentalPinHasher.verifySealedRecord(record, candidatePin: candidate)
+
+        lock.lock()
+        defer { lock.unlock() }
         if ok {
             consecutiveFailures = 0
             lockoutUntil = nil
@@ -553,14 +577,16 @@ public final class AppleKeychainParentalPinVault: ParentalPinVaultProviding, @un
         guard status == errSecSuccess else {
             return .unavailable(status)
         }
+        // Fail-Closed (`[C7-P2-04]`): if Keychain returned an existing item whose bytes are corrupted/truncated,
+        // treat it as `.unavailable(errSecDecode)` rather than `.notFound` so Kids Mode cannot be bypassed!
         guard let data = out as? Data,
               let str = String(data: data, encoding: .utf8),
               !str.isEmpty
         else {
-            return .notFound
+            return .unavailable(errSecDecode)
         }
         if accountName == account && !(str.hasPrefix("v1:") || str.hasPrefix("v2:")) {
-            return .notFound
+            return .unavailable(errSecDecode)
         }
         return .found(str)
     }

@@ -49,7 +49,7 @@ targets:
         INFOPLIST_FILE: Resources/macOS/Info.plist
         CODE_SIGN_ENTITLEMENTS: Resources/macOS/FramaMac.entitlements
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
-        HARDENED_RUNTIME: YES
+        ENABLE_HARDENED_RUNTIME: YES
     dependencies:
       - package: FramaLocalPackage
         product: FramaCoreKit
@@ -162,7 +162,7 @@ targets:
             if [[ "${SIGN_ID}" == "-" ]]; then
               /usr/bin/codesign --force --sign - --timestamp=none "${fw}"
             else
-              /usr/bin/codesign --force --sign "${SIGN_ID}" --preserve-metadata=identifier,entitlements --timestamp=none "${fw}"
+              /usr/bin/codesign --force --sign "${SIGN_ID}" --preserve-metadata=identifier --timestamp "${fw}"
             fi
           done
 
@@ -173,6 +173,8 @@ targets:
       - path: Tests/FramaPlayerKitTests
         excludes:
           - Fixtures
+      - path: Tests/FramaCoreKitTests
+      - path: Tests/FramaSharedUITests
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.luissuarez.frama.ios.tests
@@ -185,6 +187,8 @@ targets:
         product: FramaPlayerKit
       - package: FramaLocalPackage
         product: FramaCoreKit
+      - package: FramaLocalPackage
+        product: FramaSharedUI
 
   FramaTVStub:
     type: application

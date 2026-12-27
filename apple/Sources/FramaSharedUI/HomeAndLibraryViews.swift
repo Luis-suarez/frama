@@ -4,6 +4,13 @@ import SwiftUI
 
 // MARK: - Immersive Cinema Home View (Full-Bleed Hero + Continue Watching + Categorized Shelves)
 
+private struct HomeScrollOffsetKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
 public struct CinemaHomeView: View {
     @ObservedObject public var coordinator: FramaAppCoordinator
     public let isCompactMobile: Bool
@@ -24,32 +31,42 @@ public struct CinemaHomeView: View {
     }
 
     public var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: isCompactMobile ? 24 : 32) {
-                if !coordinator.heroItems.isEmpty {
-                    let safeIdx = min(max(0, heroIndex), coordinator.heroItems.count - 1)
-                    #if os(iOS)
-                    if coordinator.heroItems.count > 1 {
-                        TabView(selection: $heroIndex) {
-                            ForEach(Array(coordinator.heroItems.enumerated()), id: \.element.id) { idx, item in
-                                heroStage(
-                                    item: item,
-                                    totalCount: coordinator.heroItems.count,
-                                    activeIdx: idx,
-                                    usesNativePagingContainer: true
-                                )
-                                .tag(idx)
+        #if os(macOS)
+        let showHomeIndicators = true
+        #else
+        let showHomeIndicators = false
+        #endif
+        return GeometryReader { pageGeo in
+            let viewportW = max(320, pageGeo.size.width)
+            let resolvedHeroH = resolvedHeroStageHeight(viewportHeight: pageGeo.size.height)
+            ScrollView(.vertical, showsIndicators: showHomeIndicators) {
+                VStack(alignment: .leading, spacing: isCompactMobile ? 24 : 32) {
+                    if !coordinator.heroItems.isEmpty {
+                        let safeIdx = min(max(0, heroIndex), coordinator.heroItems.count - 1)
+                        #if os(iOS)
+                        if coordinator.heroItems.count > 1 {
+                            TabView(selection: $heroIndex) {
+                                ForEach(Array(coordinator.heroItems.enumerated()), id: \.element.id) { idx, item in
+                                    heroStage(
+                                        item: item,
+                                        viewportWidth: viewportW,
+                                        stageHeight: resolvedHeroH,
+                                        totalCount: coordinator.heroItems.count,
+                                        activeIdx: idx,
+                                        usesNativePagingContainer: true
+                                    )
+                                    .tag(idx)
+                                }
                             }
+                            .tabViewStyle(.page(indexDisplayMode: .never))
+                            .frame(width: viewportW, height: resolvedHeroH)
+                        } else {
+                            heroStage(item: coordinator.heroItems[safeIdx], viewportWidth: viewportW, stageHeight: resolvedHeroH, totalCount: 1, activeIdx: 0)
                         }
-                        .tabViewStyle(.page(indexDisplayMode: .never))
-                        .frame(height: isCompactMobile ? 424 : 492)
-                    } else {
-                        heroStage(item: coordinator.heroItems[safeIdx], totalCount: 1, activeIdx: 0)
-                    }
-                    #else
-                    heroStage(item: coordinator.heroItems[safeIdx], totalCount: coordinator.heroItems.count, activeIdx: safeIdx)
-                    #endif
-                } else if coordinator.isLoadingCatalog {
+                        #else
+                        heroStage(item: coordinator.heroItems[safeIdx], viewportWidth: viewportW, stageHeight: resolvedHeroH, totalCount: coordinator.heroItems.count, activeIdx: safeIdx)
+                        #endif
+                    } else if coordinator.isLoadingCatalog {
                     ObsidianHomeLoadingSkeletonView(isCompactMobile: isCompactMobile, horizontalInset: horizontalInset)
                 } else {
                     Spacer().frame(height: isCompactMobile ? 62 : 56)
@@ -157,9 +174,9 @@ public struct CinemaHomeView: View {
                             .padding(.vertical, 7)
                             .background(Color.white.opacity(0.12), in: Capsule())
                             .overlay(Capsule().strokeBorder(ObsidianPalette.borderGlassHighlight, lineWidth: 0.7))
+                            .higTouchTarget(minWidth: 104, minHeight: ObsidianMetrics.minTouchTarget)
                         }
-                        .buttonStyle(.plain)
-                        .higTouchTarget(minWidth: 104, minHeight: ObsidianMetrics.minTouchTarget)
+                        .obsidianGlassButton()
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
@@ -172,15 +189,27 @@ public struct CinemaHomeView: View {
                 }
 
                 if !coordinator.continueWatchingItems.isEmpty {
+                    let cwSpacing: CGFloat = 16
+                    let cwCardWidth: CGFloat = {
+                        if isCompactMobile { return 248 }
+                        let usable = max(360, viewportW - horizontalInset * 2)
+                        let cwCount = coordinator.continueWatchingItems.count
+                        // Flush-align 4-card desktop Continue Watching row right edge with the 6-card poster shelf below (`[B-P2-01]`)!
+                        if cwCount >= 3 && cwCount <= 4 {
+                            let exactFit = floor((usable - cwSpacing * CGFloat(cwCount - 1)) / CGFloat(cwCount))
+                            return min(296, max(240, exactFit))
+                        }
+                        return 276
+                    }()
                     VStack(alignment: .leading, spacing: 12) {
                         sectionHeader(title: "继续观看", subtitle: "跨设备播放进度自动同步")
                         ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(alignment: .top, spacing: 16) {
+                            LazyHStack(alignment: .top, spacing: cwSpacing) {
                                 ForEach(coordinator.continueWatchingItems) { item in
                                     ContinueWatchingCard(
                                         item: item,
                                         authContext: coordinator.activeAuthContext,
-                                        cardWidth: isCompactMobile ? 248 : 276,
+                                        cardWidth: cwCardWidth,
                                         onResumePlay: {
                                             Task { await coordinator.startPlayback(item: item) }
                                         },
@@ -208,6 +237,7 @@ public struct CinemaHomeView: View {
                     posterShelf(
                         title: "电影",
                         actionTitle: movieAction,
+                        viewportWidth: viewportW,
                         onAction: { coordinator.selectedSection = .movies },
                         items: coordinator.movieItems
                     )
@@ -220,6 +250,7 @@ public struct CinemaHomeView: View {
                     posterShelf(
                         title: "剧集与纪实",
                         actionTitle: seriesAction,
+                        viewportWidth: viewportW,
                         onAction: { coordinator.selectedSection = .series },
                         items: coordinator.seriesItems
                     )
@@ -275,7 +306,7 @@ public struct CinemaHomeView: View {
                                 .obsidianPrimaryCTAButton()
 
                                 Button {
-                                    coordinator.openTvPushWizard()
+                                    coordinator.openBackupImportWizard()
                                 } label: {
                                     Text("导入配置备份")
                                         .obsidianFont(size: 14, weight: .semibold, maxScale: 1.2)
@@ -302,13 +333,35 @@ public struct CinemaHomeView: View {
                 }
 
                 Spacer(minLength: isCompactMobile ? 128 : 48)
+                }
+                .background(alignment: .top) {
+                    // Mount scroll offset probe as zero-layout-impact `.background` so `VStack(spacing: 24/32)`
+                    // NEVER inserts a pure-black top band above the full-bleed Hero (`[A9-P1-01]`)!
+                    GeometryReader { scrollGeo in
+                        Color.clear.preference(
+                            key: HomeScrollOffsetKey.self,
+                            value: max(0, -scrollGeo.frame(in: .named("homeScrollSpace")).minY)
+                        )
+                    }
+                    .frame(height: 0)
+                }
+                .frame(width: viewportW, alignment: .leading)
             }
+            .coordinateSpace(name: "homeScrollSpace")
+            .onPreferenceChange(HomeScrollOffsetKey.self) { offset in
+                #if os(macOS)
+                let pastHeader = offset > 110
+                if coordinator.isMacHeroScrolledPastHeader != pastHeader {
+                    coordinator.isMacHeroScrolledPastHeader = pastHeader
+                }
+                #endif
+            }
+            .refreshable {
+                await coordinator.reloadLiveServersAndHome()
+            }
+            .ignoresSafeArea(edges: .top)
+            .background(ObsidianPalette.bgDeep)
         }
-        .refreshable {
-            await coordinator.reloadLiveServersAndHome()
-        }
-        .ignoresSafeArea(edges: .top)
-        .background(ObsidianPalette.bgDeep)
         .onChange(of: coordinator.activeServerID) { _, _ in
             heroIndex = 0
         }
@@ -321,14 +374,16 @@ public struct CinemaHomeView: View {
         isCompactMobile ? 16 : 28
     }
 
-    private var heroStageHeight: CGFloat {
-        if isCompactMobile { return 424 }
+    private func resolvedHeroStageHeight(viewportHeight: CGFloat) -> CGFloat {
+        if isCompactMobile { return 396 }
         if isIPadSplitLayout { return 348 }
-        return 456
+        return min(432, max(356, (viewportHeight * 0.46).rounded()))
     }
 
     private func heroStage(
         item: CinemaCatalogItem,
+        viewportWidth: CGFloat,
+        stageHeight: CGFloat,
         totalCount: Int,
         activeIdx: Int,
         usesNativePagingContainer: Bool = false
@@ -345,8 +400,7 @@ public struct CinemaHomeView: View {
                 focalAlignment: isPortraitFallback ? .center : .top,
                 focalVerticalUnit: isPortraitFallback ? 0.30 : nil
             )
-            .frame(height: heroStageHeight)
-            .frame(maxWidth: .infinity)
+            .frame(width: viewportWidth, height: stageHeight)
             .clipped()
 
             // Natural dissolve into #070709 leaving center artwork luminous and clear
@@ -390,14 +444,14 @@ public struct CinemaHomeView: View {
                 }
 
                 Text(item.title)
-                    .font(.system(size: isCompactMobile ? 25 : 34, weight: .bold))
+                    .obsidianFont(size: isCompactMobile ? 25 : 34, weight: .bold, relativeTo: .largeTitle, maxScale: 1.22)
                     .foregroundStyle(ObsidianPalette.textPrimary)
                     .lineLimit(2)
                     .frame(maxWidth: 640, alignment: .leading)
                     .cinemaDualTextShadow()
 
                 Text(item.tagline.isEmpty ? item.overview : item.tagline)
-                    .font(.system(size: isCompactMobile ? 13.5 : 15, weight: .regular))
+                    .obsidianFont(size: isCompactMobile ? 13.5 : 15, weight: .regular, relativeTo: .subheadline, maxScale: 1.2)
                     .foregroundStyle(ObsidianPalette.textPrimary.opacity(0.88))
                     .lineLimit(2)
                     .frame(maxWidth: 580, alignment: .leading)
@@ -464,15 +518,29 @@ public struct CinemaHomeView: View {
 
                     Spacer(minLength: 4)
 
-                    if totalCount > 1 {
+                    if totalCount > 1 && !isCompactMobile {
                         heroCarouselDots(totalCount: totalCount, activeIdx: activeIdx)
                     }
                 }
                 .padding(.top, 4)
+
+                // On compact iPhone width (375..430pt), place compact carousel dots cleanly below CTA row so
+                // multiple Hero items NEVER push the HStack wider than screen width and clip left/right text!
+                if totalCount > 1 && isCompactMobile {
+                    HStack {
+                        Spacer(minLength: 0)
+                        heroCarouselDots(totalCount: totalCount, activeIdx: activeIdx)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.top, 2)
+                }
             }
             .padding(.horizontal, horizontalInset)
-            .padding(.bottom, 16)
+            .padding(.bottom, isCompactMobile ? 10 : 16)
+            .frame(width: viewportWidth, alignment: .leading)
         }
+        .frame(width: viewportWidth, height: stageHeight)
+        .clipped()
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: activeIdx)
         .overlay {
             if !isCompactMobile && totalCount > 1 && isHeroHovered {
@@ -486,9 +554,9 @@ public struct CinemaHomeView: View {
                             .frame(width: 38, height: 38)
                             .background(.ultraThinMaterial, in: Circle())
                             .overlay(Circle().strokeBorder(ObsidianPalette.borderGlassHighlight, lineWidth: 0.8))
+                            .higTouchTarget()
                     }
                     .obsidianGlassButton()
-                    .higTouchTarget()
                     .accessibilityLabel("上一部焦点推荐")
 
                     Spacer()
@@ -502,9 +570,9 @@ public struct CinemaHomeView: View {
                             .frame(width: 38, height: 38)
                             .background(.ultraThinMaterial, in: Circle())
                             .overlay(Circle().strokeBorder(ObsidianPalette.borderGlassHighlight, lineWidth: 0.8))
+                            .higTouchTarget()
                     }
                     .obsidianGlassButton()
-                    .higTouchTarget()
                     .accessibilityLabel("下一部焦点推荐")
                 }
                 .padding(.horizontal, 18)
@@ -521,36 +589,40 @@ public struct CinemaHomeView: View {
     }
 
     private func heroCarouselDots(totalCount: Int, activeIdx: Int) -> some View {
-        HStack(spacing: 0) {
-            ForEach(0..<totalCount, id: \.self) { dot in
-                Button {
-                    heroIndex = dot
-                } label: {
+        // Compact pill indicator with >= 44pt vertical touch target on the whole capsule (prevents N * 44pt
+        // horizontal explosion on iPhone while keeping single-tap cycling accessible and HIG compliant!)
+        let displayCount = min(totalCount, 7)
+        let activeDisplayIdx = activeIdx % max(1, displayCount)
+        return Button {
+            heroIndex = (activeIdx + 1) % max(1, totalCount)
+        } label: {
+            HStack(spacing: 7) {
+                ForEach(0..<displayCount, id: \.self) { dot in
                     Capsule()
-                        .fill(dot == activeIdx ? Color.white : Color.white.opacity(0.36))
-                        .frame(width: dot == activeIdx ? 18 : 7, height: 6.5)
-                        .frame(minWidth: ObsidianMetrics.minTouchTarget, minHeight: ObsidianMetrics.minTouchTarget)
-                        .contentShape(Rectangle())
+                        .fill(dot == activeDisplayIdx ? Color.white : Color.white.opacity(0.36))
+                        .frame(width: dot == activeDisplayIdx ? 18 : 6.5, height: 6)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("切换到第 \(dot + 1) 部焦点推荐")
-                .accessibilityAddTraits(dot == activeIdx ? [.isButton, .isSelected] : [.isButton])
             }
+            .padding(.horizontal, 12)
+            .frame(height: 24)
+            .background(Color.black.opacity(0.32), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.6))
+            .frame(minHeight: ObsidianMetrics.minTouchTarget)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 4)
-        .frame(minHeight: ObsidianMetrics.minTouchTarget)
-        .background(Color.black.opacity(0.28), in: Capsule())
+        .buttonStyle(.plain)
+        .accessibilityLabel("切换焦点推荐，当前第 \(activeIdx + 1) / \(totalCount) 部")
     }
 
     private func sectionHeader(title: String, subtitle: String? = nil, actionTitle: String? = nil, onAction: (() -> Void)? = nil) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Text(title)
-                .font(.system(size: isCompactMobile ? 18.5 : 20.5, weight: .bold))
+                .obsidianFont(size: isCompactMobile ? 18.5 : 20.5, weight: .bold, relativeTo: .title3, maxScale: 1.22)
                 .foregroundStyle(ObsidianPalette.textPrimary)
 
             if let subtitle, !isCompactMobile {
                 Text(subtitle)
-                    .font(.system(size: 12.5, weight: .regular))
+                    .obsidianFont(size: 12.5, weight: .regular, maxScale: 1.18)
                     .foregroundStyle(ObsidianPalette.textMuted)
             }
 
@@ -560,14 +632,14 @@ public struct CinemaHomeView: View {
                 Button(action: onAction) {
                     HStack(spacing: 3) {
                         Text(actionTitle)
-                            .font(.system(size: 13, weight: .semibold))
+                            .obsidianFont(size: 13, weight: .semibold, maxScale: 1.18)
                         Image(systemName: "chevron.right")
                             .font(.system(size: 11, weight: .semibold))
                     }
                     .foregroundStyle(ObsidianPalette.textSecondary)
+                    .higTouchTarget(minWidth: 68, minHeight: ObsidianMetrics.minTouchTarget)
                 }
-                .buttonStyle(.plain)
-                .higTouchTarget(minWidth: 68, minHeight: ObsidianMetrics.minTouchTarget)
+                .obsidianGlassButton()
             }
         }
         .padding(.horizontal, horizontalInset)
@@ -576,15 +648,32 @@ public struct CinemaHomeView: View {
     private func posterShelf(
         title: String,
         actionTitle: String,
+        viewportWidth: CGFloat,
         onAction: @escaping () -> Void,
         items: [CinemaCatalogItem]
     ) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             sectionHeader(title: title, actionTitle: actionTitle, onAction: onAction)
 
-            let cardWidth: CGFloat = isCompactMobile ? 132 : CGFloat(164.0 * coordinator.posterColumnDensity)
+            let spacing: CGFloat = isCompactMobile ? 12 : 18
+            let cardWidth: CGFloat = {
+                if isCompactMobile {
+                    return 132
+                }
+                let usable = max(360, viewportWidth - horizontalInset * 2)
+                let baseCard = CGFloat(164.0 * coordinator.posterColumnDensity)
+                let idealCols = max(4, Int(((usable + spacing) / (baseCard + spacing)).rounded()))
+                if items.count >= 4 && items.count <= idealCols {
+                    // Flush-align right edge cleanly with section header action (zero ragged 96pt dead black gap `[B-P2-01]`)!
+                    let exactFit = floor((usable - spacing * CGFloat(items.count - 1)) / CGFloat(items.count))
+                    return min(baseCard * 1.26, max(144, exactFit))
+                }
+                let peekCols = max(4, Int(floor((usable - 34 + spacing) / (baseCard + spacing))))
+                let peekFit = floor((usable - 34 - spacing * CGFloat(peekCols)) / CGFloat(peekCols))
+                return min(baseCard * 1.15, max(144, peekFit))
+            }()
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: isCompactMobile ? 12 : 18) {
+                LazyHStack(alignment: .top, spacing: spacing) {
                     ForEach(items) { item in
                         CinemaPosterCard(
                             item: item,
@@ -595,6 +684,7 @@ public struct CinemaHomeView: View {
                                 profileId: coordinator.activeProfileID,
                                 isKidsMode: coordinator.isKidsModeActive
                             ),
+                            compactMobileTitle: isCompactMobile,
                             onOpenDetail: { coordinator.openDetail(for: item) },
                             onQuickPlay: { Task { await coordinator.startPlayback(item: item) } },
                             onToggleFavorite: { coordinator.toggleFavorite(itemID: item.id) },
@@ -637,61 +727,16 @@ public struct ServerStatusErrorBanner: View {
     }
 
     public var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: isAuthExpired ? "key.slash.fill" : "wifi.exclamationmark")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(isAuthExpired ? ObsidianPalette.accentGold : ObsidianPalette.dangerRose)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(isAuthExpired ? "登录凭证已过期" : "服务器连接异常")
-                    .obsidianFont(size: 13, weight: .bold, maxScale: 1.2)
-                    .foregroundStyle(ObsidianPalette.textPrimary)
-                Text(isAuthExpired ? "无需删除服务器，重新验证账号即可恢复片库并保留全部备用线路。" : message)
-                    .obsidianFont(size: 12, maxScale: 1.2)
-                    .foregroundStyle(ObsidianPalette.textSecondary)
-                    .lineLimit(2)
+        // Adaptive layout prevents iPhone 375–402pt narrow screens from squeezing text to 5 chars/line (`[A-P1-04]`)!
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                bannerHeaderContent
+                Spacer(minLength: 8)
+                bannerActionButtons(stretchEqual: false)
             }
-
-            Spacer(minLength: 8)
-
-            Button(action: onSwitchRoute) {
-                Text("切换线路")
-                    .obsidianFont(size: 12.5, weight: .semibold, maxScale: 1.18)
-                    .foregroundStyle(ObsidianPalette.textPrimary)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 36)
-                    .background(ObsidianPalette.bgSurface, in: Capsule())
-            }
-            .obsidianGlassButton()
-            .higTouchTarget(minWidth: 72, minHeight: ObsidianMetrics.minTouchTarget)
-
-            if let onReauthenticate, isAuthExpired {
-                Button(action: onReauthenticate) {
-                    Text("重新验证账号")
-                        .obsidianFont(size: 12.5, weight: .bold, maxScale: 1.18)
-                        .foregroundStyle(ObsidianPalette.ctaText)
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: 36)
-                        .background(ObsidianPalette.ctaFill, in: Capsule())
-                }
-                .obsidianPrimaryCTAButton()
-                .higTouchTarget(minWidth: 96, minHeight: ObsidianMetrics.minTouchTarget)
-            } else {
-                Button(action: onRetry) {
-                    HStack(spacing: 5) {
-                        if isLoading {
-                            ProgressView().controlSize(.small)
-                        }
-                        Text("重试")
-                            .obsidianFont(size: 12.5, weight: .bold, maxScale: 1.18)
-                    }
-                    .foregroundStyle(ObsidianPalette.ctaText)
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 36)
-                    .background(ObsidianPalette.ctaFill, in: Capsule())
-                }
-                .obsidianPrimaryCTAButton()
-                .higTouchTarget(minWidth: 60, minHeight: ObsidianMetrics.minTouchTarget)
+            VStack(alignment: .leading, spacing: 12) {
+                bannerHeaderContent
+                bannerActionButtons(stretchEqual: true)
             }
         }
         .padding(14)
@@ -700,6 +745,80 @@ public struct ServerStatusErrorBanner: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(ObsidianPalette.dangerRose.opacity(0.42), lineWidth: 0.9)
         )
+    }
+
+    private var bannerHeaderContent: some View {
+        HStack(alignment: .top, spacing: 11) {
+            Image(systemName: isAuthExpired ? "key.slash.fill" : "wifi.exclamationmark")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(isAuthExpired ? ObsidianPalette.accentGold : ObsidianPalette.dangerRose)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(isAuthExpired ? "登录凭证已过期" : "服务器连接异常")
+                    .obsidianFont(size: 13.5, weight: .bold, maxScale: 1.2)
+                    .foregroundStyle(ObsidianPalette.textPrimary)
+                Text(isAuthExpired ? "无需删除服务器，重新验证账号即可恢复片库并保留全部备用线路。" : message)
+                    .obsidianFont(size: 12.5, maxScale: 1.2)
+                    .foregroundStyle(ObsidianPalette.textSecondary)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func bannerActionButtons(stretchEqual: Bool) -> some View {
+        HStack(spacing: 10) {
+            Button(action: onSwitchRoute) {
+                Text("切换线路")
+                    .obsidianFont(size: 12.5, weight: .semibold, maxScale: 1.18)
+                    .lineLimit(1)
+                    .foregroundStyle(ObsidianPalette.textPrimary)
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: stretchEqual ? .infinity : nil)
+                    .frame(minHeight: ObsidianMetrics.minTouchTarget)
+                    .background(ObsidianPalette.bgSurface, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .obsidianGlassButton()
+            .fixedSize(horizontal: !stretchEqual, vertical: false)
+
+            if let onReauthenticate, isAuthExpired {
+                Button(action: onReauthenticate) {
+                    Text("重新验证账号")
+                        .obsidianFont(size: 12.5, weight: .bold, maxScale: 1.18)
+                        .lineLimit(1)
+                        .foregroundStyle(ObsidianPalette.ctaText)
+                        .padding(.horizontal, 14)
+                        .frame(maxWidth: stretchEqual ? .infinity : nil)
+                        .frame(minHeight: ObsidianMetrics.minTouchTarget)
+                        .background(ObsidianPalette.ctaFill, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .obsidianPrimaryCTAButton()
+                .fixedSize(horizontal: !stretchEqual, vertical: false)
+            } else {
+                Button(action: onRetry) {
+                    HStack(spacing: 5) {
+                        if isLoading {
+                            ProgressView().controlSize(.small)
+                        }
+                        Text("重试")
+                            .obsidianFont(size: 12.5, weight: .bold, maxScale: 1.18)
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(ObsidianPalette.ctaText)
+                    .padding(.horizontal, 14)
+                    .frame(maxWidth: stretchEqual ? .infinity : nil)
+                    .frame(minHeight: ObsidianMetrics.minTouchTarget)
+                    .background(ObsidianPalette.ctaFill, in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .obsidianPrimaryCTAButton()
+                .fixedSize(horizontal: !stretchEqual, vertical: false)
+            }
+        }
     }
 }
 
@@ -714,6 +833,7 @@ public struct CinemaLibraryView: View {
     public let topSafeClearance: CGFloat
     public let leadingTitleOffset: CGFloat
     public let trailingTitleOffset: CGFloat
+    public let showsInlineCategoryMenu: Bool
 
     public init(
         coordinator: FramaAppCoordinator,
@@ -723,7 +843,8 @@ public struct CinemaLibraryView: View {
         isCompactMobile: Bool = false,
         topSafeClearance: CGFloat = 0,
         leadingTitleOffset: CGFloat = 0,
-        trailingTitleOffset: CGFloat = 0
+        trailingTitleOffset: CGFloat = 0,
+        showsInlineCategoryMenu: Bool = false
     ) {
         self.coordinator = coordinator
         self.title = title
@@ -733,6 +854,7 @@ public struct CinemaLibraryView: View {
         self.topSafeClearance = topSafeClearance
         self.leadingTitleOffset = leadingTitleOffset
         self.trailingTitleOffset = trailingTitleOffset
+        self.showsInlineCategoryMenu = showsInlineCategoryMenu
     }
 
     private var displayedItems: [CinemaCatalogItem] {
@@ -745,158 +867,102 @@ public struct CinemaLibraryView: View {
     }
 
     public var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 18) {
-                // Header + Sort Controls (Top-aligned so collapsed iPad 44pt sidebar button aligns cleanly with title!)
-                HStack(alignment: .top, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        let effectiveTitle = coordinator.selectedPersonFilter.map { "\($0.name) · 作品集" } ?? title
-                        Text(effectiveTitle)
-                            .font(.system(size: isCompactMobile ? 28 : 26, weight: .bold))
-                            .foregroundStyle(ObsidianPalette.textPrimary)
-                            .lineLimit(1)
-                            .frame(minHeight: ObsidianMetrics.minTouchTarget, alignment: .leading)
-                        let usesClientSideFilter = (coordinator.libraryFilter == .hdr4K || coordinator.libraryFilter == .downloaded)
-                        let totalCount = (!forceFavoritesOnly && coordinator.selectedPersonFilter == nil && !usesClientSideFilter
-                            ? coordinator.activeLibraryServerTotalCount
-                            : nil) ?? displayedItems.count
-                        Text("共 \(totalCount) 部 · \(coordinator.activeServer?.name ?? "本地媒体库")")
-                            .font(.system(size: 12.5))
+        #if os(macOS)
+        let showLibraryIndicators = true
+        #else
+        let showLibraryIndicators = false
+        #endif
+        return ScrollView(.vertical, showsIndicators: showLibraryIndicators) {
+            VStack(alignment: .leading, spacing: isCompactMobile ? 12 : 18) {
+                // Two-tier Header: Full-width single-line subtitle prevents `体 / 验库` awkward wrap on iPhone (`[A-08]`)!
+                let effectiveTitle = coordinator.selectedPersonFilter.map { "\($0.name) · 作品集" } ?? title
+                let usesClientSideFilter = (coordinator.libraryFilter == .hdr4K || coordinator.libraryFilter == .downloaded)
+                let totalCount = (!forceFavoritesOnly && coordinator.selectedPersonFilter == nil && !usesClientSideFilter
+                    ? coordinator.activeLibraryServerTotalCount
+                    : nil) ?? displayedItems.count
+
+                VStack(alignment: .leading, spacing: 6) {
+                    // Responsive header (`[A9-P2-08]`): single row when space allows; wraps filter/sort controls cleanly
+                    // beneath long cast filmography titles or Accessibility Dynamic Type without crushing title width!
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .center, spacing: 10) {
+                            libraryHeaderTitleControl(effectiveTitle: effectiveTitle)
+                                .padding(.leading, leadingTitleOffset)
+                            Spacer(minLength: 8)
+                            libraryHeaderFilterAndSortControls
+                                .padding(.trailing, trailingTitleOffset)
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            libraryHeaderTitleControl(effectiveTitle: effectiveTitle)
+                                .padding(.leading, leadingTitleOffset)
+                            HStack(spacing: 10) {
+                                Spacer(minLength: 0)
+                                libraryHeaderFilterAndSortControls
+                                    .padding(.trailing, trailingTitleOffset)
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        let scopeSuffix = (usesClientSideFilter && coordinator.canLoadMoreLibraryPage) ? "（已加载项内筛选）" : ""
+                        #if os(macOS)
+                        let subtitleText = coordinator.isMacSidebarExpanded
+                            ? "共 \(totalCount) 部\(scopeSuffix)"
+                            : "共 \(totalCount) 部\(scopeSuffix) · \(coordinator.activeServer?.name ?? "本地媒体库")"
+                        #else
+                        let subtitleText = "共 \(totalCount) 部\(scopeSuffix) · \(coordinator.activeServer?.name ?? "本地媒体库")"
+                        #endif
+                        Text(subtitleText)
+                            .obsidianFont(size: 12.5, maxScale: 1.2)
                             .foregroundStyle(ObsidianPalette.textMuted)
                             .monospacedDigit()
-                    }
-                    .padding(.leading, leadingTitleOffset)
-
-                    Spacer()
-
-                    if isCompactMobile && candidateServerViews.count > 1 {
-                        let currentViewName = candidateServerViews.first(where: {
-                            $0.id == (coordinator.selectedLibraryViewID(for: coordinator.selectedSection) ?? candidateServerViews.first?.id)
-                        })?.name ?? "全部子库"
-                        Menu {
-                            ForEach(candidateServerViews, id: \.id) { view in
-                                let isSelected = (coordinator.selectedLibraryViewID(for: coordinator.selectedSection) ?? candidateServerViews.first?.id) == view.id
-                                Button {
-                                    coordinator.setSelectedLibraryViewID(view.id, for: coordinator.selectedSection)
-                                } label: {
-                                    HStack {
-                                        Text(view.name)
-                                        if isSelected { Image(systemName: "checkmark") }
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "folder")
-                                    .font(.system(size: 12, weight: .semibold))
-                                Text(currentViewName)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(ObsidianPalette.textPrimary)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: ObsidianMetrics.minTouchTarget)
-                            .background(ObsidianPalette.bgElevated, in: Capsule())
-                            .overlay(Capsule().strokeBorder(ObsidianPalette.borderHairline, lineWidth: 0.8))
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    if !forceFavoritesOnly {
-                        let hasAdvancedFilter = (coordinator.libraryGenreFilter != nil || coordinator.libraryDecadeFilter != .all)
-                        Menu {
-                            Section("题材类型") {
-                                Button {
-                                    coordinator.libraryGenreFilter = nil
-                                } label: {
-                                    HStack {
-                                        Text("全部题材")
-                                        if coordinator.libraryGenreFilter == nil { Image(systemName: "checkmark") }
-                                    }
-                                }
-                                ForEach(["科幻", "冒险", "悬疑", "剧情", "纪录", "动画", "家庭", "自然", "历史", "音乐"], id: \.self) { g in
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        if isCompactMobile && candidateServerViews.count > 1 {
+                            let currentViewName = candidateServerViews.first(where: {
+                                $0.id == (coordinator.selectedLibraryViewID(for: coordinator.selectedSection) ?? candidateServerViews.first?.id)
+                            })?.name ?? "全部子库"
+                            Menu {
+                                ForEach(candidateServerViews, id: \.id) { view in
+                                    let isSelected = (coordinator.selectedLibraryViewID(for: coordinator.selectedSection) ?? candidateServerViews.first?.id) == view.id
                                     Button {
-                                        coordinator.libraryGenreFilter = g
+                                        coordinator.setSelectedLibraryViewID(view.id, for: coordinator.selectedSection)
                                     } label: {
                                         HStack {
-                                            Text(g)
-                                            if coordinator.libraryGenreFilter == g { Image(systemName: "checkmark") }
+                                            Text(view.name)
+                                            if isSelected { Image(systemName: "checkmark") }
                                         }
                                     }
                                 }
-                            }
-                            Section("发行年代") {
-                                ForEach(LibraryYearDecadeFilter.allCases) { dec in
-                                    Button {
-                                        coordinator.libraryDecadeFilter = dec
-                                    } label: {
-                                        HStack {
-                                            Text(dec.rawValue)
-                                            if coordinator.libraryDecadeFilter == dec { Image(systemName: "checkmark") }
-                                        }
-                                    }
-                                }
-                            }
-                            if hasAdvancedFilter {
-                                Divider()
-                                Button("清除题材与年代筛选", role: .destructive) {
-                                    coordinator.libraryGenreFilter = nil
-                                    coordinator.libraryDecadeFilter = .all
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: hasAdvancedFilter ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                                    .font(.system(size: 12, weight: .semibold))
-                                Text(coordinator.libraryGenreFilter ?? (coordinator.libraryDecadeFilter == .all ? "筛选" : coordinator.libraryDecadeFilter.rawValue))
-                                    .obsidianFont(size: 13, weight: .medium, maxScale: 1.2)
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(hasAdvancedFilter ? ObsidianPalette.accentGold : ObsidianPalette.textPrimary)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: ObsidianMetrics.minTouchTarget)
-                            .background(ObsidianPalette.bgElevated, in: Capsule(style: .circular))
-                            .overlay(Capsule(style: .circular).strokeBorder(hasAdvancedFilter ? ObsidianPalette.accentGold.opacity(0.45) : ObsidianPalette.borderHairline, lineWidth: 0.8))
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Menu {
-                        ForEach(LibrarySortOption.allCases) { opt in
-                            Button {
-                                coordinator.librarySort = opt
                             } label: {
-                                HStack {
-                                    Text(opt.rawValue)
-                                    if coordinator.librarySort == opt {
-                                        Image(systemName: "checkmark")
-                                    }
+                                HStack(spacing: 5) {
+                                    Image(systemName: "folder")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                    Text(currentViewName)
+                                        .obsidianFont(size: 12, weight: .medium, maxScale: 1.15)
+                                        .lineLimit(1)
                                 }
+                                .foregroundStyle(ObsidianPalette.textPrimary)
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 32)
+                                .background(ObsidianPalette.bgElevated, in: Capsule())
+                                .overlay(Capsule().strokeBorder(ObsidianPalette.borderHairline, lineWidth: 0.8))
+                                .higTouchTarget(minHeight: ObsidianMetrics.minTouchTarget)
                             }
+                            .obsidianGlassButton()
                         }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "arrow.up.arrow.down")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text(coordinator.librarySort.rawValue)
-                                .font(.system(size: 13, weight: .medium))
-                        }
-                        .foregroundStyle(ObsidianPalette.textPrimary)
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: ObsidianMetrics.minTouchTarget)
-                        .background(ObsidianPalette.bgElevated, in: Capsule())
-                        .overlay(Capsule().strokeBorder(ObsidianPalette.borderHairline, lineWidth: 0.8))
                     }
-                    .buttonStyle(.plain)
-                    .padding(.trailing, trailingTitleOffset)
+                    // Pixel-exact 0pt left alignment with header title when iPad sidebar is collapsed (`[A9-P2-03]`)!
+                    .padding(.leading, leadingTitleOffset)
                 }
 
-                // Compact Mobile Media Category Switcher (1-tap Movie / Series / Favorites inside "媒体库" Tab!)
-                if isCompactMobile {
+                // Compact Mobile Media Category Switcher: hidden when top inline category menu (`电影 ⌄`) already handles 1-tap switching (`[A8-P2-03]`)!
+                if isCompactMobile && !showsInlineCategoryMenu && coordinator.selectedPersonFilter == nil {
                     HStack(spacing: 8) {
                         mobileCategoryPill(title: "电影", section: .movies, active: coordinator.selectedSection == .movies)
                         mobileCategoryPill(title: "剧集", section: .series, active: coordinator.selectedSection == .series)
-                        mobileCategoryPill(title: "我的收藏", section: .favorites, active: coordinator.selectedSection == .favorites)
+                        mobileCategoryPill(title: "收藏", section: .favorites, active: coordinator.selectedSection == .favorites)
                     }
                 }
 
@@ -965,29 +1031,31 @@ public struct CinemaLibraryView: View {
                             }
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(ObsidianPalette.textSecondary)
+                            .higTouchTarget(minWidth: 68, minHeight: ObsidianMetrics.minTouchTarget)
                         }
-                        .buttonStyle(.plain)
-                        .higTouchTarget(minWidth: 68, minHeight: ObsidianMetrics.minTouchTarget)
+                        .obsidianGlassButton()
                     }
                     .padding(.horizontal, 14)
                     .background(ObsidianPalette.bgCard, in: Capsule())
                     .overlay(Capsule().strokeBorder(ObsidianPalette.borderHairline, lineWidth: 0.7))
                 }
 
-                // Quick Filter Chips (Luminous Glass Active State — Preserves Single Primary White CTA Discipline!)
+                // Quick Filter Chips (Edge-to-Edge horizontal scroll with ZERO harsh right fade; preserves "已收藏" on iPhone `[UX-01, UX-08]`)
                 if !forceFavoritesOnly {
+                    let visibleChips = LibraryQuickFilter.allCases
+                    let hInset: CGFloat = isCompactMobile ? 16 : 28
                     ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 9) {
-                            ForEach(LibraryQuickFilter.allCases) { chip in
+                        HStack(spacing: isCompactMobile ? 8 : 9) {
+                            ForEach(visibleChips) { chip in
                                 let active = coordinator.libraryFilter == chip
                                 Button {
                                     coordinator.libraryFilter = chip
                                 } label: {
                                     Text(chip.rawValue)
-                                        .font(.system(size: 13, weight: active ? .bold : .medium))
+                                        .obsidianFont(size: 13, weight: active ? .bold : .medium, maxScale: 1.18)
                                         .foregroundStyle(active ? ObsidianPalette.textPrimary : ObsidianPalette.textSecondary)
-                                        .padding(.horizontal, 16)
-                                        .frame(minHeight: ObsidianMetrics.minTouchTarget)
+                                        .padding(.horizontal, isCompactMobile ? 14 : 16)
+                                        .frame(height: isCompactMobile ? 34 : 36)
                                         .background(
                                             active ? Color.white.opacity(0.16) : ObsidianPalette.bgElevated,
                                             in: Capsule(style: .circular)
@@ -999,11 +1067,45 @@ public struct CinemaLibraryView: View {
                                                     lineWidth: active ? 0.95 : 0.7
                                                 )
                                         )
+                                        .frame(minHeight: ObsidianMetrics.minTouchTarget)
+                                        .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
+                                .obsidianGlassButton()
                                 .accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
                             }
                         }
+                        .padding(.horizontal, hInset)
+                    }
+                    .padding(.horizontal, -hInset)
+
+                    // Surface an actionable scan-more capsule when client-side filters (`4K HDR` / `已缓存`) run over
+                    // partially paginated live libraries so users never think matching titles are missing (`[R11-A-P2-04]`)!
+                    if usesClientSideFilter && coordinator.canLoadMoreLibraryPage && !displayedItems.isEmpty {
+                        Button {
+                            Task {
+                                await coordinator.loadNextLibraryPageIfNeeded(
+                                    for: coordinator.selectedSection,
+                                    reset: false
+                                )
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "magnifyingglass.circle")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(ObsidianPalette.accentGold)
+                                Text(coordinator.isLoadingMoreLibraryPage ? "正在检索更多片库条目…" : "已检索当前已加载影片 · 点击加载更多以扩大筛选")
+                                    .obsidianFont(size: 12, weight: .medium, maxScale: 1.15)
+                                    .foregroundStyle(ObsidianPalette.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 34)
+                            .background(ObsidianPalette.bgElevated, in: Capsule())
+                            .overlay(Capsule().strokeBorder(ObsidianPalette.borderHairline, lineWidth: 0.75))
+                            .higTouchTarget(minHeight: ObsidianMetrics.minTouchTarget)
+                        }
+                        .obsidianGlassButton()
+                        .disabled(coordinator.isLoadingMoreLibraryPage)
                     }
                 }
 
@@ -1034,13 +1136,13 @@ public struct CinemaLibraryView: View {
                                     }
                                 } label: {
                                     Text("继续检索下一页片库")
-                                        .font(.system(size: 13.5, weight: .bold))
+                                        .obsidianFont(size: 13.5, weight: .bold, maxScale: 1.2)
                                         .foregroundStyle(ObsidianPalette.ctaText)
                                         .padding(.horizontal, 18)
                                         .frame(minHeight: ObsidianMetrics.minTouchTarget)
                                         .background(ObsidianPalette.ctaFill, in: Capsule())
                                 }
-                                .buttonStyle(.plain)
+                                .obsidianPrimaryCTAButton()
                             }
                             if coordinator.libraryFilter != .all || coordinator.selectedPersonFilter != nil || coordinator.libraryGenreFilter != nil || coordinator.libraryDecadeFilter != .all {
                                 Button {
@@ -1050,26 +1152,26 @@ public struct CinemaLibraryView: View {
                                     coordinator.clearCastFilter()
                                 } label: {
                                     Text("重置筛选条件")
-                                        .font(.system(size: 13.5, weight: .bold))
+                                        .obsidianFont(size: 13.5, weight: .bold, maxScale: 1.2)
                                         .foregroundStyle(ObsidianPalette.textPrimary)
                                         .padding(.horizontal, 18)
                                         .frame(minHeight: ObsidianMetrics.minTouchTarget)
                                         .background(ObsidianPalette.bgSurface, in: Capsule())
                                 }
-                                .buttonStyle(.plain)
+                                .obsidianGlassButton()
                             }
                             if !coordinator.isKidsModeActive {
                                 Button {
                                     coordinator.isPresentingAddServer = true
                                 } label: {
                                     Text("添加媒体服务器")
-                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .obsidianFont(size: 13.5, weight: .semibold, maxScale: 1.2)
                                         .foregroundStyle(ObsidianPalette.textPrimary)
                                         .padding(.horizontal, 18)
                                         .frame(minHeight: ObsidianMetrics.minTouchTarget)
                                         .background(ObsidianPalette.bgSurface, in: Capsule())
                                 }
-                                .buttonStyle(.plain)
+                                .obsidianGlassButton()
                             }
                         }
                     }
@@ -1077,9 +1179,9 @@ public struct CinemaLibraryView: View {
                     .padding(.vertical, 64)
                 } else {
                     let minColWidth: CGFloat = isCompactMobile
-                        ? 108
+                        ? 106
                         : CGFloat(156.0 * coordinator.posterColumnDensity)
-                    let columns = [GridItem(.adaptive(minimum: minColWidth, maximum: minColWidth + 56), spacing: isCompactMobile ? 12 : 20)]
+                    let columns = [GridItem(.adaptive(minimum: minColWidth, maximum: minColWidth + 56), spacing: isCompactMobile ? 14 : 20, alignment: .top)]
                     let itemsSnapshot = displayedItems
                     let paginationThresholdIdx = max(0, itemsSnapshot.count - 4)
 
@@ -1094,6 +1196,7 @@ public struct CinemaLibraryView: View {
                                     profileId: coordinator.activeProfileID,
                                     isKidsMode: coordinator.isKidsModeActive
                                 ),
+                                compactMobileTitle: isCompactMobile,
                                 onOpenDetail: { coordinator.openDetail(for: item) },
                                 onQuickPlay: { Task { await coordinator.startPlayback(item: item) } },
                                 onToggleFavorite: { coordinator.toggleFavorite(itemID: item.id) },
@@ -1135,14 +1238,14 @@ public struct CinemaLibraryView: View {
                                 }
                             } label: {
                                 Text(forceFavoritesOnly ? "加载更多收藏影片" : "加载更多片库内容")
-                                    .font(.system(size: 13, weight: .semibold))
+                                    .obsidianFont(size: 13, weight: .semibold, maxScale: 1.2)
                                     .foregroundStyle(ObsidianPalette.textSecondary)
                                     .padding(.horizontal, 18)
                                     .frame(minHeight: ObsidianMetrics.minTouchTarget)
                                     .background(ObsidianPalette.bgElevated, in: Capsule())
                                     .overlay(Capsule().strokeBorder(ObsidianPalette.borderHairline, lineWidth: 0.7))
                             }
-                            .buttonStyle(.plain)
+                            .obsidianGlassButton()
                             Spacer()
                         }
                         .padding(.top, 8)
@@ -1173,15 +1276,173 @@ public struct CinemaLibraryView: View {
         }
     }
 
+    @ViewBuilder
+    private func libraryHeaderTitleControl(effectiveTitle: String) -> some View {
+        if showsInlineCategoryMenu && coordinator.selectedPersonFilter == nil {
+            Menu {
+                ForEach([FramaNavigationSection.movies, .series, .favorites]) { sec in
+                    Button {
+                        coordinator.selectedSection = sec
+                    } label: {
+                        HStack {
+                            Text(sec.title)
+                            if coordinator.selectedSection == sec {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text(effectiveTitle)
+                        .obsidianFont(size: 26, weight: .bold, relativeTo: .largeTitle, maxScale: 1.25)
+                        .foregroundStyle(ObsidianPalette.textPrimary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(ObsidianPalette.textSecondary)
+                }
+                .frame(minHeight: ObsidianMetrics.minTouchTarget, alignment: .leading)
+            }
+            .obsidianGlassButton(cornerRadius: 8)
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityLabel("\(effectiveTitle)，轻点切换片库分类")
+        } else {
+            Text(effectiveTitle)
+                .obsidianFont(size: isCompactMobile ? 28 : 26, weight: .bold, relativeTo: .largeTitle, maxScale: 1.25)
+                .foregroundStyle(ObsidianPalette.textPrimary)
+                .lineLimit(1)
+                #if os(macOS)
+                .frame(alignment: .leading)
+                #else
+                .frame(minHeight: ObsidianMetrics.minTouchTarget, alignment: .leading)
+                #endif
+        }
+    }
+
+    private var libraryHeaderFilterAndSortControls: some View {
+        HStack(spacing: 8) {
+            if !forceFavoritesOnly {
+                let hasAdvancedFilter = (coordinator.libraryGenreFilter != nil || coordinator.libraryDecadeFilter != .all)
+                Menu {
+                    Section("题材类型") {
+                        Button {
+                            coordinator.libraryGenreFilter = nil
+                        } label: {
+                            HStack {
+                                Text("全部题材")
+                                if coordinator.libraryGenreFilter == nil { Image(systemName: "checkmark") }
+                            }
+                        }
+                        ForEach(coordinator.dynamicLibraryGenres(for: coordinator.selectedSection, forceFavoritesOnly: forceFavoritesOnly), id: \.self) { g in
+                            Button {
+                                coordinator.libraryGenreFilter = g
+                            } label: {
+                                HStack {
+                                    Text(g)
+                                    if coordinator.libraryGenreFilter == g { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    }
+                    Section("发行年代") {
+                        ForEach(LibraryYearDecadeFilter.allCases) { dec in
+                            Button {
+                                coordinator.libraryDecadeFilter = dec
+                            } label: {
+                                HStack {
+                                    Text(dec.rawValue)
+                                    if coordinator.libraryDecadeFilter == dec { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    }
+                    if hasAdvancedFilter {
+                        Divider()
+                        Button("清除题材与年代筛选", role: .destructive) {
+                            coordinator.libraryGenreFilter = nil
+                            coordinator.libraryDecadeFilter = .all
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: hasAdvancedFilter ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(coordinator.libraryGenreFilter ?? (coordinator.libraryDecadeFilter == .all ? "题材/年代" : coordinator.libraryDecadeFilter.rawValue))
+                            .obsidianFont(size: 13, weight: .medium, maxScale: 1.2)
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(hasAdvancedFilter ? ObsidianPalette.accentGold : ObsidianPalette.textPrimary)
+                    .padding(.horizontal, 12)
+                    #if os(macOS)
+                    .frame(minHeight: 36)
+                    #else
+                    .frame(minHeight: ObsidianMetrics.minTouchTarget)
+                    #endif
+                    .background(ObsidianPalette.bgElevated, in: Capsule(style: .circular))
+                    .overlay(Capsule(style: .circular).strokeBorder(hasAdvancedFilter ? ObsidianPalette.accentGold.opacity(0.45) : ObsidianPalette.borderHairline, lineWidth: 0.8))
+                    .contentShape(Capsule())
+                    .higTouchTarget(minHeight: ObsidianMetrics.minTouchTarget)
+                }
+                #if os(macOS)
+                .menuStyle(.button)
+                .menuIndicator(.hidden)
+                #endif
+                .obsidianGlassButton()
+                .fixedSize(horizontal: true, vertical: false)
+            }
+
+            Menu {
+                ForEach(LibrarySortOption.allCases) { opt in
+                    Button {
+                        coordinator.librarySort = opt
+                    } label: {
+                        HStack {
+                            Text(opt.rawValue)
+                            if coordinator.librarySort == opt {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(coordinator.librarySort.rawValue)
+                        .obsidianFont(size: 13, weight: .medium, maxScale: 1.2)
+                        .lineLimit(1)
+                }
+                .foregroundStyle(ObsidianPalette.textPrimary)
+                .padding(.horizontal, 14)
+                #if os(macOS)
+                .frame(minHeight: 36)
+                #else
+                .frame(minHeight: ObsidianMetrics.minTouchTarget)
+                #endif
+                .background(ObsidianPalette.bgElevated, in: Capsule(style: .circular))
+                .overlay(Capsule(style: .circular).strokeBorder(ObsidianPalette.borderHairline, lineWidth: 0.8))
+                .contentShape(Capsule(style: .circular))
+                .higTouchTarget(minHeight: ObsidianMetrics.minTouchTarget)
+            }
+            #if os(macOS)
+            .menuStyle(.button)
+            .menuIndicator(.hidden)
+            #endif
+            .obsidianGlassButton()
+            .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+
     private func mobileCategoryPill(title: String, section: FramaNavigationSection, active: Bool) -> some View {
         Button {
             coordinator.selectedSection = section
         } label: {
             Text(title)
-                .font(.system(size: 13, weight: active ? .bold : .medium))
+                .obsidianFont(size: 13, weight: active ? .bold : .medium, maxScale: 1.18)
                 .foregroundStyle(active ? ObsidianPalette.textPrimary : ObsidianPalette.textSecondary)
                 .frame(maxWidth: .infinity)
-                .frame(minHeight: ObsidianMetrics.minTouchTarget)
+                .frame(minHeight: 36)
                 .background(
                     active ? Color.white.opacity(0.14) : ObsidianPalette.bgElevated,
                     in: RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -1190,8 +1451,10 @@ public struct CinemaLibraryView: View {
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .strokeBorder(active ? ObsidianPalette.borderGlassHighlight : ObsidianPalette.borderHairline, lineWidth: 0.8)
                 )
+                .higTouchTarget(minHeight: ObsidianMetrics.minTouchTarget)
         }
-        .buttonStyle(.plain)
+        .obsidianGlassButton(cornerRadius: 11)
+        .accessibilityAddTraits(active ? [.isButton, .isSelected] : [.isButton])
     }
 }
 
@@ -1235,6 +1498,17 @@ public struct CinemaDownloadsView: View {
         return "0 MB"
     }
 
+    private var formattedDeviceAvailableSpace: String? {
+        let homeURL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        if let values = try? homeURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let avail = values.volumeAvailableCapacityForImportantUsage,
+           avail > 0
+        {
+            return ByteCountFormatter.string(fromByteCount: avail, countStyle: .file)
+        }
+        return nil
+    }
+
     public var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 20) {
@@ -1249,21 +1523,23 @@ public struct CinemaDownloadsView: View {
                                 .frame(width: 36, height: 36)
                                 .background(ObsidianPalette.bgElevated, in: Circle())
                                 .overlay(Circle().strokeBorder(ObsidianPalette.borderHairline, lineWidth: 0.8))
+                                .higTouchTarget()
                         }
-                        .buttonStyle(.plain)
-                        .higTouchTarget()
+                        .obsidianGlassButton()
                         .accessibilityLabel("返回上一页")
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text("离线缓存")
-                            .font(.system(size: isCompactMobile ? 30 : 26, weight: .bold))
+                            .obsidianFont(size: isCompactMobile ? 30 : 26, weight: .bold, relativeTo: .largeTitle, maxScale: 1.25)
                             .foregroundStyle(ObsidianPalette.textPrimary)
                             .frame(minHeight: ObsidianMetrics.minTouchTarget, alignment: .leading)
-                        Text("\(coordinator.isKidsModeActive ? "儿童空间独立目录" : "个人空间独立目录") · 本机占用 \(formattedTotalUsed)")
-                            .font(.system(size: 12.5))
+                        let freeSuffix = formattedDeviceAvailableSpace.map { " · 本机可用 \($0)" } ?? ""
+                        Text("\(coordinator.isKidsModeActive ? "儿童空间独立目录" : "个人空间独立目录") · 已用 \(formattedTotalUsed)\(freeSuffix)")
+                            .obsidianFont(size: 12.5, maxScale: 1.2)
                             .foregroundStyle(ObsidianPalette.textMuted)
                             .monospacedDigit()
+                            .lineLimit(2)
                     }
                     .padding(.leading, leadingTitleOffset)
                     Spacer()
@@ -1350,7 +1626,7 @@ public struct CinemaDownloadsView: View {
                                         offlineManager.cellularPolicy = policy
                                     } label: {
                                         Text(policy.shortLabel)
-                                            .font(.system(size: 12.5, weight: selected ? .bold : .medium))
+                                            .obsidianFont(size: 12.5, weight: selected ? .bold : .medium, maxScale: 1.2)
                                             .foregroundStyle(selected ? ObsidianPalette.textPrimary : ObsidianPalette.textSecondary)
                                             .padding(.horizontal, 14)
                                             .frame(minHeight: ObsidianMetrics.minTouchTarget)
@@ -1362,7 +1638,8 @@ public struct CinemaDownloadsView: View {
                                                 )
                                             )
                                     }
-                                    .buttonStyle(.plain)
+                                    .obsidianGlassButton()
+                                    .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
                                 }
                             }
                         }
@@ -1379,7 +1656,7 @@ public struct CinemaDownloadsView: View {
                         Image(systemName: "info.circle")
                             .font(.system(size: 13))
                             .foregroundStyle(ObsidianPalette.watchedMint)
-                        Text("为保障加密中继传输，缓存大文件时建议保持应用在前台；切出后台后将自动保存进度并在返回时断点续传。")
+                        Text("为保证下载稳定，缓存大文件时建议保持应用在前台；切出后台后将自动保存进度并在返回时断点续传。")
                             .obsidianFont(size: 12, maxScale: 1.25)
                             .foregroundStyle(ObsidianPalette.textSecondary)
                     }
@@ -1628,7 +1905,7 @@ public struct CinemaDownloadsView: View {
                         .frame(minHeight: ObsidianMetrics.minTouchTarget)
                         .background(ObsidianPalette.ctaFill, in: Capsule())
                 }
-                .buttonStyle(.plain)
+                .obsidianPrimaryCTAButton()
             } else if entry.state == .downloading || entry.state == .queued {
                 Button {
                     offlineManager.cancelDownload(id: entry.id, profileId: coordinator.activeProfileID)
@@ -1641,7 +1918,7 @@ public struct CinemaDownloadsView: View {
                         .frame(minHeight: ObsidianMetrics.minTouchTarget)
                         .background(ObsidianPalette.bgSurface, in: Capsule())
                 }
-                .buttonStyle(.plain)
+                .obsidianGlassButton()
             } else if entry.state == .failed || entry.state == .pausedCellularGuard {
                 let needsCellularBypassConfirm = (entry.state == .pausedCellularGuard && offlineManager.wifiOnlyDownloads && offlineManager.isOnCellular)
                 Button {
@@ -1658,7 +1935,7 @@ public struct CinemaDownloadsView: View {
                         .frame(minHeight: ObsidianMetrics.minTouchTarget)
                         .background(ObsidianPalette.bgSurface, in: Capsule())
                 }
-                .buttonStyle(.plain)
+                .obsidianGlassButton()
             }
 
             if !coordinator.isKidsModeActive {
@@ -1670,7 +1947,7 @@ public struct CinemaDownloadsView: View {
                         .foregroundStyle(ObsidianPalette.textMuted)
                         .frame(width: ObsidianMetrics.minTouchTarget, height: ObsidianMetrics.minTouchTarget)
                 }
-                .buttonStyle(.plain)
+                .obsidianGlassButton()
                 .help("删除该缓存影片")
                 .accessibilityLabel("删除缓存 \(entry.title)")
             }
@@ -1678,6 +1955,30 @@ public struct CinemaDownloadsView: View {
         .padding(12)
         .background(ObsidianPalette.bgElevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(ObsidianPalette.borderHairline, lineWidth: 0.7))
+        .contextMenu {
+            if entry.state == .completed {
+                Button {
+                    Task { await coordinator.playOfflineEntry(entry) }
+                } label: {
+                    Label("离线播放", systemImage: "play.fill")
+                }
+            }
+            if let catalogItem = coordinator.allItems.first(where: { $0.id == entry.itemId }) {
+                Button {
+                    coordinator.openDetail(for: catalogItem)
+                } label: {
+                    Label("查看影片详情", systemImage: "info.circle")
+                }
+            }
+            if !coordinator.isKidsModeActive {
+                Divider()
+                Button(role: .destructive) {
+                    offlineManager.removeEntry(id: entry.id, profileId: coordinator.activeProfileID)
+                } label: {
+                    Label("删除缓存", systemImage: "trash")
+                }
+            }
+        }
     }
 }
 
@@ -1757,7 +2058,7 @@ public struct ObsidianPosterGridSkeletonView: View {
 
     public var body: some View {
         let minW: CGFloat = isCompactMobile ? 108 : 156
-        let cols = [GridItem(.adaptive(minimum: minW, maximum: minW + 46), spacing: isCompactMobile ? 12 : 18)]
+        let cols = [GridItem(.adaptive(minimum: minW, maximum: minW + 46), spacing: isCompactMobile ? 12 : 18, alignment: .top)]
         LazyVGrid(columns: cols, alignment: .leading, spacing: 20) {
             ForEach(0..<6, id: \.self) { _ in
                 VStack(alignment: .leading, spacing: 8) {

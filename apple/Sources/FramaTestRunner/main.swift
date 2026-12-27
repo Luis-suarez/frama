@@ -1102,6 +1102,17 @@ struct FramaTestRunnerApp {
                             }
                         }
                         try check(brightSamples >= 3, "Captured 4K PNG frame MUST NOT be a black framebuffer (\(brightSamples) bright samples)!")
+
+                        // Live window resize & fullscreen swapchain rebuild guard (prevents macOS top-left shrink regression!)
+                        window.setContentSize(NSSize(width: 1280, height: 720))
+                        window.contentView?.frame = NSRect(x: 0, y: 0, width: 1280, height: 720)
+                        window.contentView?.layoutSubtreeIfNeeded()
+                        RunLoop.main.run(until: Date().addingTimeInterval(0.22))
+                        let scale = window.backingScaleFactor
+                        try checkEqual(Int(engine.renderMetalLayer.frame.width.rounded()), 1280, "CAMetalLayer frame width must follow resized NSWindow")
+                        try checkEqual(Int(engine.renderMetalLayer.frame.height.rounded()), 720, "CAMetalLayer frame height must follow resized NSWindow")
+                        try checkEqual(Int(engine.renderMetalLayer.drawableSize.width.rounded()), Int((1280 * scale).rounded()), "CAMetalLayer drawableSize width must scale with resized NSWindow")
+                        try checkEqual(Int(engine.renderMetalLayer.drawableSize.height.rounded()), Int((720 * scale).rounded()), "CAMetalLayer drawableSize height must scale with resized NSWindow")
                     }
 
                     if let secondAudio = engine.audioTracks.last {
@@ -1510,14 +1521,15 @@ struct FramaTestRunnerApp {
                     bitsPerPixel: 0
                 ) else {
                     window.contentView = nil
-                    window.close()
+                    window.orderOut(nil)
                     throw TestFailure(message: "Failed to allocate bitmap rep for \(fileName)", file: #filePath, line: #line)
                 }
                 rep.size = NSSize(width: width, height: height)
                 hosting.cacheDisplay(in: hosting.bounds, to: rep)
 
+                // Order out offscreen capture window WITHOUT emitting `willCloseNotification` (which triggers production `stopAndClosePlayer()`)!
                 window.contentView = nil
-                window.close()
+                window.orderOut(nil)
 
                 try checkEqual(rep.pixelsWide, pxW, "2x pixel width mismatch for \(fileName)")
                 try checkEqual(rep.pixelsHigh, pxH, "2x pixel height mismatch for \(fileName)")
@@ -1569,6 +1581,7 @@ struct FramaTestRunnerApp {
 
             // 4. iPhone Landscape 874x402 Fullscreen Cinema (Controls Visible, Drawer Closed — Single-Line Clean Header!)
             try await MainActor.run {
+                try check(coordinator.isPresentingPlayer, "Player must stay active for iPhone landscape HUD snapshot")
                 coordinator.isPlayerInspectorVisible = false
                 coordinator.isPlayerPureCleanMode = false
                 try render2xPNG(
@@ -1633,7 +1646,7 @@ struct FramaTestRunnerApp {
 
             // 9. De-TV'd Add Server Sheet (RFC 2606 Domains, Zero Self-QR, Zero App Proxy, Explicit TV Keychain Toggle)
             try await MainActor.run {
-                try render2xPNG(AddServerSheetView(coordinator: coordinator), width: 520, height: 680, fileName: "apple-add-server-detv@2x.png")
+                try render2xPNG(AddServerSheetView(coordinator: coordinator), width: 520, height: 648, fileName: "apple-add-server-detv@2x.png")
             }
 
             // 10. iPad Pro 13" 1120x740 Split Sidebar + Kids Mode Isolation & Parental Lock Pill Active
@@ -1668,14 +1681,28 @@ struct FramaTestRunnerApp {
                 coordinator.selectedSection = .home
             }
 
-            // 13. macOS 716x448 Native Standalone Settings Scene Window (Single-Line 214pt Sidebar + Grouped Cards + White Density Slider!)
+            // 13. macOS 680x480 Native Standalone Settings Scene Window (100% Zero-Clip Minimum Height + Unified Obsidian Dropdowns + 34pt Sidebar!)
             try await MainActor.run {
                 try render2xPNG(
                     MacPreferencesSheetView(coordinator: coordinator, isStandaloneSettingsScene: true),
-                    width: 716,
-                    height: 448,
-                    fileName: "macos-680x420-settings-window@2x.png"
+                    width: 680,
+                    height: 480,
+                    fileName: "macos-680x480-settings-window@2x.png"
                 )
+            }
+
+            // 13b. macOS 1440x900 Non-Hero Library Page (Expanded Sidebar -> Verifies Zero Overlap Between Floating `⌘K` Bar & Filter/Sort Pills!)
+            try await MainActor.run {
+                coordinator.activeDetailItemID = nil
+                coordinator.selectedSection = .movies
+                coordinator.isMacSidebarExpanded = true
+                try render2xPNG(
+                    MacDesktopWorkbenchView(coordinator: coordinator),
+                    width: 1440,
+                    height: 900,
+                    fileName: "macos-1440x900-library@2x.png"
+                )
+                coordinator.selectedSection = .home
             }
 
             // 14. macOS 360x204 Ultra-Compact Mini Float-on-Top Window (`[B8-P1-01, B9-P1-01]` — 78pt Traffic-Light Safe Zone + Pin Toggle + Single-Row Mini Dock + Subtitle!)

@@ -58,16 +58,22 @@ fi
 echo "==> [2/6] Building FramaMac (${CONFIG}) via SwiftPM"
 UNIVERSAL_EXEC_WORK=""
 if [[ "${CONFIG}" == "release" ]]; then
-  # Build arm64 + x86_64 slices via native llbuild triples and lipo-merge into a true Universal Mach-O
-  # (works seamlessly on both full Xcode.app and CommandLineTools-only hosts without requiring XCBuild.framework).
-  swift build --package-path "${APPLE_DIR}" -c release --triple arm64-apple-macosx14.0 --product FramaMac
-  swift build --package-path "${APPLE_DIR}" -c release --triple x86_64-apple-macosx14.0 --product FramaMac
-  ARM64_BIN_DIR="$(swift build --package-path "${APPLE_DIR}" -c release --triple arm64-apple-macosx14.0 --show-bin-path)"
-  X86_BIN_DIR="$(swift build --package-path "${APPLE_DIR}" -c release --triple x86_64-apple-macosx14.0 --show-bin-path)"
-  BIN_DIR="${ARM64_BIN_DIR}"
+  # Isolate arm64 & x86_64 scratch directories under `.build/` so Swift Build (Xcode 26/27+) never overwrites
+  # `.build/out/Products/Release/FramaMac` across architecture builds AND preserves incremental cache!
+  ARM64_SCRATCH="${APPLE_DIR}/.build/release-arm64"
+  X86_SCRATCH="${APPLE_DIR}/.build/release-x86_64"
   UNIVERSAL_EXEC_WORK="$(mktemp -d "${TMPDIR:-/tmp}/frama-universal-bin.XXXXXX")"
+  swift build --package-path "${APPLE_DIR}" --scratch-path "${ARM64_SCRATCH}" -c release --triple arm64-apple-macosx14.0 --product FramaMac
+  ARM64_BIN_DIR="$(swift build --package-path "${APPLE_DIR}" --scratch-path "${ARM64_SCRATCH}" -c release --triple arm64-apple-macosx14.0 --show-bin-path)"
+  cp "${ARM64_BIN_DIR}/FramaMac" "${UNIVERSAL_EXEC_WORK}/FramaMac-arm64"
+
+  swift build --package-path "${APPLE_DIR}" --scratch-path "${X86_SCRATCH}" -c release --triple x86_64-apple-macosx14.0 --product FramaMac
+  X86_BIN_DIR="$(swift build --package-path "${APPLE_DIR}" --scratch-path "${X86_SCRATCH}" -c release --triple x86_64-apple-macosx14.0 --show-bin-path)"
+  cp "${X86_BIN_DIR}/FramaMac" "${UNIVERSAL_EXEC_WORK}/FramaMac-x86_64"
+
+  BIN_DIR="${ARM64_BIN_DIR}"
   EXEC_PATH="${UNIVERSAL_EXEC_WORK}/FramaMac"
-  lipo -create "${ARM64_BIN_DIR}/FramaMac" "${X86_BIN_DIR}/FramaMac" -output "${EXEC_PATH}"
+  lipo -create "${UNIVERSAL_EXEC_WORK}/FramaMac-arm64" "${UNIVERSAL_EXEC_WORK}/FramaMac-x86_64" -output "${EXEC_PATH}"
 else
   swift build --package-path "${APPLE_DIR}" -c debug --product FramaMac
   BIN_DIR="$(swift build --package-path "${APPLE_DIR}" -c debug --show-bin-path)"
@@ -213,10 +219,10 @@ if [[ -d "${FRAMEWORKS_DIR}/Sparkle.framework/Versions/B/XPCServices/Downloader.
   rm -rf "${FRAMEWORKS_DIR}/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc"
 fi
 
-# Ensure FramaMpvDynamic.framework carries its own PrivacyInfo.xcprivacy (`[D11-P2-03]`)
-# and strip build-time Headers / PrivateHeaders / Modules from embedded `.framework` bundles (`[D11-P3-01]`)!
+# Ensure FramaMpvDynamic.framework carries its own minimal framework PrivacyInfo.xcprivacy (`[C-P1-02]`:
+# NEVER overwrite with main app's UserDefaults/DiskSpace declarations) and strip build-time headers/modules!
 if [[ -d "${FRAMEWORKS_DIR}/FramaMpvDynamic.framework/Versions/A/Resources" ]]; then
-  cp "${APPLE_DIR}/Resources/macOS/PrivacyInfo.xcprivacy" \
+  cp "${APPLE_DIR}/Resources/FrameworkPrivacyInfo.xcprivacy" \
     "${FRAMEWORKS_DIR}/FramaMpvDynamic.framework/Versions/A/Resources/PrivacyInfo.xcprivacy"
 fi
 for embedded_fw in "${FRAMEWORKS_DIR}"/*.framework; do
@@ -233,6 +239,11 @@ done
 if ! otool -l "${MACOS_DIR}/FramaMac" | grep -q "@executable_path/../Frameworks"; then
   install_name_tool -add_rpath "@executable_path/../Frameworks" "${MACOS_DIR}/FramaMac" 2>/dev/null || true
 fi
+# Strip build-machine absolute Xcode / user-home LC_RPATH entries from Universal binary (`[C9-P2-01]`)
+while IFS= read -r abs_rpath; do
+  [[ -n "${abs_rpath}" ]] || continue
+  install_name_tool -delete_rpath "${abs_rpath}" "${MACOS_DIR}/FramaMac" 2>/dev/null || true
+done < <(otool -l "${MACOS_DIR}/FramaMac" | awk '/cmd LC_RPATH/{flag=1;next} flag && $1=="path"{print $2; flag=0}' | grep -E '^(/Applications/Xcode|/Users/)' | sort -u)
 
 echo "==> [5/6] Signing Frama.app inside-out (Zero --deep corruption, Notarization & Hardened Runtime ready)"
 SIGN_IDENTITY="${APPLE_DEVELOPER_ID_APP:--}"

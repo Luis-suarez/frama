@@ -617,7 +617,13 @@ public final class BonjourServerDiscovery: NSObject, NetServiceBrowserDelegate, 
                 }
             }
         }
-        guard sent >= 0 else { return }
+        guard sent >= 0 else {
+            FramaLog.info(
+                FramaLog.core,
+                "LAN UDP 7359 broadcast probe unavailable (errno=\(errno)); continuing with Bonjour mDNS discovery"
+            )
+            return
+        }
 
         let deadline = Date().addingTimeInterval(windowSeconds)
         var recvBuffer = [UInt8](repeating: 0, count: 4096)

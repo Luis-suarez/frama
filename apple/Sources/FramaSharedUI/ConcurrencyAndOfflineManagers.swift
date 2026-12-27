@@ -877,6 +877,19 @@ public final class OfflineDownloadManager: ObservableObject {
                     baseStem: safeBaseStem,
                     in: profileDir
                 )
+                // Immediately register downloaded sidecar subtitles on the in-flight entry BEFORE streaming video
+                // so a concurrent `clearProfileCache` drain never mistakes them for orphaned leftovers (`[C7-P1-03]`)!
+                if !savedSubs.isEmpty {
+                    await MainActor.run { [weak self] in
+                        guard let self,
+                              self.taskGenerations[entryId] == thisTaskGen,
+                              let idx = self.allEntries.firstIndex(where: { $0.id == entryId })
+                        else { return }
+                        self.allEntries[idx].localSubtitleFiles = savedSubs.map(\.fileName)
+                        self.allEntries[idx].localSubtitleMetadata = savedSubs
+                        self.persistManifest()
+                    }
+                }
                 let finalBytes = try await Self.streamRemoteFileToDisk(
                     session: session,
                     url: resolvedStreamURL,
@@ -1200,17 +1213,80 @@ public final class OfflineDownloadManager: ObservableObject {
     }
 
     public func clearProfileCache(profileId: String) {
+        var inFlightDrainList: [(id: String, cancelGen: UInt64, task: Task<Void, Never>)] = []
         for entry in allEntries where entry.profileId == profileId {
-            taskGenerations[entry.id] = (taskGenerations[entry.id] ?? 0) &+ 1
-            activeTasks[entry.id]?.cancel()
-            activeTasks.removeValue(forKey: entry.id)
+            let cancelGen = (taskGenerations[entry.id] ?? 0) &+ 1
+            taskGenerations[entry.id] = cancelGen
+            if let inFlight = activeTasks.removeValue(forKey: entry.id) {
+                inFlight.cancel()
+                cancellingTasks[entry.id] = inFlight
+                inFlightDrainList.append((id: entry.id, cancelGen: cancelGen, task: inFlight))
+            }
         }
         let dir = profileDirectory(for: profileId)
-        try? FileManager.default.removeItem(at: dir)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        Self.markExcludedFromBackup(dir)
         allEntries.removeAll { $0.profileId == profileId }
         persistManifest()
+
+        if inFlightDrainList.isEmpty {
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            Self.markExcludedFromBackup(dir)
+        } else {
+            // Immediately delete completed non-in-flight files, then wait for all cancelled `URLSession`
+            // handles to close before sweeping remaining `.part` files & releasing `cancellingTasks` (`[CD-P1-04]`)!
+            let activeIDs = Set(inFlightDrainList.map(\.id))
+            if let children = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for child in children where child.pathExtension != "part" {
+                    try? FileManager.default.removeItem(at: child)
+                }
+            }
+            Task { @MainActor [weak self] in
+                for item in inFlightDrainList {
+                    await item.task.value
+                }
+                guard let self else { return }
+                let stillRequeuedIDs = Set(
+                    inFlightDrainList
+                        .filter { self.taskGenerations[$0.id] != $0.cancelGen }
+                        .map(\.id)
+                )
+                for item in inFlightDrainList where self.taskGenerations[item.id] == item.cancelGen {
+                    self.cancellingTasks.removeValue(forKey: item.id)
+                }
+                if stillRequeuedIDs.isEmpty && !self.allEntries.contains(where: { $0.profileId == profileId && !activeIDs.contains($0.id) }) {
+                    try? FileManager.default.removeItem(at: dir)
+                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    Self.markExcludedFromBackup(dir)
+                } else if let leftovers = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                    // Protect BOTH registered files/subtitles AND any in-flight `*_sub*` sidecar prefix belonging
+                    // to new tasks enqueued while draining prior handles (`[CD-P2-01, C7-P1-03]`)!
+                    let liveProfileEntries = self.allEntries.filter { $0.profileId == profileId }
+                    let activeNames = Set(
+                        liveProfileEntries.flatMap { entry -> [String] in
+                            var names = entry.localSubtitleFiles
+                            names.append(contentsOf: entry.localSubtitleMetadata.map(\.fileName))
+                            if let main = entry.localFileName {
+                                names.append(main)
+                                names.append("\(main).part")
+                            }
+                            return names
+                        }
+                    )
+                    let activeSubPrefixes: [String] = liveProfileEntries.compactMap { entry in
+                        guard let main = entry.localFileName else { return nil }
+                        let stem = URL(fileURLWithPath: main).deletingPathExtension().lastPathComponent
+                        return stem.isEmpty ? nil : "\(stem)_sub"
+                    }
+                    for child in leftovers {
+                        let name = child.lastPathComponent
+                        if activeNames.contains(name) || activeSubPrefixes.contains(where: { name.hasPrefix($0) }) {
+                            continue
+                        }
+                        try? FileManager.default.removeItem(at: child)
+                    }
+                }
+            }
+        }
     }
 
     public func resolvedLocalSubtitleURLs(for entry: OfflineDownloadEntry) -> [(label: String, language: String?, url: URL)] {

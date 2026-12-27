@@ -9,8 +9,10 @@ set -euo pipefail
 # Strict license & export-control invariants:
 # - ZERO --enable-gpl / --enable-nonfree
 # - ZERO --enable-version3 (pure LGPL-2.1, NO LGPL-3.0 gmp/nettle/gnutls)
-# - ZERO third-party TLS/crypto libraries (preserves ITSAppUsesNonExemptEncryption=false;
-#   all external HTTPS/auth/302 traffic is proxied locally over http://127.0.0.1 via Rust Core)
+# - ZERO third-party TLS/crypto libraries inside FFmpeg (all external HTTPS/auth/302 traffic
+#   is proxied locally over http://127.0.0.1 via Rust Core; note that App Store submission with
+#   ITSAppUsesNonExemptEncryption=false still requires the one-time EAR §742.15(b) TSU email
+#   for Rust Core's open-source rustls/XChaCha20-Poly1305 — see docs/specs/apple-native-spec.md)
 # - ZERO host Homebrew library leaks (PKG_CONFIG_PATH/LIBDIR forcibly isolated)
 # - Includes FramaFFmpegShim C helpers for Swift 6 interop (interruptible I/O, HDR10/Dolby Vision
 #   dvcC/dvvC/mdcv/clli extraction, Float32 audio resampling, ASS/SRT/PGS subtitle decoding).
@@ -999,7 +1001,7 @@ EOF
 </plist>
 EOF
   plutil -lint "${fw_dir}/Info.plist" >/dev/null
-  cp "${APPLE_DIR}/Resources/iOS/PrivacyInfo.xcprivacy" "${fw_dir}/PrivacyInfo.xcprivacy"
+  cp "${APPLE_DIR}/Resources/FrameworkPrivacyInfo.xcprivacy" "${fw_dir}/PrivacyInfo.xcprivacy"
   plutil -lint "${fw_dir}/PrivacyInfo.xcprivacy" >/dev/null
 }
 

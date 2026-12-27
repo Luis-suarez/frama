@@ -63,13 +63,21 @@ public final class DisplaySleepPreventer: @unchecked Sendable {
         isHoldingAssertion = true
         Self.globalIdleLock.lock()
         Self.activeIdleTimerLockCount += 1
-        let shouldDisable = Self.activeIdleTimerLockCount > 0
         Self.globalIdleLock.unlock()
+        // Re-read authoritative counter inside MainActor so rapid acquire/release Tasks NEVER apply out-of-order (`[C7-P2-01]`)!
         Task { @MainActor in
-            UIApplication.shared.isIdleTimerDisabled = shouldDisable
+            UIApplication.shared.isIdleTimerDisabled = Self.hasActiveIdleTimerLock()
         }
         #endif
     }
+
+    #if os(iOS) || os(tvOS)
+    private static func hasActiveIdleTimerLock() -> Bool {
+        globalIdleLock.lock()
+        defer { globalIdleLock.unlock() }
+        return activeIdleTimerLockCount > 0
+    }
+    #endif
 
     public func releaseAssertion() {
         lock.lock()
@@ -84,10 +92,9 @@ public final class DisplaySleepPreventer: @unchecked Sendable {
         isHoldingAssertion = false
         Self.globalIdleLock.lock()
         Self.activeIdleTimerLockCount = max(0, Self.activeIdleTimerLockCount - 1)
-        let shouldDisable = Self.activeIdleTimerLockCount > 0
         Self.globalIdleLock.unlock()
         Task { @MainActor in
-            UIApplication.shared.isIdleTimerDisabled = shouldDisable
+            UIApplication.shared.isIdleTimerDisabled = Self.hasActiveIdleTimerLock()
         }
         #endif
     }
@@ -98,9 +105,15 @@ public final class DisplaySleepPreventer: @unchecked Sendable {
 public final class NativePictureInPictureController: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
     @Published public private(set) var isSupportedAndReady: Bool = false
     @Published public private(set) var isActive: Bool = false
+    @Published public private(set) var isStarting: Bool = false
+
+    public var isStartingOrActive: Bool {
+        isStarting || isActive
+    }
     @Published public private(set) var allowsAutomaticInlinePiP: Bool = true
     public var onDidStopPictureInPicture: (@MainActor () -> Void)?
     public var onFailedToStartPictureInPicture: (@MainActor (String) -> Void)?
+    public var onRestoreUserInterface: (@MainActor () -> Void)?
 
     private var pipController: AVPictureInPictureController?
     private var readinessObservation: NSKeyValueObservation?
@@ -207,19 +220,38 @@ public final class NativePictureInPictureController: NSObject, ObservableObject,
         if let ctrl = pipController, ctrl.isPictureInPictureActive {
             ctrl.stopPictureInPicture()
         }
+        isStarting = false
         isActive = false
+    }
+
+    public nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor in
+            self.isStarting = true
+        }
     }
 
     public nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
+            self.isStarting = false
             self.isActive = true
         }
     }
 
     public nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
+            self.isStarting = false
             self.isActive = false
             self.onDidStopPictureInPicture?()
+        }
+    }
+
+    public nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+    ) {
+        Task { @MainActor in
+            self.onRestoreUserInterface?()
+            completionHandler(true)
         }
     }
 
@@ -229,6 +261,7 @@ public final class NativePictureInPictureController: NSObject, ObservableObject,
     ) {
         let msg = error.localizedDescription
         Task { @MainActor in
+            self.isStarting = false
             self.isActive = false
             self.onFailedToStartPictureInPicture?(msg)
         }
@@ -271,6 +304,9 @@ public final class SystemNowPlayingController {
     private var commandTargets: [(MPRemoteCommand, Any)] = []
     private var observers: [NSObjectProtocol] = []
     private var wasPlayingBeforeInterruption = false
+    #if os(iOS) || os(tvOS)
+    private var activeAudioSessionEpoch: UInt64?
+    #endif
     #if os(macOS)
     private var previousMacOutputDeviceID: AudioDeviceID = kAudioObjectUnknown
     private var previousMacOutputWasExternalOrHeadphone: Bool = false
@@ -282,6 +318,12 @@ public final class SystemNowPlayingController {
     public init() {}
 
     deinit {
+        for obs in observers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        for (cmd, target) in commandTargets {
+            cmd.removeTarget(target)
+        }
         #if os(macOS)
         if let block = macDefaultOutputListenerBlock {
             Self.detachMacAudioRouteListener(block)
@@ -382,7 +424,8 @@ public final class SystemNowPlayingController {
         currentSec: Double,
         durationSec: Double,
         playbackRate: Double,
-        isPlaying: Bool
+        isPlaying: Bool,
+        artworkData: Data? = nil
     ) {
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: title,
@@ -393,6 +436,19 @@ public final class SystemNowPlayingController {
         ]
         if let subtitle, !subtitle.isEmpty {
             info[MPMediaItemPropertyArtist] = subtitle
+        }
+        if let artworkData {
+            #if os(macOS)
+            if let img = NSImage(data: artworkData) {
+                let size = img.size.width > 0 ? img.size : CGSize(width: 320, height: 480)
+                info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: size) { _ in img }
+            }
+            #elseif canImport(UIKit)
+            if let img = UIImage(data: artworkData) {
+                let size = img.size.width > 0 ? img.size : CGSize(width: 320, height: 480)
+                info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: size) { _ in img }
+            }
+            #endif
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         #if os(macOS)
@@ -427,7 +483,10 @@ public final class SystemNowPlayingController {
         #if os(macOS)
         removeMacAudioRouteDisconnectListener()
         #elseif os(iOS) || os(tvOS)
-        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        if let epoch = activeAudioSessionEpoch {
+            activeAudioSessionEpoch = nil
+            FramaAudioSessionCoordinator.shared.deactivatePlaybackSession(epoch: epoch)
+        }
         #endif
     }
 
@@ -622,8 +681,8 @@ public final class SystemNowPlayingController {
     #if os(iOS) || os(tvOS)
     private func configureAudioSessionAndInterruptionObservers() {
         let audioSession = AVAudioSession.sharedInstance()
-        try? audioSession.setCategory(.playback, mode: .moviePlayback, policy: .longFormVideo)
-        try? audioSession.setActive(true)
+        let sessionEpoch = FramaAudioSessionCoordinator.shared.activatePlaybackSession()
+        activeAudioSessionEpoch = sessionEpoch
 
         let nc = NotificationCenter.default
         let intObs = nc.addObserver(
@@ -647,9 +706,15 @@ public final class SystemNowPlayingController {
                         self.callbacks?.onPause()
                     }
                 case .ended:
-                    if shouldResume && self.wasPlayingBeforeInterruption {
+                    if shouldResume && self.wasPlayingBeforeInterruption, let currentEpoch = self.activeAudioSessionEpoch {
                         self.wasPlayingBeforeInterruption = false
-                        self.callbacks?.onPlay()
+                        // Re-activate AVAudioSession on the single serialized audio session coordinator (`[CD-P1-03]`)
+                        FramaAudioSessionCoordinator.shared.reactivateIfCurrent(epoch: currentEpoch) { [weak self] in
+                            Task { @MainActor [weak self] in
+                                guard let self, self.activeAudioSessionEpoch == currentEpoch else { return }
+                                self.callbacks?.onPlay()
+                            }
+                        }
                     } else {
                         self.wasPlayingBeforeInterruption = false
                     }
@@ -681,41 +746,132 @@ public final class SystemNowPlayingController {
 }
 
 #if os(iOS)
-/// Drives real iOS hardware output volume via an offscreen `MPVolumeView` slider so right-side vertical
-/// swipe gestures stay synchronized with physical volume buttons while keeping `AVPlayer.volume == 1.0`.
+/// Drives real iOS hardware output volume via an in-bounds `MPVolumeView` slider (`alpha = 0.011 > 0.01`)
+/// pre-attached on player appear so iOS reliably suppresses the system side volume HUD during right-edge
+/// gesture adjustments while avoiding first-frame layout lag (`[UX-02]`).
 @MainActor
 public final class SystemVolumeBridge {
     public static let shared = SystemVolumeBridge()
-    private let volumeView = MPVolumeView(frame: CGRect(x: -2000, y: -2000, width: 1, height: 1))
+    private let volumeView = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
 
     private init() {
         volumeView.clipsToBounds = true
-        volumeView.alpha = 0.001
+        volumeView.alpha = 0.011
+        volumeView.isUserInteractionEnabled = false
     }
 
     public var currentPercent: Double {
         Double(AVAudioSession.sharedInstance().outputVolume) * 100.0
     }
 
+    public func attachToActiveWindowIfNeeded() {
+        guard (volumeView.window == nil || volumeView.window?.isKeyWindow == false),
+              let window = UIApplication.shared.connectedScenes
+                  .compactMap({ $0 as? UIWindowScene })
+                  .flatMap(\.windows)
+                  .first(where: \.isKeyWindow)
+        else { return }
+        if volumeView.window !== window {
+            volumeView.removeFromSuperview()
+            window.addSubview(volumeView)
+            volumeView.layoutIfNeeded()
+        }
+    }
+
     public func setSystemVolume(percent: Double) -> Bool {
         let target = Float(max(0.0, min(1.0, percent / 100.0)))
-        if (volumeView.window == nil || volumeView.window?.isKeyWindow == false),
-           let window = UIApplication.shared.connectedScenes
-               .compactMap({ $0 as? UIWindowScene })
-               .flatMap(\.windows)
-               .first(where: \.isKeyWindow)
-        {
-            if volumeView.window !== window {
-                volumeView.removeFromSuperview()
-                window.addSubview(volumeView)
-            }
-        }
+        attachToActiveWindowIfNeeded()
         if let slider = volumeView.subviews.compactMap({ $0 as? UISlider }).first {
             slider.setValue(target, animated: false)
             slider.sendActions(for: .valueChanged)
             return true
         }
         return false
+    }
+}
+#endif
+
+#if os(iOS) || os(tvOS)
+/// Single serialized `AVAudioSession` coordinator with monotonic epoch fencing (`[CD-P1-03]`).
+/// Guarantees that every `setCategory` / `setActive(true/false)` executes off the main thread in strict FIFO order
+/// and that a stale `deactivate(epoch:)` from an older playback session can NEVER tear down a newly started session.
+public final class FramaAudioSessionCoordinator: @unchecked Sendable {
+    public static let shared = FramaAudioSessionCoordinator()
+
+    private let queue = DispatchQueue(
+        label: "io.github.luissuarez.frama.audiosession",
+        qos: .userInitiated
+    )
+    private let stateLock = NSLock()
+    private var activeEpoch: UInt64 = 0
+    private var isActiveDesired: Bool = false
+
+    private init() {}
+
+    @discardableResult
+    public func activatePlaybackSession() -> UInt64 {
+        stateLock.lock()
+        activeEpoch &+= 1
+        let epoch = activeEpoch
+        isActiveDesired = true
+        stateLock.unlock()
+
+        queue.async { [weak self] in
+            guard let self, self.isCurrentActiveEpoch(epoch) else { return }
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .moviePlayback, policy: .longFormVideo)
+            try? session.setActive(true)
+        }
+        return epoch
+    }
+
+    public func ensureActiveForRendering() {
+        stateLock.lock()
+        let epoch = activeEpoch
+        let desired = isActiveDesired
+        stateLock.unlock()
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let stillValid = (epoch == self.activeEpoch) && (desired || self.isActiveDesired)
+            self.stateLock.unlock()
+            guard stillValid else { return }
+            try? AVAudioSession.sharedInstance().setActive(true)
+        }
+    }
+
+    public func reactivateIfCurrent(epoch: UInt64, completion: @escaping @Sendable () -> Void) {
+        queue.async { [weak self] in
+            guard let self, self.isCurrentActiveEpoch(epoch) else { return }
+            try? AVAudioSession.sharedInstance().setActive(true)
+            completion()
+        }
+    }
+
+    public func deactivatePlaybackSession(epoch: UInt64) {
+        stateLock.lock()
+        guard epoch == activeEpoch else {
+            stateLock.unlock()
+            return
+        }
+        isActiveDesired = false
+        stateLock.unlock()
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.stateLock.lock()
+            let shouldDeactivate = (epoch == self.activeEpoch) && !self.isActiveDesired
+            self.stateLock.unlock()
+            guard shouldDeactivate else { return }
+            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        }
+    }
+
+    private func isCurrentActiveEpoch(_ epoch: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return epoch == activeEpoch && isActiveDesired
     }
 }
 #endif

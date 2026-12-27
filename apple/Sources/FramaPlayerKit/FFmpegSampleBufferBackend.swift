@@ -14,7 +14,9 @@ import VideoToolbox
 /// Production iOS / iPadOS hardware playback backend:
 /// - **Compliance**: Dynamically links `FramaFFmpegDynamic.framework` (pure LGPL-2.1, ZERO GPL, ZERO LGPL-3.0,
 ///   ZERO third-party TLS/crypto libraries — all external HTTPS/auth/302 traffic flows over `http://127.0.0.1`
-///   via Rust Core `frama-proxy`, preserving `ITSAppUsesNonExemptEncryption = false`).
+///   via Rust Core `frama-proxy`. Note: static `EmbyCoreFFI` uses open-source `rustls`/`XChaCha20-Poly1305`,
+///   so App Store submission requires the one-time BIS/NSA EAR §742.15(b) TSU notification before declaring
+///   `ITSAppUsesNonExemptEncryption = false`; see `docs/specs/apple-native-spec.md`).
 /// - **Architecture (Decoupled Producer-Consumer)**:
 ///   1. Dedicated `demuxQueue` asynchronously prefetches container `AVPacket`s into a bounded memory queue
 ///      (up to 48 MiB / 12s ahead) to absorb high-bitrate 4K network/proxy jitter without stalling playback.
@@ -64,9 +66,10 @@ internal final class FFmpegSampleBufferBackend: NSObject {
     internal struct BitmapSubtitleEntry {
         let id: UInt64
         let startSec: Double
-        let endSec: Double
+        var endSec: Double
         let cgImage: CGImage
         let normalizedRect: CGRect
+        var isOpenEnded: Bool = false
     }
 
     // MARK: - Persistent Apple Rendering Primitives
@@ -122,8 +125,13 @@ internal final class FFmpegSampleBufferBackend: NSObject {
         qos: .userInteractive
     )
     private var uiTimer: Timer?
+    private var pausedTickSkipCounter: Int = 0
     private var activeSession: WorkerSession?
+    private let deinitLock = NSLock()
+    private nonisolated(unsafe) var activeSessionForDeinit: WorkerSession?
     private var sessionGeneration: UInt64 = 0
+    private var hasEnteredTerminalFailure: Bool = false
+    private var rendererObservers: [NSObjectProtocol] = []
 
     // MainActor embedded subtitle cue windows (populated by worker, queried at ~12.5Hz by timer)
     private var embeddedTextCues: [TextSubtitleCue] = []
@@ -145,6 +153,42 @@ internal final class FFmpegSampleBufferBackend: NSObject {
         self.synchronizer.delaysRateChangeUntilHasSufficientMediaData = false
         self.synchronizer.addRenderer(self.displayLayer)
         self.synchronizer.addRenderer(self.audioRenderer)
+
+        if !isHeadless {
+            let nc = NotificationCenter.default
+            let videoFailObs = nc.addObserver(
+                forName: .AVSampleBufferDisplayLayerFailedToDecode,
+                object: self.displayLayer,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.recoverForegroundRenderingIfNeeded(force: true)
+                }
+            }
+            let audioFlushObs = nc.addObserver(
+                forName: .AVSampleBufferAudioRendererWasFlushedAutomatically,
+                object: self.audioRenderer,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    // Audio renderer flush MUST recover even during background audio-only drama mode (`[C-P1-2]`)!
+                    self?.recoverForegroundRenderingIfNeeded(force: true, audioOnlyAllowed: true)
+                }
+            }
+            self.rendererObservers = [videoFailObs, audioFlushObs]
+        }
+    }
+
+    deinit {
+        deinitLock.lock()
+        let leakingSession = activeSessionForDeinit
+        activeSessionForDeinit = nil
+        deinitLock.unlock()
+        leakingSession?.cancel()
+        let nc = NotificationCenter.default
+        for obs in rendererObservers {
+            nc.removeObserver(obs)
+        }
     }
 
     internal nonisolated static func verifyLGPL21Compliance() -> (isClean: Bool, buildConfiguration: String) {
@@ -176,6 +220,7 @@ internal final class FFmpegSampleBufferBackend: NSObject {
         stopActiveSession(resetRenderers: true)
 
         sessionGeneration &+= 1
+        hasEnteredTerminalFailure = false
         let expectedGen = sessionGeneration
         durationSec = 0
         currentTimeSec = max(0, request.startPositionSec)
@@ -188,13 +233,13 @@ internal final class FFmpegSampleBufferBackend: NSObject {
         clearEmbeddedSubtitles()
         onStateChanged?(.loading)
 
-        // Reset renderers to start position before streaming packets
+        // Reset synchronizer & enqueue a serialized renderer flush barrier on `decodeQueue` so old
+        // session teardown and new session frame enqueue NEVER race on `displayLayer`/`audioRenderer` (`[C-P0-02]`).
         let startCM = CMTime(seconds: currentTimeSec, preferredTimescale: 90_000)
         synchronizer.setRate(0.0, time: startCM)
-        displayLayer.flushAndRemoveImage()
-        audioRenderer.flush()
         audioRenderer.isMuted = isMuted
         audioRenderer.volume = 1.0
+        enqueueRendererFlushBarrier(removeImage: true)
 
         let session = WorkerSession(
             generation: expectedGen,
@@ -213,6 +258,9 @@ internal final class FFmpegSampleBufferBackend: NSObject {
         )
         session.owner = self
         activeSession = session
+        deinitLock.lock()
+        activeSessionForDeinit = session
+        deinitLock.unlock()
         session.start()
         startUITimer()
     }
@@ -229,16 +277,24 @@ internal final class FFmpegSampleBufferBackend: NSObject {
         pipControllerForInvalidation?.invalidatePlaybackState()
     }
 
+    internal func _simulateRebufferingLockForTesting() {
+        activeSession?._simulateRebufferingLockForTesting()
+    }
+
+    internal var _isRebufferingLockedForTesting: Bool {
+        activeSession?._isRebufferingLockedForTesting ?? false
+    }
+
     internal func seek(to seconds: Double) {
         let upper = durationSec > 0 ? durationSec : max(0, seconds)
         let clamped = max(0, min(upper, seconds))
         currentTimeSec = clamped
         clearEmbeddedSubtitles()
         if !isHeadless {
+            // Single-owner renderer discipline (`[C-P0-02]`): MainActor only updates synchronizer clock;
+            // `decodeQueue` exclusively executes `displayLayer.flush()` / `audioRenderer.flush()` on seek reset!
             let cm = CMTime(seconds: clamped, preferredTimescale: 90_000)
             synchronizer.setRate(0.0, time: cm)
-            displayLayer.flush()
-            audioRenderer.flush()
         }
         activeSession?.requestSeek(to: clamped)
         pipControllerForInvalidation?.invalidatePlaybackState()
@@ -264,8 +320,18 @@ internal final class FFmpegSampleBufferBackend: NSObject {
     }
 
     internal func setAudioDelay(milliseconds: Int) {
-        audioDelaySec = Double(milliseconds) / 1000.0
-        activeSession?.setAudioDelay(audioDelaySec)
+        let nextDelay = Double(milliseconds) / 1000.0
+        let delta = abs(nextDelay - audioDelaySec)
+        audioDelaySec = nextDelay
+        activeSession?.setAudioDelay(nextDelay)
+        if delta > 0.005, activeSession != nil, currentTimeSec > 0.05 {
+            // Halt synchronizer on MainActor BEFORE decodeQueue flushes audioRenderer (`[R11-CD-P1-02]`)
+            if !isHeadless {
+                synchronizer.setRate(0.0, time: synchronizer.currentTime())
+            }
+            // Re-anchor audio pipeline so previously queued 1.6s PCM buffers immediately reflect the new offset (`[C-P2-01]`)
+            activeSession?.requestSeek(to: currentTimeSec)
+        }
     }
 
     internal func setSubtitleDelay(seconds: Double) {
@@ -274,24 +340,101 @@ internal final class FFmpegSampleBufferBackend: NSObject {
     }
 
     internal func setAudioOnlyBackgroundMode(_ enabled: Bool) {
+        // Guard against redundant transitions (e.g. pulling down Control Center / dismissing sheets
+        // triggers `.active` while already in video mode) — prevents spurious black-screen seeks (`[C-P1-01]`)!
+        guard isAudioOnlyBackground != enabled else { return }
         isAudioOnlyBackground = enabled
         activeSession?.setAudioOnly(enabled)
         if !enabled {
+            // Halt synchronizer on MainActor BEFORE decodeQueue flushes audioRenderer (`[R11-CD-P1-02]`)
+            if !isHeadless {
+                synchronizer.setRate(0.0, time: synchronizer.currentTime())
+            }
             // Re-sync display layer to current audio clock so video returns smoothly without black screen
             activeSession?.requestSeek(to: currentTimeSec)
         }
     }
 
+    /// Invoked on foreground resume or decoder/audio automatic flush notifications (`[C-P1-01, C-P1-2]`):
+    /// flushes & re-anchors when video lost its decode session OR audio renderer flushed (including background audio mode!).
+    internal func recoverForegroundRenderingIfNeeded(force: Bool = false, audioOnlyAllowed: Bool = false) {
+        guard !isHeadless, let session = activeSession else { return }
+        if isAudioOnlyBackground && !audioOnlyAllowed { return }
+        let needsVideoFlush = !isAudioOnlyBackground && (displayLayer.requiresFlushToResumeDecoding || displayLayer.status == .failed)
+        let needsAudioFlush = audioRenderer.status == .failed
+        guard force || needsVideoFlush || needsAudioFlush else { return }
+        // Halt synchronizer clock on MainActor BEFORE decodeQueue flushes audioRenderer to avoid
+        // `AVSampleBufferAudioRendererWasFlushedAutomatically` double-seek jitter (`[CD-08]`)!
+        synchronizer.setRate(0.0, time: synchronizer.currentTime())
+        session.requestSeek(to: currentTimeSec)
+    }
+
+    internal nonisolated func cancelForDeinit() {
+        // Cancel the active WorkerSession IMMEDIATELY on the calling thread AND strongly retain `self`
+        // across the one-shot MainActor shutdown Task so uiTimer/renderers NEVER escape deinit (`[C9-P1-02]`)!
+        deinitLock.lock()
+        let session = activeSessionForDeinit
+        activeSessionForDeinit = nil
+        deinitLock.unlock()
+        session?.cancel()
+        Task { @MainActor in
+            self.shutdown()
+        }
+    }
+
+    private struct UncheckedRendererFlushPair: @unchecked Sendable {
+        let layer: AVSampleBufferDisplayLayer
+        let audio: AVSampleBufferAudioRenderer
+    }
+
+    private func enqueueRendererFlushBarrier(removeImage: Bool) {
+        guard !isHeadless else { return }
+        let pair = UncheckedRendererFlushPair(layer: displayLayer, audio: audioRenderer)
+        decodeQueue.async {
+            if removeImage {
+                pair.layer.flushAndRemoveImage()
+            } else {
+                pair.layer.flush()
+            }
+            pair.audio.flush()
+        }
+    }
+
     internal func selectAudioTrack(_ trackID: Int) {
+        // Selecting the already-active audio track MUST be a no-op; freezing `synchronizer` without a
+        // subsequent demux seek would permanently freeze video playback (`[R11-CD-P1-02]`)!
+        guard trackID != selectedAudioTrackID else { return }
         selectedAudioTrackID = trackID
+        if !isHeadless && activeSession != nil {
+            // Freeze synchronizer rate on MainActor before decodeQueue flushes audioRenderer (`[CD-08]`)
+            synchronizer.setRate(0.0, time: synchronizer.currentTime())
+        }
         activeSession?.requestAudioTrackSwitch(trackID: trackID, resumeAtSec: currentTimeSec)
     }
 
     internal func selectEmbeddedSubtitleTrack(_ trackID: Int?) {
         let normalized = (trackID ?? 0) > 0 ? trackID : nil
+        guard normalized != selectedEmbeddedSubtitleTrackID else { return }
         selectedEmbeddedSubtitleTrackID = normalized
         clearEmbeddedSubtitles()
-        activeSession?.requestSubtitleTrackSwitch(trackID: normalized)
+        // Only enabling a new embedded subtitle track triggers a demux re-anchor + audioRenderer flush;
+        // freeze synchronizer on MainActor beforehand (`[R11-CD-P1-02]`).
+        if normalized != nil, !isHeadless, activeSession != nil {
+            synchronizer.setRate(0.0, time: synchronizer.currentTime())
+        }
+        activeSession?.requestSubtitleTrackSwitch(trackID: normalized, resumeAtSec: currentTimeSec)
+    }
+
+    /// Defense-in-depth clock recovery when the worker skips an audio/subtitle switch (e.g. invalid ID or
+    /// same underlying stream index) after MainActor pre-halted `synchronizer` (`[R11-CD-P1-02, R12-CD-P2-02]`).
+    fileprivate func recoverClockAfterNoOpTrackSwitch(generation: UInt64) {
+        guard generation == sessionGeneration, !hasEnteredTerminalFailure, !isHeadless else { return }
+        guard let session = activeSession else { return }
+        let snap = session.readClockSnapshot()
+        guard snap.isOpened, snap.synchronizerStarted, !snap.isSeeking, !snap.isRebuffering else { return }
+        if isPlayingDesired && synchronizer.rate == 0 {
+            synchronizer.setRate(Float(playbackSpeed), time: synchronizer.currentTime())
+        }
     }
 
     internal func shutdown() {
@@ -311,16 +454,19 @@ internal final class FFmpegSampleBufferBackend: NSObject {
 
     private func detachActiveSession(resetRenderers: Bool) -> WorkerSession? {
         sessionGeneration &+= 1
+        hasEnteredTerminalFailure = false
         uiTimer?.invalidate()
         uiTimer = nil
         let prior = activeSession
         activeSession = nil
+        deinitLock.lock()
+        activeSessionForDeinit = nil
+        deinitLock.unlock()
         prior?.cancel()
         clearEmbeddedSubtitles()
         if resetRenderers {
             synchronizer.setRate(0.0, time: .zero)
-            displayLayer.flushAndRemoveImage()
-            audioRenderer.flush()
+            enqueueRendererFlushBarrier(removeImage: true)
         }
         isPlayingDesired = false
         return prior
@@ -330,6 +476,7 @@ internal final class FFmpegSampleBufferBackend: NSObject {
 
     private func startUITimer() {
         uiTimer?.invalidate()
+        pausedTickSkipCounter = 0
         let timer = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.handleUITick()
@@ -343,6 +490,16 @@ internal final class FFmpegSampleBufferBackend: NSObject {
         guard let session = activeSession else { return }
         let snapshot = session.readClockSnapshot()
         guard snapshot.isOpened else { return }
+
+        // Throttle paused UI wakeups from 12.5Hz -> 2.5Hz to save battery when idle (`[C-P3-04]`)
+        if !isPlayingDesired && !snapshot.isSeeking {
+            pausedTickSkipCounter &+= 1
+            if pausedTickSkipCounter % 5 != 0 {
+                return
+            }
+        } else {
+            pausedTickSkipCounter = 0
+        }
 
         let syncTime = synchronizer.currentTime().seconds
         let resolvedNow: Double
@@ -367,6 +524,9 @@ internal final class FFmpegSampleBufferBackend: NSObject {
                 || (snapshot.maxEnqueuedSec > 0 && resolvedNow >= snapshot.maxEnqueuedSec - 0.15)
             if nearEnd && isPlayingDesired {
                 isPlayingDesired = false
+                // Synchronize WorkerSession.isPlaying == false WITHOUT emitting a trailing async `.paused`
+                // callback that would clobber `.ended` (`[CD-P1-01]`)!
+                session.setPlaying(false, speed: playbackSpeed, notifyState: false)
                 synchronizer.setRate(0.0, time: synchronizer.currentTime())
                 onStateChanged?(.ended)
                 onPlaybackEnded?()
@@ -406,6 +566,37 @@ internal final class FFmpegSampleBufferBackend: NSObject {
 
     fileprivate func receiveWorkerState(_ newState: FramaPlaybackState, generation: UInt64) {
         guard generation == sessionGeneration else { return }
+        // Once this generation enters `.failed`, ignore any trailing async `.buffering`/`.paused`/`.playing`
+        // emitted by the winding-down `decodeQueue` so the error recovery banner is NEVER overwritten (`[R11-CD-P1-03]`)!
+        if hasEnteredTerminalFailure {
+            if case .failed = newState {
+                return
+            }
+            return
+        }
+        // Defensive state-machine invariant (`[CD-01]`): keep `isPlayingDesired`, `WorkerSession.isPlaying`,
+        // and system PiP playback state strictly aligned WITHOUT letting a trailing async `.paused` callback
+        // overwrite `.failed` or `.ended`!
+        switch newState {
+        case .playing:
+            if !isPlayingDesired {
+                isPlayingDesired = true
+            }
+        case .paused, .ended, .idle, .failed:
+            if isPlayingDesired {
+                isPlayingDesired = false
+                activeSession?.setPlaying(false, speed: playbackSpeed, notifyState: false)
+            }
+            if case .failed = newState {
+                hasEnteredTerminalFailure = true
+                activeSession?.cancel()
+                if !isHeadless {
+                    synchronizer.setRate(0.0, time: synchronizer.currentTime())
+                }
+            }
+        case .loading, .buffering:
+            break
+        }
         onStateChanged?(newState)
         pipControllerForInvalidation?.invalidatePlaybackState()
     }
@@ -413,8 +604,12 @@ internal final class FFmpegSampleBufferBackend: NSObject {
     fileprivate func appendEmbeddedTextCue(_ cue: TextSubtitleCue, generation: UInt64) {
         guard generation == sessionGeneration, selectedEmbeddedSubtitleTrackID != nil else { return }
         embeddedTextCues.append(cue)
-        if embeddedTextCues.count > 96 {
-            embeddedTextCues.removeFirst(embeddedTextCues.count - 96)
+        if embeddedTextCues.count > 128 {
+            let cutoff = currentTimeSec - 0.5
+            embeddedTextCues.removeAll { $0.endSec < cutoff }
+            if embeddedTextCues.count > 128 {
+                embeddedTextCues.removeFirst(embeddedTextCues.count - 128)
+            }
         }
         refreshEmbeddedSubtitlesAt(currentTimeSec)
     }
@@ -424,9 +619,17 @@ internal final class FFmpegSampleBufferBackend: NSObject {
         endSec: Double,
         cgImage: CGImage,
         normalizedRect: CGRect,
+        isOpenEnded: Bool,
         generation: UInt64
     ) {
         guard generation == sessionGeneration, selectedEmbeddedSubtitleTrackID != nil else { return }
+        // Truncate any prior open-ended PGS bitmap cue when a new display set arrives.
+        for idx in embeddedBitmapCues.indices {
+            if embeddedBitmapCues[idx].isOpenEnded && embeddedBitmapCues[idx].startSec <= startSec {
+                embeddedBitmapCues[idx].endSec = max(embeddedBitmapCues[idx].startSec + 0.05, startSec)
+                embeddedBitmapCues[idx].isOpenEnded = false
+            }
+        }
         let id = nextBitmapCueID
         nextBitmapCueID &+= 1
         embeddedBitmapCues.append(
@@ -435,13 +638,33 @@ internal final class FFmpegSampleBufferBackend: NSObject {
                 startSec: startSec,
                 endSec: endSec,
                 cgImage: cgImage,
-                normalizedRect: normalizedRect
+                normalizedRect: normalizedRect,
+                isOpenEnded: isOpenEnded
             )
         )
-        if embeddedBitmapCues.count > 16 {
-            embeddedBitmapCues.removeFirst(embeddedBitmapCues.count - 16)
+        if embeddedBitmapCues.count > 32 {
+            let cutoff = currentTimeSec - 0.5
+            embeddedBitmapCues.removeAll { $0.endSec < cutoff }
+            if embeddedBitmapCues.count > 32 {
+                embeddedBitmapCues.removeFirst(embeddedBitmapCues.count - 32)
+            }
         }
         refreshEmbeddedSubtitlesAt(currentTimeSec)
+    }
+
+    fileprivate func clearOpenEndedEmbeddedBitmapCues(at clearSec: Double, generation: UInt64) {
+        guard generation == sessionGeneration, selectedEmbeddedSubtitleTrackID != nil else { return }
+        var changed = false
+        for idx in embeddedBitmapCues.indices {
+            if embeddedBitmapCues[idx].isOpenEnded && embeddedBitmapCues[idx].startSec <= clearSec {
+                embeddedBitmapCues[idx].endSec = max(embeddedBitmapCues[idx].startSec + 0.05, clearSec)
+                embeddedBitmapCues[idx].isOpenEnded = false
+                changed = true
+            }
+        }
+        if changed {
+            refreshEmbeddedSubtitlesAt(currentTimeSec)
+        }
     }
 
     private func refreshEmbeddedSubtitlesAt(_ sec: Double) {
@@ -602,6 +825,11 @@ private struct PacketRingBuffer {
         maxPtsSec = nil
     }
 
+    var peekPtsSec: Double? {
+        guard count > 0 else { return nil }
+        return storage[head]?.ptsSec
+    }
+
     var bufferedDurationSec: Double {
         guard let lo = minPtsSec, let hi = maxPtsSec, hi >= lo else { return 0 }
         return hi - lo
@@ -649,6 +877,7 @@ private final class WorkerSession: @unchecked Sendable {
         var droppedFrames: Int64 = 0
         var enqueuedVideoFrames: Int64 = 0
         var synchronizerStarted: Bool = false
+        var isRebuffering: Bool = false
         var reachedEOF: Bool = false
         var queuesDrained: Bool = false
     }
@@ -678,14 +907,22 @@ private final class WorkerSession: @unchecked Sendable {
     // Protected by `stateLock`
     private var cancelled = false
     private var isPlaying: Bool
+    private var isRebufferingLocked: Bool = false
     private var playbackSpeed: Double
     private var isMuted: Bool
     private var audioDelaySec: Double
     private var isAudioOnly: Bool
     private var pendingSeekSec: Double?
     private var pendingAudioTrackSwitch: (trackID: Int, resumeAtSec: Double)?
-    private var pendingSubtitleTrackSwitch: Int??
+    private var pendingSubtitleTrackSwitch: (trackID: Int?, resumeAtSec: Double)?
+    private var activeProbeTask: URLSessionDataTask?
+    private var activeProbeSemaphore: DispatchSemaphore?
     private var clock = ClockSnapshot()
+
+    private struct ImmutableStreamSnapshot {
+        let codecpar: UnsafeMutablePointer<AVCodecParameters>
+        let timeBase: AVRational
+    }
 
     // Protected by `queueCond`
     private var videoPackets = PacketRingBuffer()
@@ -702,13 +939,14 @@ private final class WorkerSession: @unchecked Sendable {
     private let interruptFlag: OpaquePointer?
     private let stopGroup = DispatchGroup()
 
-    // Immutable once opened on `demuxQueue` before launching `decodeQueue`
+    // Owned by `demuxQueue` after opening; `decodeQueue` NEVER touches `fmtCtx` or demux stream indices (`[C-P0-02]`)!
     private var fmtCtx: UnsafeMutablePointer<AVFormatContext>?
     private var videoStreamIndex: Int32 = -1
     private var audioStreamIndex: Int32 = -1
     private var subtitleStreamIndex: Int32 = -1
     private var audioStreamMap: [Int: Int32] = [:]
     private var subtitleStreamMap: [Int: Int32] = [:]
+    private var streamSnapshots: [Int32: ImmutableStreamSnapshot] = [:]
     private var baseStartSec: Double = 0.0
     private var videoWidth: Int = 0
     private var videoHeight: Int = 0
@@ -721,6 +959,10 @@ private final class WorkerSession: @unchecked Sendable {
     private var hasDolbyVisionP5orP8: Bool = false
 
     // Owned EXCLUSIVELY on `decodeQueue`
+    private var decodeAudioStreamIndex: Int32 = -1
+    private var decodeSubtitleStreamIndex: Int32 = -1
+    private var decodeAudioTimeBase = AVRational(num: 1, den: 1000)
+    private var decodeSubtitleTimeBase = AVRational(num: 1, den: 1000)
     private var decodeSerial: UInt64 = 1
     private var activeVideoMode: VideoDecodeMode = .libavcodecVideoToolbox
     private var videoFormatDesc: CMVideoFormatDescription?
@@ -728,7 +970,7 @@ private final class WorkerSession: @unchecked Sendable {
     private var videoDecCtx: UnsafeMutablePointer<AVCodecContext>?
     private var swsCtx: OpaquePointer?
     private var nv12PixelBufferPool: CVPixelBufferPool?
-    private var nv12PoolSize: (Int, Int) = (0, 0)
+    private var nv12PoolSize: (Int, Int, Bool) = (0, 0, false)
     private var p010PixelBufferPool: CVPixelBufferPool?
     private var p010PoolSize: (Int, Int) = (0, 0)
     private var bgraPixelBufferPool: CVPixelBufferPool?
@@ -744,6 +986,7 @@ private final class WorkerSession: @unchecked Sendable {
     private var passthroughFailures: Int = 0
     private var hasOutputAnyVideoFrameInMode: Bool = false
     private var reportedSoftwareFallbackLabel: Bool = false
+    private var consecutiveImplicitSoftFrames: Int = 0
     private var recentGOPPackets: [UnsafeMutablePointer<AVPacket>] = []
     private let maxGOPReplayPackets = 90
 
@@ -752,6 +995,9 @@ private final class WorkerSession: @unchecked Sendable {
     private let outAudioChannels: Int32 = 2
     private var audioDecCtx: UnsafeMutablePointer<AVCodecContext>?
     private var swrCtx: OpaquePointer?
+    private var swrInputSampleRate: Int32 = 0
+    private var swrInputSampleFormat: Int32 = -1
+    private var swrInputChannels: Int32 = 0
     private var audioFormatDesc: CMAudioFormatDescription?
     private var audioScratchBuffer: [UInt8] = []
     private var nextAudioPtsSec: Double = 0.0
@@ -810,8 +1056,12 @@ private final class WorkerSession: @unchecked Sendable {
     }
 
     func start() {
-        stopGroup.enter()
+        // Capture `stopGroup` strongly and pair `leave()` at the outermost closure scope so rapid session
+        // superseding NEVER deallocates an unbalanced DispatchGroup (`DISPATCH_CLIENT_CRASH` `[C-P0-2]`)!
+        let group = stopGroup
+        group.enter()
         demuxQueue.async { [weak self] in
+            defer { group.leave() }
             guard let self else { return }
             self.runDemuxAndCoordinate()
         }
@@ -820,7 +1070,14 @@ private final class WorkerSession: @unchecked Sendable {
     func cancel() {
         stateLock.lock()
         cancelled = true
+        let probeTask = activeProbeTask
+        let probeSem = activeProbeSemaphore
+        activeProbeTask = nil
+        activeProbeSemaphore = nil
         stateLock.unlock()
+
+        probeTask?.cancel()
+        probeSem?.signal()
         if let flag = interruptFlag {
             frama_ff_interrupt_abort(flag)
         }
@@ -840,15 +1097,34 @@ private final class WorkerSession: @unchecked Sendable {
     func readClockSnapshot() -> ClockSnapshot {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return clock
+        var snap = clock
+        snap.isRebuffering = isRebufferingLocked
+        return snap
     }
 
-    func setPlaying(_ playing: Bool, speed: Double) {
+    func _simulateRebufferingLockForTesting() {
+        stateLock.lock()
+        isRebufferingLocked = true
+        stateLock.unlock()
+    }
+
+    var _isRebufferingLockedForTesting: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return isRebufferingLocked
+    }
+
+    func setPlaying(_ playing: Bool, speed: Double, notifyState: Bool = true) {
         stateLock.lock()
         isPlaying = playing
         playbackSpeed = speed
         let opened = clock.isOpened
         let started = clock.synchronizerStarted
+        let rebuffering = isRebufferingLocked
+        let hasPendingReset = clock.isSeeking
+            || pendingSeekSec != nil
+            || pendingAudioTrackSwitch != nil
+            || pendingSubtitleTrackSwitch != nil
         stateLock.unlock()
 
         queueCond.lock()
@@ -856,11 +1132,26 @@ private final class WorkerSession: @unchecked Sendable {
         queueCond.unlock()
 
         guard opened, started, !isHeadless else { return }
+        // Do not force clock rate > 0 while decoder is actively rebuffering OR a seek/track-switch flush is pending (`[C-P1-1, R12-CD-P2-02]`)!
+        if playing && (rebuffering || hasPendingReset) { return }
+        guard notifyState else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.isCancelled() else { return }
+            guard let self else { return }
+            self.stateLock.lock()
+            let nowCancelled = self.cancelled
+            let livePlaying = self.isPlaying
+            let liveSpeed = self.playbackSpeed
+            let liveRebuf = self.isRebufferingLocked
+            let livePendingReset = self.clock.isSeeking
+                || self.pendingSeekSec != nil
+                || self.pendingAudioTrackSwitch != nil
+                || self.pendingSubtitleTrackSwitch != nil
+            self.stateLock.unlock()
+            guard !nowCancelled else { return }
+            if livePlaying && (liveRebuf || livePendingReset) { return }
             let now = self.synchronizer.currentTime()
-            self.synchronizer.setRate(playing ? Float(speed) : 0.0, time: now.isValid ? now : .zero)
-            self.owner?.receiveWorkerState(playing ? .playing : .paused, generation: self.generation)
+            self.synchronizer.setRate(livePlaying ? Float(liveSpeed) : 0.0, time: now.isValid ? now : .zero)
+            self.owner?.receiveWorkerState(livePlaying ? .playing : .paused, generation: self.generation)
         }
     }
 
@@ -923,9 +1214,9 @@ private final class WorkerSession: @unchecked Sendable {
         queueCond.unlock()
     }
 
-    func requestSubtitleTrackSwitch(trackID: Int?) {
+    func requestSubtitleTrackSwitch(trackID: Int?, resumeAtSec: Double) {
         stateLock.lock()
-        pendingSubtitleTrackSwitch = .some(trackID)
+        pendingSubtitleTrackSwitch = (trackID, max(0, resumeAtSec))
         stateLock.unlock()
         queueCond.lock()
         queueCond.broadcast()
@@ -954,13 +1245,12 @@ private final class WorkerSession: @unchecked Sendable {
                 decodeDoneGroup.wait()
             }
             cleanupAllResources()
-            stopGroup.leave()
         }
 
         if !isHeadless {
-            let audioSession = AVAudioSession.sharedInstance()
-            try? audioSession.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay])
-            try? audioSession.setActive(true)
+            // Route through the single serialized `FramaAudioSessionCoordinator` so rapid item switches
+            // can NEVER race a stale `setActive(false)` against a fresh playback session (`[CD-P1-03]`)!
+            FramaAudioSessionCoordinator.shared.ensureActiveForRendering()
         }
 
         let openResult = openInputAndInspectStreams()
@@ -1021,7 +1311,11 @@ private final class WorkerSession: @unchecked Sendable {
             // 2. Backpressure: pause reading only when prefetch queue hits byte OR duration cap
             queueCond.lock()
             while !isCancelled() && !hasPendingDemuxCommands() && isPrefetchFullLocked() {
-                queueCond.wait(until: Date(timeIntervalSinceNow: 0.05))
+                stateLock.lock()
+                let currentlyPlaying = isPlaying
+                stateLock.unlock()
+                let waitSec: TimeInterval = currentlyPlaying ? 0.05 : 0.25
+                queueCond.wait(until: Date(timeIntervalSinceNow: waitSec))
             }
             let activeSerial = currentSerial
             queueCond.unlock()
@@ -1062,9 +1356,13 @@ private final class WorkerSession: @unchecked Sendable {
                     break
                 }
                 let errMsg = formatFFmpegError(readRet)
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, !self.isCancelled() else { return }
-                    self.owner?.receiveWorkerState(.failed(FramaRedactor.redactText("播放中断：\(errMsg)")), generation: self.generation)
+                let failedGen = self.generation
+                let ownerRef = self.owner
+                // Terminate `decodeQueue` immediately so draining ring buffers NEVER emit a trailing `.buffering`
+                // state after this terminal read error (`[R11-CD-P1-03]`)!
+                cancel()
+                DispatchQueue.main.async {
+                    ownerRef?.receiveWorkerState(.failed(FramaRedactor.redactText("播放中断：\(errMsg)")), generation: failedGen)
                 }
                 break
             }
@@ -1220,7 +1518,7 @@ private final class WorkerSession: @unchecked Sendable {
             }()
 
             let audioReadyForFeed: Bool = {
-                guard audioStreamIndex >= 0 else { return false }
+                guard decodeAudioStreamIndex >= 0 else { return false }
                 if isHeadless {
                     return !synchronizerStarted || (lastEnqueuedAudioPtsSec - validNow) < 1.5
                 }
@@ -1249,8 +1547,13 @@ private final class WorkerSession: @unchecked Sendable {
 
             queueCond.lock()
             if pendingDecodeResetSerial == 0 && pendingDecodeAudioStreamIdx == nil && pendingDecodeSubtitleStreamIdx == nil {
+                // PTS-paced subtitle decoding (<= 4.0s lead) prevents 12s demux prefetch from flooding
+                // the bitmap cue buffer and evicting the currently displayed PGS/ASS subtitle.
                 if subtitlePackets.count > 0 {
-                    nextSub = subtitlePackets.pop()
+                    let subPts = subtitlePackets.peekPtsSec
+                    if subPts == nil || subPts! <= validNow + 4.0 {
+                        nextSub = subtitlePackets.pop()
+                    }
                 }
                 if videoReadyForFeed && videoPackets.count > 0 {
                     nextVideo = videoPackets.pop()
@@ -1273,8 +1576,10 @@ private final class WorkerSession: @unchecked Sendable {
                 if nextSub != nil || nextVideo != nil || nextAudio != nil {
                     queueCond.broadcast() // Wake demux producer immediately
                 } else if !isCancelled() && !demuxExited {
-                    // Sleep precisely until producer pushes packets OR short 12ms poll for renderer readiness
-                    queueCond.wait(until: Date(timeIntervalSinceNow: 0.012))
+                    // Back off to 250ms while paused & renderer buffers are saturated so the SoC can idle;
+                    // play/seek/track/cancel all call `queueCond.broadcast()` for 0ms instant wakeup.
+                    let idlePollSec: TimeInterval = (!desiredPlay && !videoReadyForFeed && !audioReadyForFeed) ? 0.25 : 0.012
+                    queueCond.wait(until: Date(timeIntervalSinceNow: idlePollSec))
                 }
             }
             queueCond.unlock()
@@ -1365,7 +1670,7 @@ private final class WorkerSession: @unchecked Sendable {
         speed: Double
     ) {
         let needVideo = (videoStreamIndex >= 0) && !skipVideo
-        let needAudio = (audioStreamIndex >= 0)
+        let needAudio = (decodeAudioStreamIndex >= 0) && (audioDecCtx != nil)
 
         let videoStarved = needVideo && queuedVideoCount == 0 && (lastEnqueuedVideoPtsSec - nowSec) < 0.06
         let audioStarved = needAudio && queuedAudioCount == 0 && (lastEnqueuedAudioPtsSec - nowSec) < 0.06
@@ -1377,9 +1682,13 @@ private final class WorkerSession: @unchecked Sendable {
                     underrunStartTime = nowWall
                 } else if (nowWall - underrunStartTime) >= 0.14 {
                     isRebufferingPaused = true
+                    stateLock.lock()
+                    isRebufferingLocked = true
+                    stateLock.unlock()
                     underrunStartTime = 0
+                    let expectedSerial = decodeSerial
                     DispatchQueue.main.async { [weak self] in
-                        guard let self, !self.isCancelled() else { return }
+                        guard let self, !self.isCancelled(), self.isLatestSerial(expectedSerial) else { return }
                         let cur = self.synchronizer.currentTime()
                         self.synchronizer.setRate(0.0, time: cur.isValid ? cur : .zero)
                         self.owner?.receiveWorkerState(.buffering, generation: self.generation)
@@ -1397,15 +1706,33 @@ private final class WorkerSession: @unchecked Sendable {
         }
     }
 
+    private func isLatestSerial(_ serial: UInt64) -> Bool {
+        queueCond.lock()
+        defer { queueCond.unlock() }
+        return serial == currentSerial
+    }
+
     private func resumeFromRebuffering(desiredPlay: Bool, speed: Double) {
         isRebufferingPaused = false
+        stateLock.lock()
+        isRebufferingLocked = false
+        stateLock.unlock()
         underrunStartTime = 0
         guard !isHeadless else { return }
+        let expectedSerial = decodeSerial
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.isCancelled() else { return }
+            guard let self else { return }
+            // Re-read authoritative `isPlaying` & `playbackSpeed` under lock on MainActor so a manual pause
+            // pressed during rebuffering is NEVER overwritten (`[C-P1-1]`)!
+            self.stateLock.lock()
+            let nowCancelled = self.cancelled
+            let livePlaying = self.isPlaying
+            let liveSpeed = self.playbackSpeed
+            self.stateLock.unlock()
+            guard !nowCancelled, self.isLatestSerial(expectedSerial) else { return }
             let cur = self.synchronizer.currentTime()
-            self.synchronizer.setRate(desiredPlay ? Float(speed) : 0.0, time: cur.isValid ? cur : .zero)
-            self.owner?.receiveWorkerState(desiredPlay ? .playing : .paused, generation: self.generation)
+            self.synchronizer.setRate(livePlaying ? Float(liveSpeed) : 0.0, time: cur.isValid ? cur : .zero)
+            self.owner?.receiveWorkerState(livePlaying ? .playing : .paused, generation: self.generation)
         }
     }
 
@@ -1553,9 +1880,30 @@ private final class WorkerSession: @unchecked Sendable {
         videoStreamIndex = bestVideoIdx
         audioStreamIndex = defaultAudioID.flatMap { audioStreamMap[$0] } ?? -1
         subtitleStreamIndex = defaultSubtitleID.flatMap { subtitleStreamMap[$0] } ?? -1
+        decodeAudioStreamIndex = audioStreamIndex
+        decodeSubtitleStreamIndex = subtitleStreamIndex
 
         guard videoStreamIndex >= 0 || audioStreamIndex >= 0 else {
             return .failure("该文件未包含可解码的音视频轨道")
+        }
+
+        // Snapshot immutable `AVCodecParameters` + `time_base` copies for every stream BEFORE launching
+        // `decodeQueue` so `decodeQueue` NEVER dereferences `fmtCtx->streams` concurrently (`[C-P0-02]`).
+        freeStreamSnapshots()
+        let totalStreamCount = Int(fmt.pointee.nb_streams)
+        for idx in 0..<totalStreamCount {
+            guard let s = streamsPtr[idx], let srcPar = s.pointee.codecpar,
+                  let copyPar = avcodec_parameters_alloc()
+            else { continue }
+            if avcodec_parameters_copy(copyPar, srcPar) >= 0 {
+                streamSnapshots[Int32(idx)] = ImmutableStreamSnapshot(
+                    codecpar: copyPar,
+                    timeBase: s.pointee.time_base
+                )
+            } else {
+                var p: UnsafeMutablePointer<AVCodecParameters>? = copyPar
+                avcodec_parameters_free(&p)
+            }
         }
 
         // Compute consistent non-negative container start anchor across format & active A/V streams
@@ -1638,14 +1986,51 @@ private final class WorkerSession: @unchecked Sendable {
         }
 
         var audioCodecLabel = ""
-        if audioStreamIndex >= 0, let aStream = streamsPtr[Int(audioStreamIndex)], let aPar = aStream.pointee.codecpar {
-            audioTimeBase = aStream.pointee.time_base
-            audioCodecLabel = codecShortName(aPar.pointee.codec_id)
-            _ = openAudioDecoder(forStreamIndex: audioStreamIndex)
+        if audioStreamIndex >= 0 {
+            if openAudioDecoder(forStreamIndex: audioStreamIndex),
+               let aStream = streamsPtr[Int(audioStreamIndex)],
+               let aPar = aStream.pointee.codecpar
+            {
+                audioTimeBase = aStream.pointee.time_base
+                decodeAudioTimeBase = audioTimeBase
+                audioCodecLabel = codecShortName(aPar.pointee.codec_id)
+            } else {
+                // Initial audio track failed to open (`[R13-CD-P1-1]`): try fallback tracks cleanly so video NEVER deadlocks!
+                var openedFallback = false
+                for candidateTrack in audioTracks {
+                    guard let candIdx = audioStreamMap[candidateTrack.mpvTrackID],
+                          candIdx != audioStreamIndex
+                    else { continue }
+                    if openAudioDecoder(forStreamIndex: candIdx),
+                       let candStream = streamsPtr[Int(candIdx)],
+                       let candPar = candStream.pointee.codecpar
+                    {
+                        audioStreamIndex = candIdx
+                        decodeAudioStreamIndex = candIdx
+                        defaultAudioID = candidateTrack.mpvTrackID
+                        audioTimeBase = candStream.pointee.time_base
+                        decodeAudioTimeBase = audioTimeBase
+                        audioCodecLabel = codecShortName(candPar.pointee.codec_id)
+                        openedFallback = true
+                        break
+                    }
+                }
+                if !openedFallback {
+                    FramaLog.warning(FramaLog.player, "iOS FFmpeg: no decodable audio track available; degrading gracefully to video-only playback")
+                    audioStreamIndex = -1
+                    decodeAudioStreamIndex = -1
+                    defaultAudioID = nil
+                    audioCodecLabel = ""
+                    if videoStreamIndex < 0 {
+                        return .failure("暂不支持该文件的音频编码格式")
+                    }
+                }
+            }
         }
 
         if subtitleStreamIndex >= 0, let sStream = streamsPtr[Int(subtitleStreamIndex)] {
             subtitleTimeBase = sStream.pointee.time_base
+            decodeSubtitleTimeBase = subtitleTimeBase
             _ = openSubtitleDecoder(forStreamIndex: subtitleStreamIndex)
         }
 
@@ -1782,27 +2167,27 @@ private final class WorkerSession: @unchecked Sendable {
             profile: par.pointee.profile,
             fieldOrder: par.pointee.field_order
         )
-        if vtEligible && openLibavcodecVideoDecoder(for: stream, enableVideoToolbox: true) {
+        if vtEligible && openLibavcodecVideoDecoder(forStreamIndex: videoStreamIndex, enableVideoToolbox: true) {
             return true
         }
 
         // 3. Universal multi-core CPU fallback (H.264 High10, 4:0:0 Gray/Monochrome, VC-1, MPEG-2, interlaced, etc.)
-        return openLibavcodecVideoDecoder(for: stream, enableVideoToolbox: false)
+        return openLibavcodecVideoDecoder(forStreamIndex: videoStreamIndex, enableVideoToolbox: false)
     }
 
-    private func openLibavcodecVideoDecoder(for stream: UnsafeMutablePointer<AVStream>, enableVideoToolbox: Bool) -> Bool {
+    private func openLibavcodecVideoDecoder(forStreamIndex streamIdx: Int32, enableVideoToolbox: Bool) -> Bool {
         if let old = videoDecCtx {
             var ptr: UnsafeMutablePointer<AVCodecContext>? = old
             avcodec_free_context(&ptr)
             videoDecCtx = nil
         }
-        guard let par = stream.pointee.codecpar,
-              let codec = avcodec_find_decoder(par.pointee.codec_id),
+        guard let snap = streamSnapshots[streamIdx],
+              let codec = avcodec_find_decoder(snap.codecpar.pointee.codec_id),
               let ctx = avcodec_alloc_context3(codec)
         else {
             return false
         }
-        if avcodec_parameters_to_context(ctx, par) < 0 {
+        if avcodec_parameters_to_context(ctx, snap.codecpar) < 0 {
             var ptr: UnsafeMutablePointer<AVCodecContext>? = ctx
             avcodec_free_context(&ptr)
             return false
@@ -1826,7 +2211,7 @@ private final class WorkerSession: @unchecked Sendable {
             var ptr: UnsafeMutablePointer<AVCodecContext>? = ctx
             avcodec_free_context(&ptr)
             if usingVT {
-                return openLibavcodecVideoDecoder(for: stream, enableVideoToolbox: false)
+                return openLibavcodecVideoDecoder(forStreamIndex: streamIdx, enableVideoToolbox: false)
             }
             return false
         }
@@ -1842,9 +2227,7 @@ private final class WorkerSession: @unchecked Sendable {
     /// Runtime circuit breaker: seamlessly downgrades from compressed DV passthrough -> VideoToolbox -> CPU
     /// and replays cached GOP packets from the last keyframe so the user never sees a permanent black screen!
     private func fallbackVideoDecoderAtRuntime(decodedFrame: UnsafeMutablePointer<AVFrame>) {
-        guard let fmt = fmtCtx, videoStreamIndex >= 0,
-              let stream = fmt.pointee.streams?[Int(videoStreamIndex)]
-        else { return }
+        guard videoStreamIndex >= 0, streamSnapshots[videoStreamIndex] != nil else { return }
 
         let nextTryVT: Bool
         switch activeVideoMode {
@@ -1858,7 +2241,7 @@ private final class WorkerSession: @unchecked Sendable {
 
         videoFormatDesc = nil
         displayLayer.flush()
-        guard openLibavcodecVideoDecoder(for: stream, enableVideoToolbox: nextTryVT) else {
+        guard openLibavcodecVideoDecoder(forStreamIndex: videoStreamIndex, enableVideoToolbox: nextTryVT) else {
             return
         }
         let updatedLabel = (activeVideoMode == .libavcodecVideoToolbox)
@@ -1869,9 +2252,15 @@ private final class WorkerSession: @unchecked Sendable {
             self.owner?.receiveWorkerHardwareDecoderChanged(updatedLabel, generation: self.generation)
         }
 
-        // Replay buffered packets from the most recent keyframe so video resumes immediately
+        // Replay buffered packets from the most recent keyframe so video resumes immediately;
+        // if GOP cache was already cleared after implicit soft frames, await the next keyframe
+        // to avoid feeding unreferenced P/B frames into the fresh software decoder (`[R11-CD-P2-04]`)!
         guard let vCtx = videoDecCtx else { return }
         let replayList = recentGOPPackets
+        if replayList.isEmpty {
+            awaitingKeyframeAfterReset = true
+            return
+        }
         for pkt in replayList {
             if avcodec_send_packet(vCtx, pkt) >= 0 {
                 drainDecodedVideoFrames(from: vCtx, streamTimeBase: videoTimeBase, frame: decodedFrame)
@@ -1984,17 +2373,85 @@ private final class WorkerSession: @unchecked Sendable {
 
     // MARK: - Audio & Subtitle Decoder Setup
 
+    private func rebuildAudioResamplerIfNeeded(
+        sampleRate: Int32,
+        sampleFormat: Int32,
+        channelLayout: UnsafePointer<AVChannelLayout>?,
+        nbChannels: Int32
+    ) -> Bool {
+        let effectiveRate = sampleRate > 0 ? sampleRate : outAudioSampleRate
+        let effectiveChannels = max(1, nbChannels)
+        guard sampleFormat >= 0 else { return false }
+        if swrCtx != nil,
+           swrInputSampleRate == effectiveRate,
+           swrInputSampleFormat == sampleFormat,
+           swrInputChannels == effectiveChannels
+        {
+            return true
+        }
+
+        if let existing = swrCtx {
+            var ptr: OpaquePointer? = existing
+            swr_free(&ptr)
+            swrCtx = nil
+        }
+        swrInputSampleRate = 0
+        swrInputSampleFormat = -1
+        swrInputChannels = 0
+
+        var outLayout = AVChannelLayout()
+        av_channel_layout_default(&outLayout, outAudioChannels)
+        defer { av_channel_layout_uninit(&outLayout) }
+
+        var inLayout = AVChannelLayout()
+        if let srcLayout = channelLayout, srcLayout.pointee.nb_channels > 0 {
+            av_channel_layout_copy(&inLayout, srcLayout)
+        } else {
+            av_channel_layout_default(&inLayout, effectiveChannels)
+        }
+        defer { av_channel_layout_uninit(&inLayout) }
+
+        var newSwr: OpaquePointer?
+        let rc = swr_alloc_set_opts2(
+            &newSwr,
+            &outLayout,
+            AV_SAMPLE_FMT_FLT,
+            outAudioSampleRate,
+            &inLayout,
+            AVSampleFormat(rawValue: sampleFormat),
+            effectiveRate,
+            0,
+            nil
+        )
+        guard rc >= 0, let initialized = newSwr else {
+            if let leaked = newSwr {
+                var ptr: OpaquePointer? = leaked
+                swr_free(&ptr)
+            }
+            return false
+        }
+        if swr_init(initialized) < 0 {
+            var ptr: OpaquePointer? = initialized
+            swr_free(&ptr)
+            return false
+        }
+
+        swrCtx = initialized
+        swrInputSampleRate = effectiveRate
+        swrInputSampleFormat = sampleFormat
+        swrInputChannels = effectiveChannels
+        return true
+    }
+
     private func openAudioDecoder(forStreamIndex streamIdx: Int32) -> Bool {
         closeAudioDecoder()
-        guard let fmt = fmtCtx, streamIdx >= 0, Int(streamIdx) < Int(fmt.pointee.nb_streams),
-              let stream = fmt.pointee.streams?[Int(streamIdx)],
-              let par = stream.pointee.codecpar,
-              let codec = avcodec_find_decoder(par.pointee.codec_id),
+        guard let snap = streamSnapshots[streamIdx],
+              let codec = avcodec_find_decoder(snap.codecpar.pointee.codec_id),
               let ctx = avcodec_alloc_context3(codec)
         else {
             return false
         }
-        if avcodec_parameters_to_context(ctx, par) < 0 {
+        if avcodec_parameters_to_context(ctx, snap.codecpar) < 0 {
             var ptr: UnsafeMutablePointer<AVCodecContext>? = ctx
             avcodec_free_context(&ptr)
             return false
@@ -2004,14 +2461,6 @@ private final class WorkerSession: @unchecked Sendable {
             avcodec_free_context(&ptr)
             return false
         }
-        guard let swr = frama_ff_swr_create_float32(ctx, outAudioSampleRate, outAudioChannels) else {
-            var ptr: UnsafeMutablePointer<AVCodecContext>? = ctx
-            avcodec_free_context(&ptr)
-            return false
-        }
-        audioDecCtx = ctx
-        swrCtx = swr
-        hasValidAudioPts = false
 
         var asbd = AudioStreamBasicDescription(
             mSampleRate: Float64(outAudioSampleRate),
@@ -2035,8 +2484,29 @@ private final class WorkerSession: @unchecked Sendable {
             extensions: nil,
             formatDescriptionOut: &desc
         )
-        if status == noErr {
-            audioFormatDesc = desc
+        guard status == noErr, let validDesc = desc else {
+            var ptr: UnsafeMutablePointer<AVCodecContext>? = ctx
+            avcodec_free_context(&ptr)
+            return false
+        }
+
+        audioDecCtx = ctx
+        audioFormatDesc = validDesc
+        hasValidAudioPts = false
+
+        // Pre-warm resampler when container/codec already knows format; otherwise defer until first decoded `AVFrame`
+        // so streams with initial `AV_SAMPLE_FMT_NONE` (common in MKV/MPEG-TS/TrueHD/HE-AAC) never fail prematurely (`[R13-CD-P1-1]`)!
+        if ctx.pointee.sample_fmt.rawValue >= 0 && ctx.pointee.sample_rate > 0 {
+            var layoutCopy = ctx.pointee.ch_layout
+            let chCount = layoutCopy.nb_channels > 0 ? layoutCopy.nb_channels : outAudioChannels
+            _ = withUnsafePointer(to: &layoutCopy) { layoutPtr in
+                rebuildAudioResamplerIfNeeded(
+                    sampleRate: ctx.pointee.sample_rate,
+                    sampleFormat: ctx.pointee.sample_fmt.rawValue,
+                    channelLayout: layoutPtr,
+                    nbChannels: chCount
+                )
+            }
         }
         return true
     }
@@ -2047,6 +2517,9 @@ private final class WorkerSession: @unchecked Sendable {
             swr_free(&ptr)
             swrCtx = nil
         }
+        swrInputSampleRate = 0
+        swrInputSampleFormat = -1
+        swrInputChannels = 0
         if let ctx = audioDecCtx {
             var ptr: UnsafeMutablePointer<AVCodecContext>? = ctx
             avcodec_free_context(&ptr)
@@ -2057,15 +2530,13 @@ private final class WorkerSession: @unchecked Sendable {
 
     private func openSubtitleDecoder(forStreamIndex streamIdx: Int32) -> Bool {
         closeSubtitleDecoder()
-        guard let fmt = fmtCtx, streamIdx >= 0, Int(streamIdx) < Int(fmt.pointee.nb_streams),
-              let stream = fmt.pointee.streams?[Int(streamIdx)],
-              let par = stream.pointee.codecpar,
-              let codec = avcodec_find_decoder(par.pointee.codec_id),
+        guard let snap = streamSnapshots[streamIdx],
+              let codec = avcodec_find_decoder(snap.codecpar.pointee.codec_id),
               let ctx = avcodec_alloc_context3(codec)
         else {
             return false
         }
-        if avcodec_parameters_to_context(ctx, par) < 0 {
+        if avcodec_parameters_to_context(ctx, snap.codecpar) < 0 {
             var ptr: UnsafeMutablePointer<AVCodecContext>? = ctx
             avcodec_free_context(&ptr)
             return false
@@ -2143,7 +2614,11 @@ private final class WorkerSession: @unchecked Sendable {
             }
             hasOutputAnyVideoFrameInMode = true
             clearGOPReplayCache()
-            recordEnqueuedTimestamp(max(0, ptsSec), isVideo: true)
+            // Do NOT count `DoNotDisplay` pre-roll frames before `seekDisplayFloorSec` toward
+            // `initialEnqueuedVideoFrames` or clock start (`[CD-04]`)!
+            if ptsSec >= seekDisplayFloorSec - 0.025 {
+                recordEnqueuedTimestamp(max(0, ptsSec), isVideo: true)
+            }
             return
         }
 
@@ -2161,6 +2636,13 @@ private final class WorkerSession: @unchecked Sendable {
         }
 
         let produced = drainDecodedVideoFrames(from: vCtx, streamTimeBase: videoTimeBase, frame: decodedFrame)
+        if activeVideoMode == .libavcodecVideoToolbox && consecutiveImplicitSoftFrames >= 3 {
+            // VideoToolbox silently fell back to single-threaded CPU frames (e.g. missing container pixFmt);
+            // upgrade immediately to multi-core `thread_count = 0` software decoder (`[CD-04]`)!
+            consecutiveImplicitSoftFrames = 0
+            fallbackVideoDecoderAtRuntime(decodedFrame: decodedFrame)
+            return
+        }
         if produced > 0 {
             hasOutputAnyVideoFrameInMode = true
             packetsFedWithoutVideoOutput = 0
@@ -2234,11 +2716,18 @@ private final class WorkerSession: @unchecked Sendable {
             }
 
             if let pixelBuffer = extractCVPixelBuffer(from: frame) {
-                if activeVideoMode == .libavcodecVideoToolbox && !reportedSoftwareFallbackLabel && frama_ff_frame_get_cvpixelbuffer(frame) == nil {
-                    reportedSoftwareFallbackLabel = true
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self, !self.isCancelled() else { return }
-                        self.owner?.receiveWorkerHardwareDecoderChanged("FFmpeg Software Fallback", generation: self.generation)
+                if activeVideoMode == .libavcodecVideoToolbox {
+                    if frama_ff_frame_get_cvpixelbuffer(frame) == nil {
+                        consecutiveImplicitSoftFrames += 1
+                        if !reportedSoftwareFallbackLabel {
+                            reportedSoftwareFallbackLabel = true
+                            DispatchQueue.main.async { [weak self] in
+                                guard let self, !self.isCancelled() else { return }
+                                self.owner?.receiveWorkerHardwareDecoderChanged("FFmpeg Multi-Core CPU", generation: self.generation)
+                            }
+                        }
+                    } else {
+                        consecutiveImplicitSoftFrames = 0
                     }
                 }
                 attachColorAndHDRMetadata(to: pixelBuffer, frame: frame)
@@ -2457,7 +2946,7 @@ private final class WorkerSession: @unchecked Sendable {
 
     private func acquireNV12Buffer(width: Int, height: Int, fullRange: Bool) -> CVPixelBuffer? {
         let fmt = fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        if nv12PixelBufferPool == nil || nv12PoolSize != (width, height) {
+        if nv12PixelBufferPool == nil || nv12PoolSize != (width, height, fullRange) {
             let attrs: [String: Any] = [
                 kCVPixelBufferPixelFormatTypeKey as String: Int(fmt),
                 kCVPixelBufferWidthKey as String: width,
@@ -2467,7 +2956,7 @@ private final class WorkerSession: @unchecked Sendable {
             var pool: CVPixelBufferPool?
             if CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attrs as CFDictionary, &pool) == kCVReturnSuccess {
                 nv12PixelBufferPool = pool
-                nv12PoolSize = (width, height)
+                nv12PoolSize = (width, height, fullRange)
             }
         }
         guard let pool = nv12PixelBufferPool else { return nil }
@@ -2635,7 +3124,7 @@ private final class WorkerSession: @unchecked Sendable {
     private func processAudioPacket(_ pkt: UnsafeMutablePointer<AVPacket>, decodedFrame: UnsafeMutablePointer<AVFrame>) {
         guard let aCtx = audioDecCtx else { return }
         if avcodec_send_packet(aCtx, pkt) >= 0 {
-            drainDecodedAudioFrames(from: aCtx, streamTimeBase: audioTimeBase, frame: decodedFrame)
+            drainDecodedAudioFrames(from: aCtx, streamTimeBase: decodeAudioTimeBase, frame: decodedFrame)
         }
     }
 
@@ -2644,13 +3133,27 @@ private final class WorkerSession: @unchecked Sendable {
         streamTimeBase tb: AVRational,
         frame: UnsafeMutablePointer<AVFrame>
     ) {
-        guard let swr = swrCtx, let audioDesc = audioFormatDesc else { return }
+        guard let audioDesc = audioFormatDesc else { return }
         let nopts = frama_ff_nopts_value()
 
         while avcodec_receive_frame(aCtx, frame) == 0 {
             defer { av_frame_unref(frame) }
 
-            let inRate = max(1, Int64(frame.pointee.sample_rate > 0 ? frame.pointee.sample_rate : aCtx.pointee.sample_rate))
+            let frameRate = frame.pointee.sample_rate > 0 ? frame.pointee.sample_rate : aCtx.pointee.sample_rate
+            let frameFmt = frame.pointee.format >= 0 ? frame.pointee.format : aCtx.pointee.sample_fmt.rawValue
+            var frameLayout = frame.pointee.ch_layout.nb_channels > 0 ? frame.pointee.ch_layout : aCtx.pointee.ch_layout
+            let frameCh = frameLayout.nb_channels > 0 ? frameLayout.nb_channels : outAudioChannels
+            let resamplerReady = withUnsafePointer(to: &frameLayout) { layoutPtr in
+                rebuildAudioResamplerIfNeeded(
+                    sampleRate: frameRate,
+                    sampleFormat: frameFmt,
+                    channelLayout: layoutPtr,
+                    nbChannels: frameCh
+                )
+            }
+            guard resamplerReady, let swr = swrCtx else { continue }
+
+            let inRate = max(1, Int64(frameRate))
             let maxOutSamples = Int32(av_rescale_rnd(
                 swr_get_delay(swr, inRate) + Int64(frame.pointee.nb_samples),
                 Int64(outAudioSampleRate),
@@ -2714,7 +3217,8 @@ private final class WorkerSession: @unchecked Sendable {
                 formatDescription: audioDesc,
                 ptsSec: presentationSec
             )
-            recordEnqueuedTimestamp(framePtsSec, isVideo: false)
+            // Track backpressure watermark using actual enqueued presentation timestamp so negative delays never underrun (`[C-P2-01]`)!
+            recordEnqueuedTimestamp(presentationSec, isVideo: false)
         }
     }
 
@@ -2775,7 +3279,7 @@ private final class WorkerSession: @unchecked Sendable {
         defer { frama_ff_free_subtitle_result(&subRes) }
         guard ret >= 0, subRes.got_sub != 0 else { return }
 
-        let tb = subtitleTimeBase
+        let tb = decodeSubtitleTimeBase
         let nopts = frama_ff_nopts_value()
         let rawPts = pkt.pointee.pts != nopts ? pkt.pointee.pts : pkt.pointee.dts
         guard rawPts != nopts, tb.den > 0 else { return }
@@ -2786,6 +3290,7 @@ private final class WorkerSession: @unchecked Sendable {
             : 4.0
 
         let startSec = max(0, basePtsSec + subRes.start_offset_sec)
+        let hasExplicitEnd = subRes.end_offset_sec > subRes.start_offset_sec + 0.05 || pkt.pointee.duration > 0
         let endSec: Double = {
             if subRes.end_offset_sec > subRes.start_offset_sec + 0.05 {
                 return basePtsSec + subRes.end_offset_sec
@@ -2820,17 +3325,28 @@ private final class WorkerSession: @unchecked Sendable {
                 width: max(0.01, min(1, Double(w) / cw)),
                 height: max(0.01, min(1, Double(h) / ch))
             )
+            // Blu-ray PGS display sets often omit container duration and rely on a subsequent empty
+            // clear-frame (`num_rects == 0`) to erase them. Mark open-ended with a 15s safety ceiling.
+            let bitmapEndSec = hasExplicitEnd ? endSec : (startSec + 15.0)
+            let bitmapOpenEnded = !hasExplicitEnd
             if let cgImg = Self.makeCGImageFromRGBA(rgbaCopy, width: w, height: h) {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !self.isCancelled() else { return }
                     self.owner?.appendEmbeddedBitmapCue(
                         startSec: startSec,
-                        endSec: endSec,
+                        endSec: bitmapEndSec,
                         cgImage: cgImg,
                         normalizedRect: normRect,
+                        isOpenEnded: bitmapOpenEnded,
                         generation: self.generation
                     )
                 }
+            }
+        } else {
+            // `got_sub != 0 && text_utf8 == nil && is_bitmap == 0`: Blu-ray PGS empty clear display set (`num_rects == 0`).
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.isCancelled() else { return }
+                self.owner?.clearOpenEndedEmbeddedBitmapCues(at: startSec, generation: self.generation)
             }
         }
     }
@@ -2854,7 +3370,8 @@ private final class WorkerSession: @unchecked Sendable {
         stateLock.unlock()
 
         if let subChoice = subSwitch {
-            let newSubIdx: Int32 = subChoice.flatMap { subtitleStreamMap[$0] } ?? -1
+            let newSubIdx: Int32 = subChoice.trackID.flatMap { subtitleStreamMap[$0] } ?? -1
+            let changed = (newSubIdx != subtitleStreamIndex)
             subtitleStreamIndex = newSubIdx
             if let fmt = fmtCtx, newSubIdx >= 0, let s = fmt.pointee.streams?[Int(newSubIdx)] {
                 subtitleTimeBase = s.pointee.time_base
@@ -2864,10 +3381,21 @@ private final class WorkerSession: @unchecked Sendable {
             pendingDecodeSubtitleStreamIdx = .some(newSubIdx >= 0 ? newSubIdx : nil)
             queueCond.broadcast()
             queueCond.unlock()
+            // Re-anchor demuxer immediately when enabling a new embedded subtitle stream so the user
+            // doesn't wait up to 12s for prefetched packets to drain (`[C-P1-1]`)!
+            if changed && newSubIdx >= 0 && seekReq == nil && audioSwitch == nil {
+                performDemuxSeekLocked(to: subChoice.resumeAtSec, flushDecodeSide: true)
+                return
+            } else if subChoice.trackID != nil && seekReq == nil && audioSwitch == nil {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.isCancelled() else { return }
+                    self.owner?.recoverClockAfterNoOpTrackSwitch(generation: self.generation)
+                }
+            }
         }
 
-        if let audioChoice = audioSwitch, let targetIdx = audioStreamMap[audioChoice.trackID] {
-            if targetIdx != audioStreamIndex {
+        if let audioChoice = audioSwitch {
+            if let targetIdx = audioStreamMap[audioChoice.trackID], targetIdx != audioStreamIndex {
                 audioStreamIndex = targetIdx
                 if let fmt = fmtCtx, let s = fmt.pointee.streams?[Int(targetIdx)] {
                     audioTimeBase = s.pointee.time_base
@@ -2877,6 +3405,12 @@ private final class WorkerSession: @unchecked Sendable {
                 queueCond.unlock()
                 performDemuxSeekLocked(to: audioChoice.resumeAtSec, flushDecodeSide: true)
                 return
+            } else if seekReq == nil {
+                // Invalid track ID or already on `targetIdx`: restore synchronizer rate if MainActor pre-froze it (`[R11-CD-P1-02]`)!
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.isCancelled() else { return }
+                    self.owner?.recoverClockAfterNoOpTrackSwitch(generation: self.generation)
+                }
             }
         }
 
@@ -2902,8 +3436,14 @@ private final class WorkerSession: @unchecked Sendable {
             pendingDecodeResetSerial = currentSerial
             pendingDecodeResetFloorSec = clamped
         } else {
+            // Decode queue has not started yet on initial non-zero resume (`startPositionSec > 0.25s`):
+            // synchronize `decodeSerial = currentSerial` so packets are NEVER silently dropped as stale (`[C9-P0-01]`)!
+            decodeSerial = currentSerial
             seekDisplayFloorSec = clamped
             initialPlaybackAnchorSec = clamped
+            awaitingKeyframeAfterReset = true
+            lastEnqueuedVideoPtsSec = clamped
+            lastEnqueuedAudioPtsSec = clamped
         }
         queueCond.broadcast()
         queueCond.unlock()
@@ -2934,14 +3474,38 @@ private final class WorkerSession: @unchecked Sendable {
 
         if let subChoice = newSubIdx {
             if let sIdx = subChoice {
+                decodeSubtitleStreamIndex = sIdx
+                if let snap = streamSnapshots[sIdx] {
+                    decodeSubtitleTimeBase = snap.timeBase
+                }
                 _ = openSubtitleDecoder(forStreamIndex: sIdx)
             } else {
+                decodeSubtitleStreamIndex = -1
                 closeSubtitleDecoder()
             }
         }
 
         if let aIdx = newAudioIdx {
-            _ = openAudioDecoder(forStreamIndex: aIdx)
+            let previousAudioIdx = decodeAudioStreamIndex
+            if openAudioDecoder(forStreamIndex: aIdx) {
+                decodeAudioStreamIndex = aIdx
+                if let snap = streamSnapshots[aIdx] {
+                    decodeAudioTimeBase = snap.timeBase
+                }
+            } else {
+                // Never leave `decodeAudioStreamIndex >= 0` with `audioDecCtx == nil`, which would deadlock
+                // synchronizer startup & rebuffer recovery (`[R13-CD-P1-1]`). Fall back to prior track or video-only!
+                FramaLog.warning(FramaLog.player, "iOS FFmpeg: failed to open audio stream \(aIdx); restoring previous track or video-only")
+                if previousAudioIdx >= 0 && previousAudioIdx != aIdx && openAudioDecoder(forStreamIndex: previousAudioIdx) {
+                    decodeAudioStreamIndex = previousAudioIdx
+                    if let snap = streamSnapshots[previousAudioIdx] {
+                        decodeAudioTimeBase = snap.timeBase
+                    }
+                } else {
+                    decodeAudioStreamIndex = -1
+                    closeAudioDecoder()
+                }
+            }
         }
 
         if resetSerial != 0 {
@@ -2956,6 +3520,11 @@ private final class WorkerSession: @unchecked Sendable {
             lastEnqueuedAudioPtsSec = resetFloor
             synchronizerStarted = false
             isRebufferingPaused = false
+            // Always clear `isRebufferingLocked` on seek / audio-track reset so a subsequent
+            // pause -> play NEVER deadlocks waiting for a rebuffer recovery that already elapsed (`[C8-P1-1]`)!
+            stateLock.lock()
+            isRebufferingLocked = false
+            stateLock.unlock()
             underrunStartTime = 0
             initialEnqueuedVideoFrames = 0
             initialEnqueuedAudioFrames = 0
@@ -2975,10 +3544,12 @@ private final class WorkerSession: @unchecked Sendable {
             }
             if !isHeadless {
                 let cm = CMTime(seconds: resetFloor, preferredTimescale: 90_000)
+                let expectedSerial = resetSerial
                 displayLayer.flush()
                 audioRenderer.flush()
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, !self.isCancelled() else { return }
+                    // Reject stale seek clock anchors superseded by a newer rapid scrub (`[C-P1-1]`)!
+                    guard let self, !self.isCancelled(), self.isLatestSerial(expectedSerial) else { return }
                     self.synchronizer.setRate(0.0, time: cm)
                 }
             }
@@ -3025,12 +3596,10 @@ private final class WorkerSession: @unchecked Sendable {
         guard !synchronizerStarted else { return }
         stateLock.lock()
         let skipVideo = isAudioOnly
-        let shouldPlay = isPlaying
-        let speed = playbackSpeed
         stateLock.unlock()
 
         let needVideo = (videoStreamIndex >= 0) && !skipVideo
-        let needAudio = (audioStreamIndex >= 0)
+        let needAudio = (decodeAudioStreamIndex >= 0) && (audioDecCtx != nil)
 
         let videoEnqueuedLead = max(0, lastEnqueuedVideoPtsSec - (firstPlayableVideoPtsSec ?? initialPlaybackAnchorSec))
         let audioEnqueuedLead = max(0, lastEnqueuedAudioPtsSec - (firstPlayableAudioPtsSec ?? initialPlaybackAnchorSec))
@@ -3065,10 +3634,18 @@ private final class WorkerSession: @unchecked Sendable {
         }
 
         let anchorCM = CMTime(seconds: anchorSec, preferredTimescale: 90_000)
+        let expectedSerial = decodeSerial
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.isCancelled() else { return }
-            self.synchronizer.setRate(shouldPlay ? Float(speed) : 0.0, time: anchorCM)
-            self.owner?.receiveWorkerState(shouldPlay ? .playing : .paused, generation: self.generation)
+            guard let self else { return }
+            // Re-read authoritative `isPlaying`, `playbackSpeed` & serial under lock (`[C-P1-06, C-P1-1]`)!
+            self.stateLock.lock()
+            let nowCancelled = self.cancelled
+            let liveShouldPlay = self.isPlaying
+            let liveSpeed = self.playbackSpeed
+            self.stateLock.unlock()
+            guard !nowCancelled, self.isLatestSerial(expectedSerial) else { return }
+            self.synchronizer.setRate(liveShouldPlay ? Float(liveSpeed) : 0.0, time: anchorCM)
+            self.owner?.receiveWorkerState(liveShouldPlay ? .playing : .paused, generation: self.generation)
         }
     }
 
@@ -3079,8 +3656,16 @@ private final class WorkerSession: @unchecked Sendable {
         }
         if let aCtx = audioDecCtx {
             _ = avcodec_send_packet(aCtx, nil)
-            drainDecodedAudioFrames(from: aCtx, streamTimeBase: audioTimeBase, frame: decodedFrame)
+            drainDecodedAudioFrames(from: aCtx, streamTimeBase: decodeAudioTimeBase, frame: decodedFrame)
         }
+    }
+
+    private func freeStreamSnapshots() {
+        for (_, snap) in streamSnapshots {
+            var p: UnsafeMutablePointer<AVCodecParameters>? = snap.codecpar
+            avcodec_parameters_free(&p)
+        }
+        streamSnapshots.removeAll(keepingCapacity: false)
     }
 
     private func cleanupAllResources() {
@@ -3093,6 +3678,7 @@ private final class WorkerSession: @unchecked Sendable {
         clearGOPReplayCache()
         closeAudioDecoder()
         closeSubtitleDecoder()
+        freeStreamSnapshots()
         if let vCtx = videoDecCtx {
             var ptr: UnsafeMutablePointer<AVCodecContext>? = vCtx
             avcodec_free_context(&ptr)
@@ -3133,7 +3719,8 @@ private final class WorkerSession: @unchecked Sendable {
     /// HTTP 4XX/5XX, FFmpeg's `av_strerror` drops the status code and body. Probe ONLY `127.0.0.1` with
     /// a tiny `Range: bytes=0-0` request to surface the exact redacted relay/upstream status & reason.
     private func probeLoopbackFailureDetailIfApplicable() -> String? {
-        guard !isHeadless,
+        guard !isCancelled(),
+              !isHeadless,
               !request.streamURL.isFileURL,
               request.streamURL.scheme?.lowercased() == "http",
               request.streamURL.host == "127.0.0.1"
@@ -3153,9 +3740,11 @@ private final class WorkerSession: @unchecked Sendable {
         defer { session.invalidateAndCancel() }
 
         let sem = DispatchSemaphore(value: 0)
+        let detailLock = NSLock()
         var capturedDetail: String?
         let task = session.dataTask(with: req) { data, response, error in
             defer { sem.signal() }
+            let resolved: String?
             if let http = response as? HTTPURLResponse {
                 let code = http.statusCode
                 let rawBody = data.flatMap { String(data: $0.prefix(200), encoding: .utf8) }?
@@ -3164,17 +3753,41 @@ private final class WorkerSession: @unchecked Sendable {
                     rawBody.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
                 )
                 if !cleanBody.isEmpty && !cleanBody.lowercased().hasPrefix("<html") && !cleanBody.lowercased().hasPrefix("<!doctype") {
-                    capturedDetail = "HTTP \(code): \(String(cleanBody.prefix(140)))"
+                    resolved = "HTTP \(code): \(String(cleanBody.prefix(140)))"
                 } else {
-                    capturedDetail = "HTTP \(code)"
+                    resolved = "HTTP \(code)"
                 }
             } else if let error {
-                capturedDetail = FramaRedactor.redactText(error.localizedDescription)
+                resolved = FramaRedactor.redactText(error.localizedDescription)
+            } else {
+                resolved = nil
             }
+            detailLock.lock()
+            capturedDetail = resolved
+            detailLock.unlock()
         }
+        // Register probe handles under `stateLock` so `cancel()` aborts the wait in < 20ms (`[C-P1-06]`)!
+        stateLock.lock()
+        if cancelled {
+            stateLock.unlock()
+            return nil
+        }
+        activeProbeTask = task
+        activeProbeSemaphore = sem
+        stateLock.unlock()
+
         task.resume()
         _ = sem.wait(timeout: .now() + 4.5)
-        return capturedDetail
+
+        stateLock.lock()
+        activeProbeTask = nil
+        activeProbeSemaphore = nil
+        stateLock.unlock()
+        guard !isCancelled() else { return nil }
+        detailLock.lock()
+        let finalDetail = capturedDetail
+        detailLock.unlock()
+        return finalDetail
     }
 
     private func streamDictString(_ stream: UnsafeMutablePointer<AVStream>, key: String) -> String? {
@@ -3287,6 +3900,12 @@ private final class WorkerSession: @unchecked Sendable {
                     body = String(parts[8])
                 }
             }
+            // Strip ASS vector drawing command blocks (`{\p1}...{\p0}` / `{\p2}...`) so raw coordinates never print (`[C-P2-02]`)
+            body = body.replacingOccurrences(
+                of: #"\{[^}]*\\p[1-9][^}]*\}.*?(?:\{[^}]*\\p0[^}]*\}|$)"#,
+                with: "",
+                options: .regularExpression
+            )
             body = body.replacingOccurrences(of: #"\{[^}]*\}"#, with: "", options: .regularExpression)
             body = body.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
             body = body.replacingOccurrences(of: "\\N", with: "\n")

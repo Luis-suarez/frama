@@ -18,17 +18,36 @@ public final class FramaMetalContainerView: PlatformBaseView {
     private weak var boundEngine: MpvMetalPlayerEngine?
     private var lastAppliedAspectMode: FramaAspectMode?
     private var lastReportedEDRHeadroom: Double = 0
+    private var lastSyncedBounds: CGRect = .zero
+    private var lastSyncedScale: CGFloat = 0
+    #if os(macOS)
+    private var windowObservers: [NSObjectProtocol] = []
+    #endif
 
     public override init(frame frameRect: CGRect) {
         super.init(frame: frameRect)
         pipPlayerLayer.videoGravity = .resizeAspect
         #if os(macOS)
+        // Strict AppKit layer-hosting order: assign `layer` BEFORE `wantsLayer = true`
+        // so AppKit never replaces our root layer during fullscreen or live resize transitions!
+        let rootLayer = CALayer()
+        rootLayer.backgroundColor = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+        rootLayer.needsDisplayOnBoundsChange = true
+        layer = rootLayer
         wantsLayer = true
-        layer = CALayer()
-        layer?.backgroundColor = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
         layerContentsRedrawPolicy = .duringViewResize
         #else
         backgroundColor = .black
+        clipsToBounds = true
+        #endif
+    }
+
+    deinit {
+        #if os(macOS)
+        for obs in windowObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        windowObservers.removeAll()
         #endif
     }
 
@@ -50,11 +69,16 @@ public final class FramaMetalContainerView: PlatformBaseView {
             if pipPlayerLayer.superlayer !== rootLayer {
                 pipPlayerLayer.removeFromSuperlayer()
                 pipPlayerLayer.opacity = 0.001 // Keeps AVPictureInPictureController eligible on macOS
+                pipPlayerLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
                 rootLayer.addSublayer(pipPlayerLayer)
                 attachedNewSublayer = true
             }
             if engine.renderMetalLayer.superlayer !== rootLayer {
                 engine.renderMetalLayer.removeFromSuperlayer()
+                engine.renderMetalLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+                engine.renderMetalLayer.contentsGravity = .resize
+                engine.renderMetalLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+                engine.renderMetalLayer.isOpaque = true
                 rootLayer.addSublayer(engine.renderMetalLayer)
                 attachedNewSublayer = true
             }
@@ -62,6 +86,7 @@ public final class FramaMetalContainerView: PlatformBaseView {
         #elseif os(iOS)
         if engine.sampleBufferDisplayLayer.superlayer !== self.layer {
             engine.sampleBufferDisplayLayer.removeFromSuperlayer()
+            engine.sampleBufferDisplayLayer.backgroundColor = UIColor.black.cgColor
             self.layer.addSublayer(engine.sampleBufferDisplayLayer)
             attachedNewSublayer = true
         }
@@ -74,7 +99,7 @@ public final class FramaMetalContainerView: PlatformBaseView {
         #endif
 
         let aspectChanged = (lastAppliedAspectMode != engine.aspectMode)
-        if engineChanged || attachedNewSublayer || aspectChanged {
+        if engineChanged || attachedNewSublayer || aspectChanged || bounds != lastSyncedBounds {
             lastAppliedAspectMode = engine.aspectMode
             syncScaleAndDrawableSize()
         }
@@ -94,6 +119,9 @@ public final class FramaMetalContainerView: PlatformBaseView {
     }
 
     public func unbind() {
+        #if os(macOS)
+        detachWindowObservers()
+        #endif
         if let engine = boundEngine {
             #if os(macOS)
             if engine.renderMetalLayer.superlayer === self.layer {
@@ -110,24 +138,90 @@ public final class FramaMetalContainerView: PlatformBaseView {
         boundEngine = nil
         lastAppliedAspectMode = nil
         lastReportedEDRHeadroom = 0
+        lastSyncedBounds = .zero
+        lastSyncedScale = 0
     }
 
     #if os(macOS)
+    private func detachWindowObservers() {
+        for obs in windowObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        windowObservers.removeAll()
+    }
+
+    private func attachWindowObservers(for window: NSWindow) {
+        detachWindowObservers()
+        let names: [Notification.Name] = [
+            NSWindow.didResizeNotification,
+            NSWindow.didEndLiveResizeNotification,
+            NSWindow.didEnterFullScreenNotification,
+            NSWindow.didExitFullScreenNotification,
+            NSWindow.didChangeBackingPropertiesNotification,
+            NSWindow.didChangeScreenNotification,
+        ]
+        for name in names {
+            let isTransitionBoundary = (name != NSWindow.didResizeNotification)
+            let token = NotificationCenter.default.addObserver(
+                forName: name,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.syncScaleAndDrawableSize(
+                        notifyMpv: isTransitionBoundary || !self.inLiveResize,
+                        immediateMpv: isTransitionBoundary
+                    )
+                    self.reportEDRHeadroomIfChanged()
+                    if isTransitionBoundary {
+                        // One post-fullscreen runloop sync to guarantee SwiftUI frame commits are reflected
+                        DispatchQueue.main.async { [weak self] in
+                            self?.syncScaleAndDrawableSize(notifyMpv: true, immediateMpv: false)
+                        }
+                    }
+                }
+            }
+            windowObservers.append(token)
+        }
+    }
+
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        syncScaleAndDrawableSize()
+        if let window {
+            attachWindowObservers(for: window)
+        } else {
+            detachWindowObservers()
+        }
+        syncScaleAndDrawableSize(notifyMpv: true, immediateMpv: true)
         reportEDRHeadroomIfChanged(force: true)
     }
 
     public override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        syncScaleAndDrawableSize()
+        syncScaleAndDrawableSize(notifyMpv: true, immediateMpv: true)
         reportEDRHeadroomIfChanged()
+    }
+
+    public override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        // Avoid synchronous mpv lock storms during interactive live-resize dragging (`[C-P1-03]`)
+        syncScaleAndDrawableSize(notifyMpv: !inLiveResize, immediateMpv: false)
+    }
+
+    public override func setBoundsSize(_ newSize: NSSize) {
+        super.setBoundsSize(newSize)
+        syncScaleAndDrawableSize(notifyMpv: !inLiveResize, immediateMpv: false)
+    }
+
+    public override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        syncScaleAndDrawableSize(notifyMpv: true, immediateMpv: true)
     }
 
     public override func layout() {
         super.layout()
-        syncScaleAndDrawableSize()
+        syncScaleAndDrawableSize(notifyMpv: false, immediateMpv: false)
     }
 
     public var currentEDRHeadroom: Double {
@@ -137,8 +231,13 @@ public final class FramaMetalContainerView: PlatformBaseView {
         return max(1.0, max(headroom, potential))
     }
 
-    private func syncScaleAndDrawableSize() {
+    private func syncScaleAndDrawableSize(notifyMpv: Bool = false, immediateMpv: Bool = false) {
+        guard bounds.width > 1 && bounds.height > 1 else { return }
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let geometryChanged = (bounds != lastSyncedBounds) || (abs(scale - lastSyncedScale) > 0.01)
+        lastSyncedBounds = bounds
+        lastSyncedScale = scale
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         pipPlayerLayer.frame = bounds
@@ -146,11 +245,16 @@ public final class FramaMetalContainerView: PlatformBaseView {
             metalLayer.contentsScale = scale
             metalLayer.frame = bounds
             metalLayer.drawableSize = CGSize(
-                width: max(1.0, bounds.width * scale),
-                height: max(1.0, bounds.height * scale)
+                width: max(1.0, (bounds.width * scale).rounded()),
+                height: max(1.0, (bounds.height * scale).rounded())
             )
+            metalLayer.setNeedsDisplay()
         }
         CATransaction.commit()
+
+        if notifyMpv && (geometryChanged || immediateMpv) {
+            boundEngine?.notifySurfaceGeometryChanged(immediate: immediateMpv)
+        }
     }
     #else
     public override func didMoveToWindow() {
@@ -170,6 +274,8 @@ public final class FramaMetalContainerView: PlatformBaseView {
     }
 
     private func syncScaleAndDrawableSize() {
+        guard bounds.width > 1 && bounds.height > 1 else { return }
+        lastSyncedBounds = bounds
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let targetRect: CGRect

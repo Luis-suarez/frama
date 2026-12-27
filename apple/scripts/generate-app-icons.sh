@@ -254,5 +254,4 @@ PY
 
 echo "==> [Icons 3/3] Packing macOS AppIcon.icns via iconutil"
 iconutil -c icns "${ICONSET_DIR}" -o "${MAC_OUT}"
-cp "${ICONSET_DIR}/icon_512x512@2x.png" "/tmp/frama-icon-check/mac-icon-1024-preview.png"
 echo "==> Done: ${IOS_OUT} & ${MAC_OUT}"

@@ -223,6 +223,160 @@ final class FramaPlayerKitTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testSeekBackFromEndedStateExitsEndedAndAutoTrackSelectionDoesNotWriteUserPreference() async throws {
+        let repoBundledMKV = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/FramaSharedUI/Resources/showcase-hdr10-probe.mkv")
+        let engine = MpvMetalPlayerEngine(headless: true)
+        var userTrackPersistCallbacks = 0
+        engine.onTrackSelectionChanged = { _, _ in
+            userTrackPersistCallbacks += 1
+        }
+        try engine.load(
+            FramaMediaLoadRequest(
+                streamURL: repoBundledMKV,
+                startPositionSec: 0.0,
+                toneMappingMode: .edr,
+                aspectMode: .fit
+            )
+        )
+        try await Task.sleep(nanoseconds: 120_000_000)
+        engine._setEndedStateForTesting(durationSec: 120.0)
+
+        // Seeking back before EOF must exit `.ended` so subsequent play resumes from sought time (`[CD-P1-02]`)
+        engine.seek(to: 42.0, userInitiated: true)
+        XCTAssertNotEqual(engine.state, .ended, "Seeking back from .ended must exit .ended state")
+
+        // Calling play() directly from `.ended` (Lock Screen / PiP / AirPods play button) must rewind to 0s (`[C7-P1-02]`)
+        engine._setEndedStateForTesting(durationSec: 120.0)
+        engine.play()
+        XCTAssertEqual(engine.state, .playing, "Direct play() from .ended must enter .playing")
+        XCTAssertEqual(engine.currentTimeSec, 0.0, accuracy: 0.05, "Direct play() from .ended must rewind to 0s")
+
+        // Automatic track restoration (`userInitiated: false`) must NOT trigger SQLite persistence callback (`[CD-P2-03]`)
+        engine.selectAudioTrack(1, userInitiated: false)
+        engine.selectSubtitleTrack(0, userInitiated: false)
+        XCTAssertEqual(userTrackPersistCallbacks, 0, "Auto track selection must not overwrite user SQLite preference")
+
+        engine.selectSubtitleTrack(0, userInitiated: true)
+        XCTAssertEqual(userTrackPersistCallbacks, 1, "Explicit user track switch must persist preference")
+
+        await engine.shutdownAsync()
+    }
+
+    @MainActor
+    func testPlayIgnoredInIdleOrFailedAndOversizedSubtitleRejectedBeforeStaging() async throws {
+        let engine = MpvMetalPlayerEngine(headless: true)
+        XCTAssertEqual(engine.state, .idle)
+        engine.play()
+        XCTAssertEqual(engine.state, .idle, "play() in .idle must not transition to .playing (`[C8-P2-3]`)")
+        XCTAssertFalse(engine.sleepPreventer.hasActiveAssertion)
+
+        engine._setFailedStateForTesting("Simulated 403 Forbidden")
+        engine.play()
+        if case .failed = engine.state {
+            // Expected: failed state preserved
+        } else {
+            XCTFail("play() in .failed must not clobber error state (`[C8-P2-3]`)")
+        }
+        XCTAssertFalse(engine.sleepPreventer.hasActiveAssertion, "play() in .failed must never lock display sleep")
+
+        // Oversized > 12 MiB text subtitle must be rejected BEFORE staging copy (`[C8-P2-6]`)
+        let oversizedURL = FileManager.default.temporaryDirectory.appendingPathComponent("frama-oversized-\(UUID().uuidString).srt")
+        defer { try? FileManager.default.removeItem(at: oversizedURL) }
+        FileManager.default.createFile(atPath: oversizedURL.path, contents: nil)
+        let fh = try FileHandle(forWritingTo: oversizedURL)
+        try fh.truncate(atOffset: 13 * 1024 * 1024)
+        try fh.close()
+        XCTAssertThrowsError(try engine.mountLocalSubtitle(fileURL: oversizedURL)) { err in
+            XCTAssertTrue(err.localizedDescription.contains("12 MB"), "Expected clear 12 MB ceiling message, got: \(err.localizedDescription)")
+        }
+        await engine.shutdownAsync()
+    }
+
+    @MainActor
+    func testEngineDeinitWithoutExplicitShutdownReleasesAllHandlesCleanly() async throws {
+        XCTAssertEqual(MpvMetalPlayerEngine.liveHandleCount, 0)
+        do {
+            let transientEngine = MpvMetalPlayerEngine(headless: true)
+            let sampleURL = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Sources/FramaSharedUI/Resources/showcase-hdr10-probe.mkv")
+            try transientEngine.load(
+                FramaMediaLoadRequest(
+                    streamURL: sampleURL,
+                    startPositionSec: 0.0,
+                    toneMappingMode: .edr,
+                    aspectMode: .fit
+                )
+            )
+            try await Task.sleep(nanoseconds: 120_000_000)
+            // Intentionally drop `transientEngine` WITHOUT calling `shutdown()` to lock `[C9-P1-02]`
+        }
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline && MpvMetalPlayerEngine.liveHandleCount > 0 {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(
+            MpvMetalPlayerEngine.liveHandleCount,
+            0,
+            "Dropping MpvMetalPlayerEngine without explicit shutdown() must release all live handles & sessions (`[C9-P1-02]`)"
+        )
+    }
+
+    @MainActor
+    func testFailedStateIsPreservedAndRapidAsyncScreenshotsNeverOverwriteEachOther() async throws {
+        let engine = MpvMetalPlayerEngine(headless: true)
+        let sampleURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/FramaSharedUI/Resources/showcase-hdr10-probe.mkv")
+        try engine.load(
+            FramaMediaLoadRequest(
+                streamURL: sampleURL,
+                startPositionSec: 0.0,
+                toneMappingMode: .edr,
+                aspectMode: .fit
+            )
+        )
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        // Inject playback failure while active -> state MUST stay `.failed` and NEVER be overwritten by `.paused` (`[CD-01]`)
+        engine._setFailedStateForTesting("Simulated mid-stream network drop")
+        try await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertTrue(engine.state.isFailed, "Mid-stream .failed state must never be overwritten by async .paused (`[CD-01]`)")
+
+        #if os(macOS)
+        // Reload cleanly and verify two consecutive async screenshots within the same second produce distinct files (`[CD-02]`)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("frama-rapid-shot-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try engine.load(
+            FramaMediaLoadRequest(
+                streamURL: sampleURL,
+                startPositionSec: 0.0,
+                toneMappingMode: .edr,
+                aspectMode: .fit
+            )
+        )
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let shot1 = try await engine.captureLosslessFrameAsync(titlePrefix: "TestClip", directory: tempDir)
+        let shot2 = try await engine.captureLosslessFrameAsync(titlePrefix: "TestClip", directory: tempDir)
+        XCTAssertNotEqual(shot1.lastPathComponent, shot2.lastPathComponent, "Consecutive same-second async screenshots must have unique filenames (`[CD-02]`)")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: shot1.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: shot2.path))
+        #endif
+
+        await engine.shutdownAsync()
+        XCTAssertEqual(MpvMetalPlayerEngine.liveHandleCount, 0)
+    }
+
     #if os(iOS)
     @MainActor
     func testIOSLiveSampleBufferPipelineDecodes4KHDR10MKVWithoutRendererFailure() async throws {
@@ -404,7 +558,314 @@ final class FramaPlayerKitTests: XCTestCase {
         await engine.shutdownAsync()
         XCTAssertEqual(MpvMetalPlayerEngine.liveHandleCount, 0)
     }
+
+    @MainActor
+    func testIOSEndedStateSeekBackStaysPausedAndSecondEOFReleasesSleepLock() async throws {
+        let mkvURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/FramaSharedUI/Resources/showcase-hdr10-probe.mkv")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: mkvURL.path), "Expected bundled showcase MKV fixture")
+
+        let engine = MpvMetalPlayerEngine(headless: false)
+        var endedCount = 0
+        engine.onPlaybackEnded = {
+            endedCount += 1
+        }
+        try engine.load(
+            FramaMediaLoadRequest(
+                streamURL: mkvURL,
+                startPositionSec: 0.0,
+                containerHint: "mkv",
+                toneMappingMode: .edr,
+                aspectMode: .fit
+            )
+        )
+
+        let openDeadline = Date().addingTimeInterval(6.0)
+        while Date() < openDeadline {
+            if engine.state == .playing && engine.durationSec > 0.2 {
+                break
+            }
+            if case .failed(let msg) = engine.state {
+                XCTFail("Failed opening MKV fixture: \(msg)")
+                return
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(engine.state, .playing)
+        XCTAssertTrue(engine.sleepPreventer.hasActiveAssertion, "Sleep lock must be active while playing")
+
+        // Seek near EOF so natural playback reaches `.ended` promptly
+        let nearEnd = max(0, engine.durationSec - 0.35)
+        engine.seek(to: nearEnd)
+        let firstEOFDeadline = Date().addingTimeInterval(5.0)
+        while Date() < firstEOFDeadline && endedCount < 1 {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertGreaterThanOrEqual(endedCount, 1, "First natural EOF must transition to .ended")
+        XCTAssertEqual(engine.state, .ended)
+        XCTAssertFalse(engine.sleepPreventer.hasActiveAssertion, "First EOF must release idle-timer sleep lock")
+
+        // Seek back from `.ended`: MUST stay deterministically paused (zero WorkerSession auto-resume desync `[CD-P1-01]`)!
+        engine.seek(to: max(0, engine.durationSec * 0.45))
+        try await Task.sleep(nanoseconds: 450_000_000)
+        XCTAssertEqual(engine.state, .paused, "Seeking back from .ended must remain paused instead of auto-resuming out of sync")
+        XCTAssertFalse(engine.sleepPreventer.hasActiveAssertion, "Paused seek-back must keep sleep lock released")
+
+        // Resume play and verify second EOF still fires `.ended` cleanly and releases sleep lock!
+        engine.play()
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(engine.state, .playing)
+        XCTAssertTrue(engine.sleepPreventer.hasActiveAssertion)
+        engine.seek(to: max(0, engine.durationSec - 0.35))
+        let secondEOFDeadline = Date().addingTimeInterval(5.0)
+        while Date() < secondEOFDeadline && endedCount < 2 {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertGreaterThanOrEqual(endedCount, 2, "Second EOF after seek-back resume must fire cleanly")
+        XCTAssertEqual(engine.state, .ended)
+        XCTAssertFalse(engine.sleepPreventer.hasActiveAssertion, "Second EOF must release idle-timer sleep lock")
+
+        // Calling play() directly from `.ended` (simulating iOS PiP / Lock Screen / AirPods play command)
+        // MUST rewind to 0s and resume cleanly WITHOUT firing a spurious 3rd `.ended` callback (`[C7-P1-02]`)!
+        let endedBeforeDirectReplay = endedCount
+        engine.play()
+        try await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertEqual(engine.state, .playing, "Direct play() from .ended must restart cleanly")
+        XCTAssertEqual(endedCount, endedBeforeDirectReplay, "Direct play() from .ended must NOT re-emit spurious EOF")
+        XCTAssertLessThan(engine.currentTimeSec, max(1.0, engine.durationSec - 0.5), "Direct play() from .ended must rewind near 0s")
+
+        await engine.shutdownAsync()
+        XCTAssertEqual(MpvMetalPlayerEngine.liveHandleCount, 0)
+    }
+
+    @MainActor
+    func testIOSRebufferingThenSeekClearsRebufferingLockAndAllowsPauseResume() async throws {
+        let bundledMKV = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/FramaSharedUI/Resources/showcase-hdr10-probe.mkv")
+        let engine = MpvMetalPlayerEngine(headless: true)
+        try engine.load(
+            FramaMediaLoadRequest(
+                streamURL: bundledMKV,
+                startPositionSec: 0.0,
+                toneMappingMode: .edr,
+                aspectMode: .fit
+            )
+        )
+        let openDeadline = Date().addingTimeInterval(6.0)
+        while Date() < openDeadline && engine.state != .playing {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertEqual(engine.state, .playing)
+
+        // Simulate network underrun entering rebuffering lock, then user seeks (`[C8-P1-1]`)!
+        engine._simulateIOSRebufferingLockForTesting()
+        XCTAssertTrue(engine._isIOSRebufferingLockedForTesting)
+
+        engine.seek(to: 0.4, userInitiated: true)
+        let clearDeadline = Date().addingTimeInterval(3.0)
+        while Date() < clearDeadline && engine._isIOSRebufferingLockedForTesting {
+            try await Task.sleep(nanoseconds: 40_000_000)
+        }
+        XCTAssertFalse(
+            engine._isIOSRebufferingLockedForTesting,
+            "Seek reset inside WorkerSession MUST clear isRebufferingLocked so subsequent pause->play never deadlocks (`[C8-P1-1]`)"
+        )
+
+        engine.pause()
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(engine.state, .paused)
+
+        engine.play()
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(engine.state, .playing, "Pause -> Play after rebuffering+seek must resume cleanly")
+
+        await engine.shutdownAsync()
+        XCTAssertEqual(MpvMetalPlayerEngine.liveHandleCount, 0)
+    }
+
+    @MainActor
+    func testIOSNonZeroStartPositionResumeDecodesAndPlaysCleanly() async throws {
+        // Direct regression test locking `[C9-P0-01]`: opening an MKV with `startPositionSec > 0.25`
+        // previously bumped `currentSerial` while leaving `decodeSerial` stale at `1`, dropping 100% of frames!
+        let bundledMKV = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/FramaSharedUI/Resources/showcase-hdr10-probe.mkv")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: bundledMKV.path))
+        XCTAssertEqual(MpvMetalPlayerEngine.liveHandleCount, 0)
+
+        let engine = MpvMetalPlayerEngine(headless: false)
+        try engine.load(
+            FramaMediaLoadRequest(
+                streamURL: bundledMKV,
+                startPositionSec: 0.55,
+                containerHint: "mkv",
+                toneMappingMode: .edr,
+                aspectMode: .fit,
+                enableAssLibass: true
+            )
+        )
+
+        var reachedPlaying = false
+        var observedDecodedFrames = false
+        var observedClockPastResume = false
+        for _ in 0..<55 {
+            try await Task.sleep(nanoseconds: 60_000_000)
+            if engine.state == .playing {
+                reachedPlaying = true
+            }
+            if engine.iosDecodedVideoFrameCountForTesting >= 3 {
+                observedDecodedFrames = true
+            }
+            if engine.currentTimeSec >= 0.45 {
+                observedClockPastResume = true
+            }
+            if reachedPlaying && observedDecodedFrames && observedClockPastResume {
+                break
+            }
+            if case .failed(let msg) = engine.state {
+                XCTFail("Non-zero resume playback failed unexpectedly: \(msg)")
+                break
+            }
+        }
+
+        XCTAssertTrue(reachedPlaying, "Non-zero startPositionSec (> 0.25s) must reach .playing, got \(engine.state)")
+        XCTAssertTrue(
+            observedDecodedFrames,
+            "Non-zero startPositionSec MUST NOT drop frames due to decodeSerial mismatch (decoded=\(engine.iosDecodedVideoFrameCountForTesting), `[C9-P0-01]`)"
+        )
+        XCTAssertTrue(
+            observedClockPastResume,
+            "Playback clock must advance cleanly near/past resume position, got \(engine.currentTimeSec)"
+        )
+        XCTAssertNotEqual(engine.sampleBufferDisplayLayer.status, .failed)
+
+        await engine.shutdownAsync()
+        XCTAssertEqual(MpvMetalPlayerEngine.liveHandleCount, 0)
+    }
+
+    @MainActor
+    func testIOSReselectingSameAudioTrackNeverFreezesSynchronizer() async throws {
+        // Direct regression test locking `[R11-CD-P1-02]`: re-selecting the active audio track (or an invalid track)
+        // must NEVER leave `AVSampleBufferRenderSynchronizer.rate` frozen at `0.0`!
+        let bundledMKV = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/FramaSharedUI/Resources/showcase-hdr10-probe.mkv")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: bundledMKV.path))
+
+        let engine = MpvMetalPlayerEngine(headless: false)
+        try engine.load(
+            FramaMediaLoadRequest(
+                streamURL: bundledMKV,
+                startPositionSec: 0.0,
+                containerHint: "mkv",
+                toneMappingMode: .edr,
+                aspectMode: .fit
+            )
+        )
+
+        var ready = false
+        for _ in 0..<50 {
+            try await Task.sleep(nanoseconds: 60_000_000)
+            if engine.state == .playing && engine.selectedAudioTrackID != nil {
+                ready = true
+                break
+            }
+        }
+        XCTAssertTrue(ready, "Expected iOS playback to reach .playing with active audio track, got \(engine.state)")
+        let activeAID = try XCTUnwrap(engine.selectedAudioTrackID)
+
+        // Trigger both same-track reselection AND invalid track selection
+        engine.selectAudioTrack(activeAID)
+        engine.selectAudioTrack(9999)
+        let t0 = engine.currentTimeSec
+        try await Task.sleep(nanoseconds: 450_000_000)
+        let t1 = engine.currentTimeSec
+
+        XCTAssertEqual(engine.state, .playing)
+        XCTAssertGreaterThan(t1, t0 + 0.08, "Synchronizer clock must keep advancing after no-op/invalid audio track select (t0=\(t0), t1=\(t1))")
+
+        await engine.shutdownAsync()
+        XCTAssertEqual(MpvMetalPlayerEngine.liveHandleCount, 0)
+    }
+
+    @MainActor
+    func testIOSVideoOnlyMKVWithoutAudioStartsAndAdvancesWithoutDeadlock() async throws {
+        // Regression test locking `[R13-CD-P1-1]`: video-only / audio-fallback playback MUST NOT deadlock
+        // synchronizer startup or rebuffer gate (`needAudio = decodeAudioStreamIndex >= 0 && audioDecCtx != nil`)!
+        let bundledMKV = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/FramaSharedUI/Resources/showcase-hdr10-probe.mkv")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: bundledMKV.path))
+
+        let engine = MpvMetalPlayerEngine(headless: false)
+        try engine.load(
+            FramaMediaLoadRequest(
+                streamURL: bundledMKV,
+                startPositionSec: 0.0,
+                containerHint: "mkv",
+                toneMappingMode: .edr,
+                aspectMode: .fit
+            )
+        )
+
+        var ready = false
+        for _ in 0..<50 {
+            try await Task.sleep(nanoseconds: 60_000_000)
+            if engine.state == .playing && engine.iosDecodedVideoFrameCountForTesting >= 2 {
+                ready = true
+                break
+            }
+        }
+        XCTAssertTrue(ready, "Expected iOS playback with dynamic SwrContext resampler to reach .playing, got \(engine.state)")
+        let t0 = engine.currentTimeSec
+        try await Task.sleep(nanoseconds: 350_000_000)
+        XCTAssertGreaterThan(engine.currentTimeSec, t0 + 0.06, "Dynamic SwrContext audio + video synchronizer must advance smoothly")
+
+        await engine.shutdownAsync()
+        XCTAssertEqual(MpvMetalPlayerEngine.liveHandleCount, 0)
+    }
     #endif
+
+    @MainActor
+    func testPauseNeverClobbersFailedStateAndSubtitleBackdropDefaultIsAligned() async throws {
+        // Direct regression test locking `[R11-CD-P1-03]` & `[R11-B-P1-1]`
+        let engine = MpvMetalPlayerEngine(headless: true)
+        XCTAssertFalse(engine.subtitleBackdropBoxEnabled, "Engine and Coordinator must share default subtitleBackdropBoxEnabled == false")
+
+        var milestoneCount = 0
+        engine.onPositionMilestone = { _, _ in
+            milestoneCount += 1
+        }
+        engine.failWithMessage("模拟流读取失败")
+        XCTAssertTrue(engine.state.isFailed)
+
+        // Simulating audio route interruption / background pause while already `.failed`
+        engine.pause()
+        XCTAssertTrue(engine.state.isFailed, "pause() must NEVER clobber terminal .failed state into .paused")
+        XCTAssertEqual(milestoneCount, 0, "pause() in .failed state must NOT emit position milestone")
+
+        // Regression test locking `[CD12-P2-01]`: seek(to:) & stepFrame(forward:) in `.failed` state must NEVER overwrite `.failed`!
+        let failedBefore = engine.state
+        engine.seek(to: 42.0)
+        XCTAssertEqual(engine.state, failedBefore, "seek(to:) must NOT overwrite terminal .failed state")
+        engine.stepFrame(forward: true)
+        XCTAssertEqual(engine.state, failedBefore, "stepFrame(forward: true) must NOT overwrite terminal .failed state")
+        engine.stepFrame(forward: false)
+        XCTAssertEqual(engine.state, failedBefore, "stepFrame(forward: false) must NOT overwrite terminal .failed state")
+        await engine.shutdownAsync()
+    }
 }
 
 #if os(iOS)

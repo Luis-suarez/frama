@@ -87,7 +87,6 @@ let package = Package(
             ],
             linkerSettings: [
                 .linkedFramework("AppKit", .when(platforms: [.macOS])),
-                .linkedFramework("AuthenticationServices"),
                 .linkedFramework("MediaPlayer"),
             ]
         ),

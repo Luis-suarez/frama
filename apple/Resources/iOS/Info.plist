@@ -53,7 +53,7 @@
     <key>NSFaceIDUsageDescription</key>
     <string>Frama 帧影仅在家长验证退出儿童模式时调用面容 ID 确认家长身份。</string>
     <key>LSSupportsOpeningDocumentsInPlace</key>
-    <false/>
+    <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Frama 帧影需要访问局域网以发现家庭媒体服务器（Emby / Jellyfin / Plex）及向客厅电视推送服务器配置。</string>
     <key>NSBonjourServices</key>
@@ -138,6 +138,40 @@
                 </array>
             </dict>
         </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>org.matroska.mkv</string>
+            <key>UTTypeDescription</key>
+            <string>Matroska 视频容器</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.movie</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>mkv</string>
+                </array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key>
+            <string>org.webmproject.webm</string>
+            <key>UTTypeDescription</key>
+            <string>WebM 视频容器</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.movie</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>webm</string>
+                </array>
+            </dict>
+        </dict>
     </array>
     <key>CFBundleDocumentTypes</key>
     <array>
@@ -178,6 +212,7 @@
                 <string>public.movie</string>
                 <string>public.mpeg-4</string>
                 <string>public.mpeg-2-transport-stream</string>
+                <string>org.matroska.mkv</string>
             </array>
         </dict>
     </array>

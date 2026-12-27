@@ -88,11 +88,13 @@ public actor FramaCoreClient {
         let hostName = "Apple Device"
         #endif
 
+        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return DeviceInfo(
             clientName: clientName,
             deviceName: hostName,
             deviceId: deviceID,
-            appVersion: "0.2.0"
+            appVersion: (appVersion?.isEmpty == false ? appVersion! : "0.2.0")
         )
     }
 
@@ -443,6 +445,7 @@ public actor FramaCoreClient {
         try await core.clearPlaybackFailureSamples()
     }
 
+    #if os(macOS)
     public func checkAppUpdate(
         currentVersion: String,
         preferredArtifactTag: String = "universal",
@@ -454,6 +457,7 @@ public actor FramaCoreClient {
             customSourceUrl: customSourceURL
         )
     }
+    #endif
 }
 
 /// Bounded `.frama` backup file reader (`<= 2 MiB`) preventing oversized file drops / imports from exhausting memory (`[D-P2-01]`).

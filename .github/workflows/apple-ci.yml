@@ -50,17 +50,46 @@ jobs:
       - name: Build replaceable MH_DYLIB FramaMpvDynamic.xcframework (LGPL Shared Library)
         run: ./apple/scripts/build-mpv-dynamic-xcframework.sh
 
+      - name: Cache iOS LGPL-2.1 FramaFFmpegDynamic.xcframework
+        id: cache-ios-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: |
+            apple/Artifacts/FramaFFmpegDynamic.xcframework
+            apple/.build/ffmpeg-ios-lgpl21/src
+          key: frama-ios-ffmpeg-lgpl21-${{ runner.os }}-${{ hashFiles('apple/scripts/build-ios-ffmpeg-lgpl21.sh', 'apple/Resources/FrameworkPrivacyInfo.xcprivacy') }}
+
+      - name: Build pure LGPL-2.1 FramaFFmpegDynamic.xcframework (iOS + Simulator)
+        if: steps.cache-ios-ffmpeg.outputs.cache-hit != 'true'
+        run: ./apple/scripts/build-ios-ffmpeg-lgpl21.sh
+
+      - name: Run Architecture & Privacy Redline Guards
+        run: python3 scripts/check-arch-guards.py
+
       - name: Run FramaCoreKit, FramaPlayerKit (LGPL Zero-GPL runtime audit), and FramaSharedUI tests
         run: swift test --package-path apple
 
-      - name: Generate FramaApple.xcodeproj via XcodeGen & build FramaMac + FramaiOS
+      - name: Generate FramaApple.xcodeproj via XcodeGen, build macOS/iOS & run FramaiOSTests on Simulator
         run: |
           brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
           cd apple && xcodegen generate
           xcodebuild -project FramaApple.xcodeproj -scheme FramaMac -configuration Release CODE_SIGNING_ALLOWED=NO build
-          xcodebuild -project FramaApple.xcodeproj -scheme FramaiOS -sdk iphonesimulator -configuration Debug CODE_SIGNING_ALLOWED=NO build
+          xcodebuild -project FramaApple.xcodeproj -scheme FramaiOS -configuration Release -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO -derivedDataPath .build/ios-release build
+          IOS_SIM_ID="$(xcrun simctl list devices available iPhone | awk -F '[()]' '/iPhone/ {print $2; exit}')"
+          if [[ -z "$IOS_SIM_ID" ]]; then
+            IOS_RUNTIME="$(xcrun simctl list runtimes available iOS | awk '{print $NF; exit}')"
+            IOS_DEVICE_TYPE="$(xcrun simctl list devicetypes | awk -F '[()]' '/iPhone/ {print $(NF-1); exit}')"
+            if [[ -n "$IOS_RUNTIME" && -n "$IOS_DEVICE_TYPE" ]]; then
+              IOS_SIM_ID="$(xcrun simctl create "Frama-CI-iPhone" "$IOS_DEVICE_TYPE" "$IOS_RUNTIME")"
+            fi
+          fi
+          if [[ -z "$IOS_SIM_ID" ]]; then
+            echo "ERROR: No available iOS Simulator runtime found; refusing to silently skip FramaiOSTests." >&2
+            exit 1
+          fi
+          xcodebuild test -project FramaApple.xcodeproj -scheme FramaiOS -destination "platform=iOS Simulator,id=${IOS_SIM_ID}"
 
-      - name: Package & verify signed macOS Frama.app + DMG compliance
+      - name: Package & verify signed macOS Frama.app + DMG + iOS Release compliance
         run: |
           ./apple/scripts/package-macos-app.sh --release --skip-rust
-          ./apple/scripts/verify-apple-compliance.sh
+          ./apple/scripts/verify-apple-compliance.sh --ios-app apple/.build/ios-release/Build/Products/Release-iphoneos/Frama.app

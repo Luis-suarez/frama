@@ -9,29 +9,47 @@ set -euo pipefail
 #    of LGPL multimedia archives statically linked inside `FramaMac`. End users can freely replace
 #    `Frama.app/Contents/Frameworks/FramaMpvDynamic.framework` and re-sign the app.
 # 2. Keeps iOS / iPadOS App Store FairPlay targets completely free of LGPL-3.0 (`gmp` / `nettle`)
-#    code (`FramaPlayerKit` uses pure Apple `AVFoundation` / `AVPlayer` + `AVPictureInPictureController`
-#    on FairPlay platforms when `FramaMpvDynamic` is not linked).
+#    code (iOS / iPadOS uses our standalone pure LGPL-2.1 `FramaFFmpegDynamic.xcframework` +
+#    `AVSampleBufferDisplayLayer` + `AVPictureInPictureController` pipeline with zero GPL/LGPL-3.0).
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 APPLE_DIR="${ROOT_DIR}/apple"
 OUT_XCFW="${APPLE_DIR}/Artifacts/FramaMpvDynamic.xcframework"
 
-# Ensure MPVKit 1.1.1 artifacts exist (if not already cached under apple/.build/artifacts/mpvkit, resolve via isolated temp package)
+# Ensure MPVKit 1.1.1 artifacts exist (pinned to immutable commit revision + SwiftPM binaryTarget SHA-256 verification)
+MPVKIT_VERSION="1.1.1"
+MPVKIT_REVISION="a92e5605ec66108cb9d11ec8e5d9165feba0b255"
 ARTIFACTS_DIR="${APPLE_DIR}/.build/artifacts/mpvkit"
 if [[ ! -d "${ARTIFACTS_DIR}/Libmpv" ]]; then
-  echo "==> Resolving MPVKit 1.1.1 artifacts via temporary SwiftPM resolver"
+  echo "==> Resolving pinned MPVKit ${MPVKIT_VERSION} (${MPVKIT_REVISION}) via locked Package.resolved"
   RESOLVE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/frama-mpvkit-resolve.XXXXXX")"
-  cat > "${RESOLVE_TMP}/Package.swift" <<'RESOLVE_PKG'
+  cat > "${RESOLVE_TMP}/Package.swift" <<RESOLVE_PKG
 // swift-tools-version: 5.10
 import PackageDescription
 let package = Package(
     name: "MPVKitResolver",
     platforms: [.macOS(.v14)],
-    dependencies: [.package(url: "https://github.com/mpvkit/MPVKit.git", exact: "1.1.1")],
+    dependencies: [.package(url: "https://github.com/mpvkit/MPVKit.git", exact: "${MPVKIT_VERSION}")],
     targets: []
 )
 RESOLVE_PKG
-  swift package --package-path "${RESOLVE_TMP}" --scratch-path "${APPLE_DIR}/.build" resolve
+  cat > "${RESOLVE_TMP}/Package.resolved" <<RESOLVE_LOCK
+{
+  "pins" : [
+    {
+      "identity" : "mpvkit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/mpvkit/MPVKit.git",
+      "state" : {
+        "revision" : "${MPVKIT_REVISION}",
+        "version" : "${MPVKIT_VERSION}"
+      }
+    }
+  ],
+  "version" : 2
+}
+RESOLVE_LOCK
+  swift package --package-path "${RESOLVE_TMP}" --scratch-path "${APPLE_DIR}/.build" resolve --force-resolved-versions
   rm -rf "${RESOLVE_TMP}"
 fi
 
@@ -150,9 +168,15 @@ mkdir -p "${FW_DIR}/Versions/A/Headers" "${FW_DIR}/Versions/A/Modules" "${FW_DIR
 lipo -create "${ARCH_DYLIBS[@]}" -output "${FW_DIR}/Versions/A/FramaMpvDynamic"
 chmod +x "${FW_DIR}/Versions/A/FramaMpvDynamic"
 
-# Verify it is genuinely a dynamically linked shared library with ZERO --enable-gpl
+# Verify it is genuinely a dynamically linked shared library with ZERO GPL/nonfree configure flags
 if ! file "${FW_DIR}/Versions/A/FramaMpvDynamic" | grep -q "dynamically linked shared library"; then
   echo "ERROR: FramaMpvDynamic is not a dynamically linked shared library!" >&2
+  exit 1
+fi
+GPL_NEEDLE="--enable""-gpl"
+NONFREE_NEEDLE="--enable""-nonfree"
+if strings -a "${FW_DIR}/Versions/A/FramaMpvDynamic" | grep -F -e "${GPL_NEEDLE}" -e "${NONFREE_NEEDLE}" -q; then
+  echo "ERROR: Forbidden GPL/nonfree configure flag detected in FramaMpvDynamic!" >&2
   exit 1
 fi
 
@@ -207,7 +231,7 @@ cat > "${FW_DIR}/Versions/A/Resources/Info.plist" <<'EOF'
 </plist>
 EOF
 
-cp "${APPLE_DIR}/Resources/macOS/PrivacyInfo.xcprivacy" "${FW_DIR}/Versions/A/Resources/PrivacyInfo.xcprivacy"
+cp "${APPLE_DIR}/Resources/FrameworkPrivacyInfo.xcprivacy" "${FW_DIR}/Versions/A/Resources/PrivacyInfo.xcprivacy"
 
 (
   cd "${FW_DIR}/Versions"

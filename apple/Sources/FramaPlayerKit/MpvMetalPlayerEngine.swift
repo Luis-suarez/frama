@@ -102,7 +102,7 @@ public final class MpvMetalPlayerEngine: ObservableObject {
     @Published public private(set) var audioDelayMs: Int = 0
     @Published public private(set) var subtitleDelaySec: Double = 0.0
     @Published public private(set) var subtitleScale: Double = 1.0
-    @Published public private(set) var subtitleBackdropBoxEnabled: Bool = true
+    @Published public private(set) var subtitleBackdropBoxEnabled: Bool = false
     @Published public private(set) var toneMappingMode: FramaToneMappingMode = .edr
     @Published public private(set) var aspectMode: FramaAspectMode = .fit
     @Published public private(set) var isAudioOnlyBackground: Bool = false
@@ -115,6 +115,24 @@ public final class MpvMetalPlayerEngine: ObservableObject {
     @Published public private(set) var currentSubtitleText: String = ""
     @Published public private(set) var currentSubtitleBitmap: FramaSubtitleBitmapCue?
     @Published public private(set) var diagnostics = FramaRealtimeDiagnostics()
+
+    /// Returns `true` when the active subtitle track is a graphical bitmap format (Blu-ray PGS, DVD VobSub,
+    /// DVB, XSUB) whose rendered imagery lives solely inside `libmpv` / bitmap overlay and has no `sub-text`
+    /// cues — prevents macOS mini-window single-line overlay from suppressing bitmap subtitles (`[B-P1-02]`)!
+    public var isSelectedSubtitleBitmapTrack: Bool {
+        if currentSubtitleBitmap != nil { return true }
+        guard let sid = selectedSubtitleTrackID, sid > 0,
+              let track = subtitleTracks.first(where: { $0.mpvTrackID == sid }),
+              let rawCodec = track.codec?.lowercased()
+        else {
+            return false
+        }
+        return rawCodec.contains("pgs")
+            || rawCodec.contains("dvd_subtitle")
+            || rawCodec.contains("vobsub")
+            || rawCodec.contains("dvb_subtitle")
+            || rawCodec.contains("xsub")
+    }
 
     /// Persistent engine-owned display layers (`CAMetalLayer` on macOS, `AVSampleBufferDisplayLayer` on iOS/iPadOS,
     /// `AVPlayer` for macOS PiP / tvOS), eliminating dangling layer handles across SwiftUI view reconstructions.
@@ -161,6 +179,8 @@ public final class MpvMetalPlayerEngine: ObservableObject {
     private var externalCueTable: [Int: [(start: Double, end: Double, text: String)]] = [:]
     private var nextSyntheticSubtitleTrackID: Int = 1000
     private var controlsOverlayVisible: Bool = true
+    private var lastSubtitleViewportHeightPt: Double = 900
+    private var lastSubtitleBottomClearancePt: Double = 168
     private var activeMediaRequest: FramaMediaLoadRequest?
     private var macPlaybackOwner: MacPlaybackOwner = .mpv
     private var pipHandoffGeneration: UInt64 = 0
@@ -195,7 +215,12 @@ public final class MpvMetalPlayerEngine: ObservableObject {
     private var queuedMpvLoadGenerations: [UInt64] = []
     private var mpvGenerationByPlaylistEntryID: [Int64: UInt64] = [:]
     private var activeMpvFileGeneration: UInt64 = 0
-    private var pendingExternalSubtitles: [(generation: UInt64, label: String, language: String?, url: URL)] = []
+    private var pendingExternalSubtitles: [(generation: UInt64, label: String, language: String?, url: URL, shouldSelect: Bool)] = []
+    private var geometryRefreshTask: Task<Void, Never>?
+    private var deferredLoadRequestAfterTeardown: (token: UInt64, request: FramaMediaLoadRequest)?
+    private var deferredLoadSequence: UInt64 = 0
+    private var deferredPauseIntentDuringTeardown: Bool = false
+    private var deferredLocalSubtitlesAfterTeardown: [(label: String, url: URL)] = []
     private var macPiPTimeObserver: Any?
     private var macPiPEndObserver: NSObjectProtocol?
     private var macPiPTimeControlObservation: NSKeyValueObservation?
@@ -330,11 +355,7 @@ public final class MpvMetalPlayerEngine: ObservableObject {
         avOutputVolumeObservation?.invalidate()
         let capturedBackend = iosFFmpegBackend
         iosFFmpegBackend = nil
-        if let capturedBackend {
-            MainActor.assumeIsolated {
-                capturedBackend.shutdown()
-            }
-        }
+        capturedBackend?.cancelForDeinit()
         #else
         externalSubtitleLoadTask?.cancel()
         if let obs = avTimeObserver {
@@ -395,6 +416,23 @@ public final class MpvMetalPlayerEngine: ObservableObject {
         #endif
     }
 
+    /// Dynamically scales `libmpv`'s 720p-coordinate `sub-margin-y` to the active viewport height and
+    /// SwiftUI clearance so real macOS windows (620pt / 900pt / 480x270) match snapshots pixel-for-pixel (`[R12-B-P1-03]`).
+    public func updateSubtitleViewportMetrics(heightPt: Double, bottomClearancePt: Double) {
+        let clampedH = max(204.0, heightPt)
+        let clampedClearance = max(12.0, bottomClearancePt)
+        guard abs(clampedH - lastSubtitleViewportHeightPt) >= 4.0
+            || abs(clampedClearance - lastSubtitleBottomClearancePt) >= 4.0
+        else { return }
+        lastSubtitleViewportHeightPt = clampedH
+        lastSubtitleBottomClearancePt = clampedClearance
+        #if os(macOS)
+        if let handle = mpvHandle {
+            applyMpvSubtitleMargins(on: handle)
+        }
+        #endif
+    }
+
     public func setInspectorDrawerInset(_ trailingPt: Double) {
         inspectorTrailingDrawerPt = max(0, trailingPt)
         #if os(macOS)
@@ -404,13 +442,43 @@ public final class MpvMetalPlayerEngine: ObservableObject {
         #endif
     }
 
+    /// Notifies the active video backend that its host surface frame/backing-scale changed
+    /// (e.g. macOS fullscreen transition or window resize) with 32ms debounce so MoltenVK / mpv
+    /// rebuilds its swapchain without blocking the main thread during live drag (`[C-P1-03, MAC-P2-01]`).
+    public func notifySurfaceGeometryChanged(immediate: Bool = false) {
+        #if os(macOS)
+        guard !isHeadless, macPlaybackOwner == .mpv else { return }
+        geometryRefreshTask?.cancel()
+        let performRefresh: @MainActor () -> Void = { [weak self] in
+            guard let self, let handle = self.mpvHandle, !self.isShuttingDown, self.macPlaybackOwner == .mpv else { return }
+            self.applyAspectModeOptions(self.aspectMode, on: handle)
+            // When paused, poke mpv video output gently so MoltenVK redraws the paused frame into the new swapchain
+            if self.state == .paused {
+                _ = mpv_set_property_string(handle, "video-sync", "audio")
+            }
+        }
+        if immediate {
+            performRefresh()
+        } else {
+            geometryRefreshTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 32_000_000)
+                guard !Task.isCancelled else { return }
+                performRefresh()
+            }
+        }
+        #endif
+    }
+
     #if os(macOS)
     private func applyMpvSubtitleMargins(on handle: OpaquePointer) {
-        let marginY = controlsOverlayVisible ? 156 : (inspectorTrailingDrawerPt > 0 ? 72 : 44)
+        let fallbackClearance: Double = controlsOverlayVisible ? 168.0 : 44.0
+        let effectiveClearance = lastSubtitleViewportHeightPt >= 204.0 ? lastSubtitleBottomClearancePt : fallbackClearance
+        // Convert logical SwiftUI points to libmpv's canonical 720p OSD coordinate space (`[R12-B-P1-03]`)!
+        let scaledMarginY = Int((effectiveClearance * 720.0 / max(204.0, lastSubtitleViewportHeightPt)).rounded())
+        let marginY = max(22, min(220, scaledMarginY))
         _ = mpv_set_property_string(handle, "sub-margin-y", "\(marginY)")
-        // Shift subtitle bounding box away from right 336pt inspector drawer when open (`[A8-P2-03]`)
-        let marginX = inspectorTrailingDrawerPt > 0 ? Int((inspectorTrailingDrawerPt * 0.55).rounded()) : 32
-        _ = mpv_set_property_string(handle, "sub-margin-x", "\(marginX)")
+        // Keep a consistent horizontal safe margin (32px) instead of squeezing subtitles bilaterally (`[R11-B-P1-4]`).
+        _ = mpv_set_property_string(handle, "sub-margin-x", "32")
     }
     #endif
 
@@ -485,7 +553,31 @@ public final class MpvMetalPlayerEngine: ObservableObject {
             || hintLower.contains("mp4")
             || hintLower.contains("mov")
             || pathLower.hasSuffix(".m3u8")
-        try loadViaMpvDynamic(request)
+        // Serialize behind any in-flight `pendingTeardownTask` so two `mpv_handle` instances NEVER share `wid` (`[C-P1-03, C-P2-6]`)!
+        isShuttingDown = false
+        deferredPauseIntentDuringTeardown = false
+        deferredLocalSubtitlesAfterTeardown.removeAll()
+        deferredLoadSequence &+= 1
+        let loadSeq = deferredLoadSequence
+        if let teardown = pendingTeardownTask {
+            deferredLoadRequestAfterTeardown = (token: loadSeq, request: request)
+            Task { @MainActor [weak self] in
+                await teardown.value
+                guard let self,
+                      let pending = self.deferredLoadRequestAfterTeardown,
+                      pending.token == loadSeq
+                else { return }
+                self.deferredLoadRequestAfterTeardown = nil
+                do {
+                    try self.loadViaMpvDynamic(pending.request)
+                } catch {
+                    self.failWithMessage(error.localizedDescription)
+                }
+            }
+        } else {
+            deferredLoadRequestAfterTeardown = nil
+            try loadViaMpvDynamic(request)
+        }
         #elseif os(iOS)
         // Native AVSampleBufferDisplayLayer supports system PiP across ALL containers including MKV / TS / MP4 / HLS!
         canEnterSystemPiPOnDemand = true
@@ -512,55 +604,55 @@ public final class MpvMetalPlayerEngine: ObservableObject {
                let idx = mem.audioTrackIndex,
                let exact = audioTracks.first(where: { $0.mpvTrackID == Int(idx) })
             {
-                selectAudioTrack(exact.mpvTrackID)
+                selectAudioTrack(exact.mpvTrackID, userInitiated: false)
                 appliedAudio = true
             } else if let lang = mem.audioLanguage, !lang.isEmpty,
                       let byLang = audioTracks.first(where: {
                           FramaLanguageMatcher.matches(trackLanguage: $0.language, trackTitle: $0.title, preferredCode: lang)
                       })
             {
-                selectAudioTrack(byLang.mpvTrackID)
+                selectAudioTrack(byLang.mpvTrackID, userInitiated: false)
                 appliedAudio = true
             } else if let label = mem.audioLabel?.lowercased(), !label.isEmpty,
                       let byLabel = audioTracks.first(where: { $0.title.lowercased() == label })
             {
-                selectAudioTrack(byLabel.mpvTrackID)
+                selectAudioTrack(byLabel.mpvTrackID, userInitiated: false)
                 appliedAudio = true
             } else if let idx = mem.audioTrackIndex,
                       let exact = audioTracks.first(where: { $0.mpvTrackID == Int(idx) })
             {
-                selectAudioTrack(exact.mpvTrackID)
+                selectAudioTrack(exact.mpvTrackID, userInitiated: false)
                 appliedAudio = true
             }
         }
 
         if mem.hasSubtitlePreference {
             if mem.subtitleOff {
-                selectSubtitleTrack(0)
+                selectSubtitleTrack(0, userInitiated: false)
                 appliedSub = true
             } else if !subtitleTracks.isEmpty {
                 if mem.exactSourceMatch,
                    let idx = mem.subtitleTrackIndex,
                    let exact = subtitleTracks.first(where: { $0.mpvTrackID == Int(idx) })
                 {
-                    selectSubtitleTrack(exact.mpvTrackID)
+                    selectSubtitleTrack(exact.mpvTrackID, userInitiated: false)
                     appliedSub = true
                 } else if let label = mem.subtitleLabel?.lowercased(), !label.isEmpty,
                           let byLabel = subtitleTracks.first(where: { $0.title.lowercased() == label })
                 {
-                    selectSubtitleTrack(byLabel.mpvTrackID)
+                    selectSubtitleTrack(byLabel.mpvTrackID, userInitiated: false)
                     appliedSub = true
                 } else if let lang = mem.subtitleLanguage, !lang.isEmpty,
                           let byLang = subtitleTracks.first(where: {
                               FramaLanguageMatcher.matches(trackLanguage: $0.language, trackTitle: $0.title, preferredCode: lang)
                           })
                 {
-                    selectSubtitleTrack(byLang.mpvTrackID)
+                    selectSubtitleTrack(byLang.mpvTrackID, userInitiated: false)
                     appliedSub = true
                 } else if let idx = mem.subtitleTrackIndex,
                           let exact = subtitleTracks.first(where: { $0.mpvTrackID == Int(idx) })
                 {
-                    selectSubtitleTrack(exact.mpvTrackID)
+                    selectSubtitleTrack(exact.mpvTrackID, userInitiated: false)
                     appliedSub = true
                 }
             }
@@ -587,6 +679,9 @@ public final class MpvMetalPlayerEngine: ObservableObject {
         desiredPlayIntentDuringPiPHandoff = state.isActivePlaying
         macPlaybackOwner = .handingOff
 
+        if pendingTeardownTask != nil || deferredLoadRequestAfterTeardown != nil {
+            deferredPauseIntentDuringTeardown = true
+        }
         if let handle = mpvHandle {
             var pauseFlag: Int32 = 1
             _ = mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &pauseFlag)
@@ -661,9 +756,11 @@ public final class MpvMetalPlayerEngine: ObservableObject {
     public func endOnDemandPiPHandoffIfNeeded() {
         #if os(macOS)
         guard macPlaybackOwner != .mpv else { return }
+        let wasHandingOff = (macPlaybackOwner == .handingOff)
         pipHandoffGeneration &+= 1
         let resumedSec = pipCompanionPlayer.currentTime().seconds
-        let wasPlaying = pipCompanionPlayer.rate > 0
+        // Preserve original play intent if PiP handoff is cancelled while AVPlayerItem is still loading (`[R12-CD-P2-03]`)!
+        let wasPlaying = wasHandingOff ? desiredPlayIntentDuringPiPHandoff : (pipCompanionPlayer.rate > 0)
         teardownMacPiPObservers()
         macPlaybackOwner = .mpv
         pipCompanionPlayer.pause()
@@ -827,6 +924,19 @@ public final class MpvMetalPlayerEngine: ObservableObject {
     #endif
 
     public func play() {
+        // Never blindly promote `.idle` or `.failed` into `.playing` (and hold DisplaySleepPreventer)
+        // when Lock Screen / AirPods media keys fire after a stream error or before load (`[C8-P2-3]`)!
+        switch state {
+        case .idle, .failed:
+            return
+        default:
+            break
+        }
+        // Rewind to 0s when play() is invoked from `.ended` (e.g. iOS PiP, Lock Screen, Control Center,
+        // or AirPods media key) so playback restarts cleanly instead of re-firing EOF (`[C7-P1-02]`)!
+        if state == .ended {
+            seek(to: 0, userInitiated: true)
+        }
         #if os(macOS)
         if macPlaybackOwner == .handingOff {
             desiredPlayIntentDuringPiPHandoff = true
@@ -841,17 +951,32 @@ public final class MpvMetalPlayerEngine: ObservableObject {
             }
             pipCompanionPlayer.playImmediately(atRate: Float(playbackSpeed))
         } else {
-            guard let handle = mpvHandle else { return }
+            deferredPauseIntentDuringTeardown = false
+            guard let handle = mpvHandle else {
+                if deferredLoadRequestAfterTeardown != nil || pendingTeardownTask != nil {
+                    state = .playing
+                    sleepPreventer.update(for: .playing)
+                }
+                return
+            }
             var pauseFlag: Int32 = 0
             _ = mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &pauseFlag)
         }
-        #elseif os(iOS)
-        iosFFmpegBackend?.play()
-        #else
-        pipCompanionPlayer.playImmediately(atRate: Float(playbackSpeed))
-        #endif
         state = .playing
         sleepPreventer.update(for: .playing)
+        #elseif os(iOS)
+        iosFFmpegBackend?.play()
+        // While iOS worker is actively loading or rebuffering, let the worker's own ready callback promote `.playing`
+        // so we never mask buffering spinners or lock display sleep prematurely (`[C8-P2-3]`).
+        if state != .loading && state != .buffering {
+            state = .playing
+            sleepPreventer.update(for: .playing)
+        }
+        #else
+        pipCompanionPlayer.playImmediately(atRate: Float(playbackSpeed))
+        state = .playing
+        sleepPreventer.update(for: .playing)
+        #endif
     }
 
     public func pause() {
@@ -865,6 +990,9 @@ public final class MpvMetalPlayerEngine: ObservableObject {
         } else if macPlaybackOwner == .avPictureInPicture {
             pipCompanionPlayer.pause()
         }
+        if pendingTeardownTask != nil || deferredLoadRequestAfterTeardown != nil {
+            deferredPauseIntentDuringTeardown = true
+        }
         if let handle = mpvHandle {
             var pauseFlag: Int32 = 1
             _ = mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &pauseFlag)
@@ -874,12 +1002,35 @@ public final class MpvMetalPlayerEngine: ObservableObject {
         #else
         pipCompanionPlayer.pause()
         #endif
-        if state != .idle && state != .ended {
+        if state != .idle && state != .ended && !state.isFailed {
             state = .paused
         }
         sleepPreventer.update(for: .paused)
-        onPositionMilestone?(currentTimeSec, true)
+        if state != .idle && !state.isFailed {
+            onPositionMilestone?(currentTimeSec, true)
+        }
     }
+
+    internal func _setEndedStateForTesting(durationSec: Double) {
+        self.durationSec = durationSec
+        self.currentTimeSec = durationSec
+        self.state = .ended
+    }
+
+    internal func _setFailedStateForTesting(_ message: String = "Test stream failure") {
+        self.state = .failed(message)
+        sleepPreventer.update(for: self.state)
+    }
+
+    #if os(iOS)
+    internal func _simulateIOSRebufferingLockForTesting() {
+        iosFFmpegBackend?._simulateRebufferingLockForTesting()
+    }
+
+    internal var _isIOSRebufferingLockedForTesting: Bool {
+        iosFFmpegBackend?._isRebufferingLockedForTesting ?? false
+    }
+    #endif
 
     public func togglePlayPause() {
         if state == .ended {
@@ -895,6 +1046,7 @@ public final class MpvMetalPlayerEngine: ObservableObject {
     }
 
     public func seek(to positionSec: Double, userInitiated: Bool = false) {
+        guard !state.isFailed, state != .idle else { return }
         let upper = durationSec > 0 ? durationSec : max(positionSec, 0)
         let clamped = max(0, min(upper, positionSec))
         #if os(macOS)
@@ -921,6 +1073,16 @@ public final class MpvMetalPlayerEngine: ObservableObject {
         let cm = CMTime(seconds: clamped, preferredTimescale: 600)
         pipCompanionPlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
         #endif
+        // Exit `.ended` immediately when seeking back before EOF so subsequent `togglePlayPause()` resumes from the sought position instead of resetting to 00:00 (`[CD-P1-02]`)!
+        if state == .ended && (durationSec <= 0 || clamped < max(0, durationSec - 0.25)) {
+            #if os(macOS)
+            let isPaused = mpvHandle.flatMap { getBoolProperty("pause", on: $0) } ?? true
+            state = isPaused ? .paused : .playing
+            #else
+            state = .paused
+            #endif
+            sleepPreventer.update(for: state)
+        }
         if userInitiated {
             onUserSeeked?(clamped)
         }
@@ -928,6 +1090,8 @@ public final class MpvMetalPlayerEngine: ObservableObject {
     }
 
     public func stepFrame(forward: Bool) {
+        // Protect terminal `.failed` recovery UI and `.idle` state from `,`/`.` frame-step shortcuts (`[R12-CD-P2-01]`)!
+        guard !state.isFailed, state != .idle else { return }
         #if os(macOS)
         if macPlaybackOwner == .avPictureInPicture, let item = pipCompanionPlayer.currentItem {
             pipCompanionPlayer.pause()
@@ -1058,7 +1222,7 @@ public final class MpvMetalPlayerEngine: ObservableObject {
         #endif
     }
 
-    public func selectAudioTrack(_ mpvTrackID: Int) {
+    public func selectAudioTrack(_ mpvTrackID: Int, userInitiated: Bool = true) {
         #if os(macOS)
         if let handle = mpvHandle {
             guard mpv_set_property_string(handle, "aid", String(mpvTrackID)) >= 0 else { return }
@@ -1078,10 +1242,12 @@ public final class MpvMetalPlayerEngine: ObservableObject {
         }
         selectedAudioTrackID = mpvTrackID
         #endif
-        onTrackSelectionChanged?(selectedAudioTrackID, selectedSubtitleTrackID)
+        if userInitiated {
+            onTrackSelectionChanged?(selectedAudioTrackID, selectedSubtitleTrackID)
+        }
     }
 
-    public func selectSubtitleTrack(_ mpvTrackID: Int?) {
+    public func selectSubtitleTrack(_ mpvTrackID: Int?, userInitiated: Bool = true) {
         #if os(macOS)
         if let handle = mpvHandle {
             if let id = mpvTrackID, id > 0 {
@@ -1143,7 +1309,9 @@ public final class MpvMetalPlayerEngine: ObservableObject {
             currentSubtitleText = ""
             currentSubtitleBitmap = nil
         }
-        onTrackSelectionChanged?(selectedAudioTrackID, selectedSubtitleTrackID)
+        if userInitiated {
+            onTrackSelectionChanged?(selectedAudioTrackID, selectedSubtitleTrackID)
+        }
     }
 
     @discardableResult
@@ -1164,6 +1332,16 @@ public final class MpvMetalPlayerEngine: ObservableObject {
                 NSLocalizedDescriptionKey: "字幕文件不存在或无读取权限",
             ])
         }
+        // Enforce subtitle file size ceiling BEFORE staging copy to prevent temp-dir disk bloat (`[C8-P2-6]`)
+        let maxSubtitleBytes = (ext == "sub") ? (64 * 1024 * 1024) : (12 * 1024 * 1024)
+        if let sizeVal = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+           sizeVal > maxSubtitleBytes
+        {
+            let limitMB = maxSubtitleBytes / (1024 * 1024)
+            throw NSError(domain: "FramaPlayerKit", code: -4, userInfo: [
+                NSLocalizedDescriptionKey: "字幕文件体积超出 \(limitMB) MB 上限，已拒绝导入",
+            ])
+        }
 
         // Copy security-scoped external subtitle into app temp cache so libmpv/AVFoundation can read freely
         let stagedDir = FileManager.default.temporaryDirectory.appendingPathComponent("FramaStagedSubs", isDirectory: true)
@@ -1180,20 +1358,54 @@ public final class MpvMetalPlayerEngine: ObservableObject {
 
         let label = fileURL.lastPathComponent
         #if os(macOS)
-        let handle = try ensureInitialized()
-        if (try? command(["sub-add", stagedURL.path, "select", label], on: handle)) != nil {
-            refreshTrackLists()
-            if let mounted = subtitleTracks.last {
-                if !parsedCues.isEmpty {
-                    externalCueTable[mounted.mpvTrackID] = parsedCues
+        if !isHeadless {
+            if pendingTeardownTask != nil || deferredLoadRequestAfterTeardown != nil {
+                // Respect the teardown serialization gate so a second `mpv_handle` NEVER shares `wid`;
+                // return a deferred descriptor without falling through into iOS synthetic track creation (`[CD-P2-03]`)!
+                deferredLocalSubtitlesAfterTeardown.append((label: label, url: stagedURL))
+                return FramaPlayerTrack(
+                    id: "pending-local-\(stagedURL.lastPathComponent)",
+                    kind: .subtitle,
+                    mpvTrackID: 0,
+                    title: label,
+                    language: "本地",
+                    codec: ext.uppercased(),
+                    isExternal: true,
+                    isLocalFile: true,
+                    externalURL: stagedURL
+                )
+            } else {
+                let handle = try ensureInitialized()
+                if (try? command(["sub-add", stagedURL.path, "select", label], on: handle)) != nil {
+                    refreshTrackLists()
+                    if let mounted = subtitleTracks.last {
+                        if !parsedCues.isEmpty {
+                            externalCueTable[mounted.mpvTrackID] = parsedCues
+                        }
+                        selectedSubtitleTrackID = mounted.mpvTrackID
+                        updateActiveExternalSubtitleCue(at: currentTimeSec, forTrackID: mounted.mpvTrackID)
+                        return mounted
+                    }
+                } else {
+                    // File load is still in flight before `MPV_EVENT_FILE_LOADED`: queue with `shouldSelect: true`
+                    // and return without creating an orphan `local-1000` synthetic track (`[CD-P2-03]`)!
+                    pendingExternalSubtitles.append((generation: mpvLoadGeneration, label: label, language: "本地", url: stagedURL, shouldSelect: true))
+                    if let immediateCue = parsedCues.first(where: { currentTimeSec >= $0.start && currentTimeSec <= $0.end }) {
+                        currentSubtitleText = immediateCue.text
+                    }
+                    return FramaPlayerTrack(
+                        id: "pending-local-\(stagedURL.lastPathComponent)",
+                        kind: .subtitle,
+                        mpvTrackID: 0,
+                        title: label,
+                        language: "本地",
+                        codec: ext.uppercased(),
+                        isExternal: true,
+                        isLocalFile: true,
+                        externalURL: stagedURL
+                    )
                 }
-                selectedSubtitleTrackID = mounted.mpvTrackID
-                updateActiveExternalSubtitleCue(at: currentTimeSec, forTrackID: mounted.mpvTrackID)
-                return mounted
             }
-        } else {
-            // File load is still in flight before `MPV_EVENT_FILE_LOADED`: queue for automatic `sub-add` upon `FILE_LOADED`!
-            pendingExternalSubtitles.append((generation: mpvLoadGeneration, label: label, language: "本地", url: stagedURL))
         }
         #endif
 
@@ -1260,6 +1472,8 @@ public final class MpvMetalPlayerEngine: ObservableObject {
         #endif
     }
 
+    private var suppressNativeTextSubtitles: Bool = false
+
     public func setSubtitleBackdropBoxEnabled(_ enabled: Bool) {
         subtitleBackdropBoxEnabled = enabled
         #if os(macOS)
@@ -1268,6 +1482,19 @@ public final class MpvMetalPlayerEngine: ObservableObject {
         }
         #elseif os(tvOS)
         applyAVFoundationEmbeddedLegibleStyle()
+        #endif
+    }
+
+    /// Toggles `libmpv` native on-video subtitle drawing (`sub-visibility`) while preserving live `sub-text`
+    /// property observations so compact macOS mini windows (`360×204` / `480×270`) can render single-line primary
+    /// cues cleanly in SwiftUI without duplicate text (`[B9-P1-01]`)!
+    public func setSuppressNativeTextSubtitles(_ suppress: Bool) {
+        guard suppressNativeTextSubtitles != suppress else { return }
+        suppressNativeTextSubtitles = suppress
+        #if os(macOS)
+        if let handle = mpvHandle {
+            _ = mpv_set_property_string(handle, "sub-visibility", suppress ? "no" : "yes")
+        }
         #endif
     }
 
@@ -1314,6 +1541,7 @@ public final class MpvMetalPlayerEngine: ObservableObject {
     }
 
     public func setAudioOnlyBackgroundMode(_ enabled: Bool) {
+        guard isAudioOnlyBackground != enabled else { return }
         isAudioOnlyBackground = enabled
         #if os(macOS)
         guard let handle = mpvHandle else { return }
@@ -1326,6 +1554,12 @@ public final class MpvMetalPlayerEngine: ObservableObject {
                 itemTrack.isEnabled = !enabled
             }
         }
+        #endif
+    }
+
+    public func recoverForegroundRenderingIfNeeded() {
+        #if os(iOS)
+        iosFFmpegBackend?.recoverForegroundRenderingIfNeeded()
         #endif
     }
 
@@ -1416,8 +1650,114 @@ public final class MpvMetalPlayerEngine: ObservableObject {
         #endif
     }
 
+    /// Non-blocking async lossless frame capture for UI actions (`⌘S`): captures raw pixel bytes quickly
+    /// and moves 4K CGImage construction, PNG encoding & atomic disk write completely off `@MainActor` (`[CD-02]`),
+    /// using millisecond + monotonic counter filenames so rapid consecutive shots NEVER overwrite each other!
+    public func captureLosslessFrameAsync(
+        titlePrefix: String,
+        directory: URL? = nil,
+        includeSubtitles: Bool = true
+    ) async throws -> URL {
+        #if os(macOS)
+        let picturesBase = directory
+            ?? FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let outDir = directory != nil ? picturesBase : picturesBase.appendingPathComponent("Frama", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        let sanitizedTitle = titlePrefix
+            .replacingOccurrences(of: #"[^\p{Han}A-Za-z0-9_-]+"#, with: "_", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        let safePrefix = sanitizedTitle.isEmpty ? "Frama" : String(sanitizedTitle.prefix(40))
+        let totalMs = max(0, Int((currentTimeSec * 1000.0).rounded()))
+        let totalSec = totalMs / 1000
+        let fracMs = totalMs % 1000
+        screenshotSequenceCounter &+= 1
+        let timecode = String(
+            format: "%02d-%02d-%02d-%03d_%02llu",
+            totalSec / 3600,
+            (totalSec % 3600) / 60,
+            totalSec % 60,
+            fracMs,
+            screenshotSequenceCounter % 100
+        )
+        let outURL = outDir.appendingPathComponent("Frama_\(safePrefix)_\(timecode).png")
+
+        if macPlaybackOwner != .avPictureInPicture, let handle = mpvHandle {
+            let rawModes = includeSubtitles ? ["subtitles", "video", "window"] : ["video", "window"]
+            for mode in rawModes {
+                if let rawFrame = captureMpvRawScreenshotBuffer(mode: mode, on: handle) {
+                    try await Task.detached(priority: .userInitiated) {
+                        guard let pngData = Self.encodeRawScreenshotBufferToPNG(rawFrame) else {
+                            throw NSError(domain: "FramaPlayerKit", code: -6, userInfo: [
+                                NSLocalizedDescriptionKey: "无法编码无损 PNG 图像",
+                            ])
+                        }
+                        try pngData.write(to: outURL, options: .atomic)
+                    }.value
+                    return outURL
+                }
+            }
+            for mode in rawModes {
+                if (try? command(["screenshot-to-file", outURL.path, mode], on: handle)) != nil,
+                   FileManager.default.fileExists(atPath: outURL.path)
+                {
+                    return outURL
+                }
+            }
+        }
+
+        let fallbackAsset: AVAsset? = {
+            if let itemAsset = pipCompanionPlayer.currentItem?.asset {
+                return itemAsset
+            }
+            if let req = activeMediaRequest {
+                if !req.httpHeaders.isEmpty && !req.streamURL.isFileURL {
+                    return AVURLAsset(url: req.streamURL, options: ["AVURLAssetHTTPHeaderFieldsKey": req.httpHeaders])
+                }
+                return AVURLAsset(url: req.streamURL)
+            }
+            return nil
+        }()
+        if let asset = fallbackAsset {
+            let targetCM = CMTime(seconds: max(0, currentTimeSec), preferredTimescale: 600)
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.requestedTimeToleranceBefore = .zero
+            generator.requestedTimeToleranceAfter = .zero
+            if let (cgImg, _) = try? await generator.image(at: targetCM) {
+                try await Task.detached(priority: .userInitiated) {
+                    let bitmapRep = NSBitmapImageRep(cgImage: cgImg)
+                    guard let pngData = bitmapRep.representation(using: .png, properties: [:]) else {
+                        throw NSError(domain: "FramaPlayerKit", code: -6, userInfo: [
+                            NSLocalizedDescriptionKey: "无法编码无损 PNG 图像",
+                        ])
+                    }
+                    try pngData.write(to: outURL, options: .atomic)
+                }.value
+                return outURL
+            }
+        }
+        throw NSError(domain: "FramaPlayerKit", code: -5, userInfo: [
+            NSLocalizedDescriptionKey: "当前视频帧正在初始化硬件缓冲，请待画面播放后重试截帧",
+        ])
+        #else
+        throw NSError(domain: "FramaPlayerKit", code: -4, userInfo: [
+            NSLocalizedDescriptionKey: "桌面无损截帧仅在 macOS 客户端支持",
+        ])
+        #endif
+    }
+
     #if os(macOS)
-    private func captureMpvRawScreenshotPNG(mode: String, on handle: OpaquePointer) -> Data? {
+    private struct RawMpvScreenshotBuffer: Sendable {
+        let width: Int
+        let height: Int
+        let strideBytes: Int
+        let formatName: String
+        let pixelData: Data
+    }
+
+    private func captureMpvRawScreenshotBuffer(mode: String, on handle: OpaquePointer) -> RawMpvScreenshotBuffer? {
         let args = ["screenshot-raw", mode]
         var cStrings: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
         cStrings.append(nil)
@@ -1479,14 +1819,26 @@ public final class MpvMetalPlayerEngine: ObservableObject {
               height > 0,
               strideBytes >= width * 4,
               let rawData = pixelData,
-              rawData.count >= strideBytes * height,
-              let provider = CGDataProvider(data: rawData as CFData)
+              rawData.count >= strideBytes * height
         else {
+            return nil
+        }
+        return RawMpvScreenshotBuffer(
+            width: width,
+            height: height,
+            strideBytes: strideBytes,
+            formatName: formatName,
+            pixelData: rawData
+        )
+    }
+
+    private nonisolated static func encodeRawScreenshotBufferToPNG(_ buffer: RawMpvScreenshotBuffer) -> Data? {
+        guard let provider = CGDataProvider(data: buffer.pixelData as CFData) else {
             return nil
         }
 
         let bitmapInfo: CGBitmapInfo
-        switch formatName {
+        switch buffer.formatName {
         case "bgra":
             bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue)
         case "rgba":
@@ -1499,11 +1851,11 @@ public final class MpvMetalPlayerEngine: ObservableObject {
 
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         guard let cgImage = CGImage(
-            width: width,
-            height: height,
+            width: buffer.width,
+            height: buffer.height,
             bitsPerComponent: 8,
             bitsPerPixel: 32,
-            bytesPerRow: strideBytes,
+            bytesPerRow: buffer.strideBytes,
             space: colorSpace,
             bitmapInfo: bitmapInfo,
             provider: provider,
@@ -1515,6 +1867,11 @@ public final class MpvMetalPlayerEngine: ObservableObject {
         }
         let rep = NSBitmapImageRep(cgImage: cgImage)
         return rep.representation(using: .png, properties: [:])
+    }
+
+    private func captureMpvRawScreenshotPNG(mode: String, on handle: OpaquePointer) -> Data? {
+        guard let rawFrame = captureMpvRawScreenshotBuffer(mode: mode, on: handle) else { return nil }
+        return Self.encodeRawScreenshotBufferToPNG(rawFrame)
     }
     #endif
 
@@ -1635,6 +1992,10 @@ public final class MpvMetalPlayerEngine: ObservableObject {
         stagedTempSubtitleFiles.removeAll()
         externalCueTable.removeAll()
         #if os(macOS)
+        geometryRefreshTask?.cancel()
+        geometryRefreshTask = nil
+        deferredLoadRequestAfterTeardown = nil
+        deferredLoadSequence &+= 1
         queuedMpvLoadGenerations.removeAll()
         mpvGenerationByPlaylistEntryID.removeAll()
         activeMpvFileGeneration = 0
@@ -1944,7 +2305,11 @@ public final class MpvMetalPlayerEngine: ObservableObject {
         _ = mpv_set_option_string(handle, "embeddedfonts", "yes")
         _ = mpv_set_option_string(handle, "sub-ass", "yes")
         _ = mpv_set_option_string(handle, "sub-auto", "fuzzy")
-        _ = mpv_set_option_string(handle, "sub-margin-y", controlsOverlayVisible ? "148" : "44")
+        _ = mpv_set_option_string(handle, "sub-visibility", suppressNativeTextSubtitles ? "no" : "yes")
+        _ = mpv_set_option_string(handle, "sub-font", "PingFang SC")
+        _ = mpv_set_option_string(handle, "sub-font-size", "36")
+        let initialMarginY = max(22, min(220, Int((lastSubtitleBottomClearancePt * 720.0 / max(204.0, lastSubtitleViewportHeightPt)).rounded())))
+        _ = mpv_set_option_string(handle, "sub-margin-y", "\(initialMarginY)")
         _ = mpv_set_option_string(handle, "hr-seek", "yes")
         _ = mpv_set_option_string(handle, "cache", "yes")
         _ = mpv_set_option_string(handle, "demuxer-max-bytes", "160MiB")
@@ -2030,8 +2395,15 @@ public final class MpvMetalPlayerEngine: ObservableObject {
         queuedMpvLoadGenerations.append(thisGen)
         pendingExternalSubtitles.removeAll { $0.generation < thisGen }
         pendingExternalSubtitles.append(contentsOf: request.externalSubtitles.map {
-            (generation: thisGen, label: $0.label, language: $0.language, url: $0.url)
+            (generation: thisGen, label: $0.label, language: $0.language, url: $0.url, shouldSelect: false)
         })
+        if !deferredLocalSubtitlesAfterTeardown.isEmpty {
+            let deferredSubs = deferredLocalSubtitlesAfterTeardown
+            deferredLocalSubtitlesAfterTeardown.removeAll()
+            pendingExternalSubtitles.append(contentsOf: deferredSubs.map {
+                (generation: thisGen, label: $0.label, language: "本地", url: $0.url, shouldSelect: true)
+            })
+        }
 
         // Explicitly reset underlying mpv audio/subtitle sync offsets on every new media load (`[A8-P1-04]`)
         var zeroVal: Double = 0.0
@@ -2060,15 +2432,67 @@ public final class MpvMetalPlayerEngine: ObservableObject {
             _ = mpv_set_property_string(handle, "start", "none")
         }
 
-        var pauseFlag: Int32 = 0
+        let startPaused = deferredPauseIntentDuringTeardown
+        deferredPauseIntentDuringTeardown = false
+        var pauseFlag: Int32 = startPaused ? 1 : 0
         _ = mpv_set_property(handle, "pause", MPV_FORMAT_FLAG, &pauseFlag)
 
         let urlString = request.streamURL.isFileURL ? request.streamURL.path : request.streamURL.absoluteString
-        try command(["loadfile", urlString, "replace"], on: handle)
+        do {
+            // Capture deterministic `playlist_entry_id` returned synchronously by libmpv `loadfile` (`[C-P1-3]`)!
+            if let returnedEntryID = try loadfileReturningEntryID(urlString, on: handle) {
+                mpvGenerationByPlaylistEntryID[returnedEntryID] = thisGen
+                queuedMpvLoadGenerations.removeAll { $0 == thisGen }
+            }
+        } catch {
+            // Roll back queued generation immediately on `loadfile` failure so subsequent loads never skew!
+            queuedMpvLoadGenerations.removeAll { $0 == thisGen }
+            throw error
+        }
 
-        if isHeadless && state == .loading {
+        if startPaused {
+            state = .paused
+            sleepPreventer.update(for: .paused)
+        } else if isHeadless && state == .loading {
             state = .playing
         }
+    }
+
+    private func loadfileReturningEntryID(_ urlString: String, on handle: OpaquePointer) throws -> Int64? {
+        let args = ["loadfile", urlString, "replace"]
+        var cStrings: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
+        cStrings.append(nil)
+        defer {
+            for ptr in cStrings where ptr != nil {
+                free(ptr)
+            }
+        }
+        var resultNode = mpv_node()
+        let status = cStrings.withUnsafeBufferPointer { buffer -> Int32 in
+            var constPtrs: [UnsafePointer<CChar>?] = buffer.map { UnsafePointer($0) }
+            return constPtrs.withUnsafeMutableBufferPointer { mutableBuffer in
+                mpv_command_ret(handle, mutableBuffer.baseAddress, &resultNode)
+            }
+        }
+        if status < 0 {
+            let errMsg = String(cString: mpv_error_string(status))
+            throw NSError(domain: "FramaPlayerKit", code: Int(status), userInfo: [
+                NSLocalizedDescriptionKey: FramaRedactor.redactText("播放指令执行失败：\(errMsg)"),
+            ])
+        }
+        defer { mpv_free_node_contents(&resultNode) }
+        if resultNode.format == MPV_FORMAT_NODE_MAP, let listPtr = resultNode.u.list {
+            let map = listPtr.pointee
+            if map.num > 0, let keys = map.keys, let values = map.values {
+                for idx in 0..<Int(map.num) {
+                    guard let kPtr = keys[idx] else { continue }
+                    if String(cString: kPtr) == "playlist_entry_id", values[idx].format == MPV_FORMAT_INT64 {
+                        return values[idx].u.int64
+                    }
+                }
+            }
+        }
+        return nil
     }
 
     private func applyToneMappingOptions(_ mode: FramaToneMappingMode, on handle: OpaquePointer) {
@@ -2094,9 +2518,14 @@ public final class MpvMetalPlayerEngine: ObservableObject {
     }
 
     private func applyMpvSubtitleBackdropStyle(_ enabled: Bool, on handle: OpaquePointer) {
+        // In libmpv, `--sub-shadow-color` is an alias for `--sub-back-color`:
+        // NEVER set `#00000000` when `enabled == false` or outline-and-shadow drops shadow to invisible (`[B-P1-01]`)!
+        // When `enabled == true`, use comfortable `4.5` box padding with zero drop-shadow offset (`[R11-B-P1-1]`).
         _ = mpv_set_property_string(handle, "sub-border-style", enabled ? "background-box" : "outline-and-shadow")
-        _ = mpv_set_property_string(handle, "sub-back-color", enabled ? "#7E08080D" : "#00000000")
-        _ = mpv_set_property_string(handle, "sub-shadow-offset", enabled ? "0.6" : "1.8")
+        _ = mpv_set_property_string(handle, "sub-back-color", enabled ? "#7E08080D" : "#CC08080C")
+        _ = mpv_set_property_string(handle, "sub-border-size", enabled ? "4.5" : "2.2")
+        _ = mpv_set_property_string(handle, "sub-border-color", "#E608080C")
+        _ = mpv_set_property_string(handle, "sub-shadow-offset", enabled ? "0" : "1.6")
     }
 
     private func applyAspectModeOptions(_ mode: FramaAspectMode, on handle: OpaquePointer) {
@@ -2153,10 +2582,17 @@ public final class MpvMetalPlayerEngine: ObservableObject {
             case MPV_EVENT_START_FILE:
                 if let startPtr = event.data?.assumingMemoryBound(to: mpv_event_start_file.self) {
                     let entryID = startPtr.pointee.playlist_entry_id
-                    let associatedGen = queuedMpvLoadGenerations.isEmpty
-                        ? mpvLoadGeneration
-                        : queuedMpvLoadGenerations.removeFirst()
-                    mpvGenerationByPlaylistEntryID[entryID] = associatedGen
+                    // Look up exact deterministic `playlist_entry_id` captured from `mpv_command_ret` (NEVER inspect live `path` on historical events `[C-P1-3]`)!
+                    let associatedGen: UInt64
+                    if let exactGen = mpvGenerationByPlaylistEntryID[entryID] {
+                        associatedGen = exactGen
+                    } else if !queuedMpvLoadGenerations.isEmpty {
+                        associatedGen = queuedMpvLoadGenerations.removeFirst()
+                        mpvGenerationByPlaylistEntryID[entryID] = associatedGen
+                    } else {
+                        associatedGen = mpvLoadGeneration
+                        mpvGenerationByPlaylistEntryID[entryID] = associatedGen
+                    }
                     activeMpvFileGeneration = associatedGen
                 }
             case MPV_EVENT_FILE_LOADED:
@@ -2169,16 +2605,22 @@ public final class MpvMetalPlayerEngine: ObservableObject {
                 }
                 let generationSubs = pendingExternalSubtitles.filter { $0.generation == eventGen }
                 pendingExternalSubtitles.removeAll { $0.generation <= eventGen }
+                var mountedTargets = Set<String>()
                 for ext in generationSubs {
                     let subTarget = ext.url.isFileURL ? ext.url.path : ext.url.absoluteString
+                    guard mountedTargets.insert(subTarget).inserted else { continue }
+                    let modeFlag = ext.shouldSelect ? "select" : "auto"
                     try? command(
-                        ["sub-add", subTarget, "auto", ext.label, ext.language ?? "und"],
+                        ["sub-add", subTarget, modeFlag, ext.label, ext.language ?? "und"],
                         on: handle
                     )
                 }
                 for queuedSubURL in localMountedSubtitles {
+                    let path = queuedSubURL.path
+                    // Deduplicate against `generationSubs` so a subtitle dropped before FILE_LOADED never mounts twice (`[C-P2-04]`)
+                    guard mountedTargets.insert(path).inserted else { continue }
                     try? command(
-                        ["sub-add", queuedSubURL.path, "select", queuedSubURL.lastPathComponent],
+                        ["sub-add", path, "select", queuedSubURL.lastPathComponent],
                         on: handle
                     )
                 }
@@ -2188,7 +2630,7 @@ public final class MpvMetalPlayerEngine: ObservableObject {
                    pendingRememberedSelection == nil,
                    let firstExternal = subtitleTracks.first(where: \.isExternal)
                 {
-                    selectSubtitleTrack(firstExternal.mpvTrackID)
+                    selectSubtitleTrack(firstExternal.mpvTrackID, userInitiated: false)
                 }
                 refreshRealtimeDiagnostics()
                 let isPaused = getBoolProperty("pause", on: handle) ?? false
@@ -2228,6 +2670,7 @@ public final class MpvMetalPlayerEngine: ObservableObject {
         let name = String(cString: namePtr)
         switch name {
         case "time-pos":
+            guard macPlaybackOwner == .mpv else { break }
             if prop.format == MPV_FORMAT_DOUBLE, let dataPtr = prop.data {
                 let val = dataPtr.assumingMemoryBound(to: Double.self).pointee
                 if abs(val - currentTimeSec) >= 0.08 {
@@ -2245,11 +2688,13 @@ public final class MpvMetalPlayerEngine: ObservableObject {
                 }
             }
         case "duration":
+            guard macPlaybackOwner == .mpv else { break }
             if prop.format == MPV_FORMAT_DOUBLE, let dataPtr = prop.data {
                 let val = dataPtr.assumingMemoryBound(to: Double.self).pointee
                 if val > 0 { durationSec = val }
             }
         case "demuxer-cache-time":
+            guard macPlaybackOwner == .mpv else { break }
             if prop.format == MPV_FORMAT_DOUBLE, let dataPtr = prop.data {
                 let val = dataPtr.assumingMemoryBound(to: Double.self).pointee
                 bufferedTimeSec = max(currentTimeSec, val)
@@ -2258,12 +2703,14 @@ public final class MpvMetalPlayerEngine: ObservableObject {
             if prop.format == MPV_FORMAT_FLAG, let dataPtr = prop.data {
                 let paused = dataPtr.assumingMemoryBound(to: Int32.self).pointee != 0
                 // While macOS PiP owns playback, mpv is intentionally paused — ignore mpv pause events!
-                if macPlaybackOwner == .mpv && state != .ended && state != .idle {
+                // Also NEVER overwrite `.failed` with `.paused` (`[CD-01]`)!
+                if macPlaybackOwner == .mpv && state != .ended && state != .idle && !state.isFailed {
                     state = paused ? .paused : .playing
                     sleepPreventer.update(for: state)
                 }
             }
         case "paused-for-cache":
+            guard macPlaybackOwner == .mpv else { break }
             if prop.format == MPV_FORMAT_FLAG, let dataPtr = prop.data {
                 let buffering = dataPtr.assumingMemoryBound(to: Int32.self).pointee != 0
                 if buffering && state == .playing {
@@ -2276,10 +2723,14 @@ public final class MpvMetalPlayerEngine: ObservableObject {
         case "eof-reached":
             if prop.format == MPV_FORMAT_FLAG, let dataPtr = prop.data {
                 let eof = dataPtr.assumingMemoryBound(to: Int32.self).pointee != 0
-                if eof && (activeMpvFileGeneration == 0 || activeMpvFileGeneration == mpvLoadGeneration) {
+                if eof && state != .ended && !state.isFailed && (activeMpvFileGeneration == 0 || activeMpvFileGeneration == mpvLoadGeneration) {
                     state = .ended
                     sleepPreventer.releaseAssertion()
                     onPlaybackEnded?()
+                } else if !eof && state == .ended && macPlaybackOwner == .mpv {
+                    let paused = getBoolProperty("pause", on: handle) ?? true
+                    state = paused ? .paused : .playing
+                    sleepPreventer.update(for: state)
                 }
             }
         case "sub-text":
@@ -2470,6 +2921,10 @@ public final class MpvMetalPlayerEngine: ObservableObject {
             self.selectedAudioTrackID = meta.defaultAudioTrackID
             if (self.selectedSubtitleTrackID ?? 0) < 1000 && self.selectedSubtitleTrackID != 0 {
                 self.selectedSubtitleTrackID = meta.defaultSubtitleTrackID
+            } else {
+                // External subtitle (>= 1000) or explicit Off (0) already selected before metadata arrived:
+                // silence embedded subtitle decoder inside backend so it never wastes CPU (`[CD-08]`)!
+                self.iosFFmpegBackend?.selectEmbeddedSubtitleTrack(nil)
             }
             self.diagnostics.videoCodec = meta.videoCodec
             self.diagnostics.audioCodec = meta.audioCodec
@@ -2639,7 +3094,7 @@ public final class MpvMetalPlayerEngine: ObservableObject {
                 self.refreshTrackLists()
                 self.applyPendingRememberedTrackSelectionIfReady()
                 if self.selectedSubtitleTrackID == nil, let firstExt = loadedTracks.first {
-                    self.selectSubtitleTrack(firstExt.mpvTrackID)
+                    self.selectSubtitleTrack(firstExt.mpvTrackID, userInitiated: false)
                 }
             }
         }
@@ -2902,7 +3357,7 @@ public final class MpvMetalPlayerEngine: ObservableObject {
                 self.applyPendingRememberedTrackSelectionIfReady()
                 // Only auto-select first external subtitle when user/memory has NOT explicitly chosen or turned off (`0`)!
                 if self.selectedSubtitleTrackID == nil, let firstExt = loadedTracks.first {
-                    self.selectSubtitleTrack(firstExt.mpvTrackID)
+                    self.selectSubtitleTrack(firstExt.mpvTrackID, userInitiated: false)
                 }
             }
         }

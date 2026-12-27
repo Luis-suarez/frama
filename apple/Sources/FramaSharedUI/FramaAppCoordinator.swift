@@ -38,7 +38,31 @@ public final class FramaAppCoordinator: ObservableObject {
     }
     @Published public var lastLibrarySubSection: FramaNavigationSection = .movies
     @Published public var isMacSidebarExpanded: Bool = true
-    @Published public var activeDetailItemID: String?
+    /// Multi-level detail navigation stack (`[R12-A-P2-01]`): opening Movie B from Cast Filmography pushes onto stack
+    /// so tapping Back pops cleanly back to Series A instead of dropping straight to the root tab!
+    @Published public private(set) var detailNavigationStack: [String] = []
+    @Published public var activeDetailItemID: String? {
+        didSet {
+            if activeDetailItemID == nil {
+                detailNavigationStack.removeAll()
+            } else if let id = activeDetailItemID, detailNavigationStack.last != id {
+                detailNavigationStack.append(id)
+                if detailNavigationStack.count > 12 {
+                    detailNavigationStack.removeFirst(detailNavigationStack.count - 12)
+                }
+            }
+        }
+    }
+
+    public func popDetailNavigation() {
+        if detailNavigationStack.count > 1 {
+            detailNavigationStack.removeLast()
+            activeDetailItemID = detailNavigationStack.last
+        } else {
+            detailNavigationStack.removeAll()
+            activeDetailItemID = nil
+        }
+    }
     @Published public var isLoadingDetail: Bool = false
     @Published public private(set) var loadingSeasonNumber: Int?
     @Published public private(set) var seasonLoadErrorBySeason: [Int: String] = [:]
@@ -60,6 +84,57 @@ public final class FramaAppCoordinator: ObservableObject {
     @Published public var isPresentingChangeParentalPinSheet = false
     @Published public var isPresentingCellularOriginalAlert = false
     @Published public private(set) var cellularAlertAllowsPowerSaving1080p = true
+    @Published public var searchFocusRequestCounter: UInt64 = 0
+    @Published public var pendingFocusSearchField: Bool = false
+
+    public func requestFocusSearchField() {
+        guard !isPresentingPlayer, !hasAnyModalPresented else { return }
+        activeDetailItemID = nil
+        selectedSection = .search
+        pendingFocusSearchField = true
+        searchFocusRequestCounter &+= 1
+    }
+
+    /// True while a focusable SwiftUI interactive control (e.g. `ObsidianSettingsSlider` in Inspector)
+    /// Scoped Interactive Control Focus Token Bag (`[B-P1-04, B7-P1-03]`):
+    /// tracks when ANY SwiftUI Slider/Button/Toggle/Menu in the player owns macOS keyboard focus
+    /// so `Space`, arrow keys, and `Tab` NEVER hijack focused controls!
+    @Published public private(set) var activeInteractiveControlFocusTokens: Set<UUID> = []
+    private static let legacyInteractiveControlFocusToken = UUID()
+    public var isInteractiveControlFocused: Bool {
+        get { !activeInteractiveControlFocusTokens.isEmpty }
+        set { setInteractiveControlFocus(newValue, token: Self.legacyInteractiveControlFocusToken) }
+    }
+    public func setInteractiveControlFocus(_ focused: Bool, token: UUID) {
+        if focused {
+            activeInteractiveControlFocusTokens.insert(token)
+        } else {
+            activeInteractiveControlFocusTokens.remove(token)
+        }
+    }
+
+    public func clearAllInteractiveControlFocus() {
+        activeInteractiveControlFocusTokens.removeAll()
+        activeSliderFocusTokens.removeAll()
+    }
+
+    /// Distinguishes slider-only focus (arrow Left/Right adjust value while `Space`/`↑`/`↓` still control playback `[B-P1-03]`)
+    @Published public private(set) var activeSliderFocusTokens: Set<UUID> = []
+    public var isSliderControlFocused: Bool { !activeSliderFocusTokens.isEmpty }
+    public var isNonSliderInteractiveControlFocused: Bool {
+        !activeInteractiveControlFocusTokens.subtracting(activeSliderFocusTokens).isEmpty
+    }
+    public func setSliderControlFocus(_ focused: Bool, token: UUID) {
+        setInteractiveControlFocus(focused, token: token)
+        if focused {
+            activeSliderFocusTokens.insert(token)
+        } else {
+            activeSliderFocusTokens.remove(token)
+        }
+    }
+
+    /// Queued auto-retry flag set when user switches server route while playback failed (`[CD-P3-03]`).
+    private var shouldAutoRetryPlaybackAfterRouteSwitch: Bool = false
 
     /// Scoped Focus Token Bag (`[C9-P1-02]`): eliminates dangling `true` when `CinemaSearchView` unmounts
     /// and prevents Sheet-A delayed `.onDisappear` from clearing newly presented Sheet-B's focus lock!
@@ -76,6 +151,13 @@ public final class FramaAppCoordinator: ObservableObject {
             activeTextFocusTokens.remove(token)
         }
     }
+    /// Tracks local system `.fileImporter` dialogs (subtitle picker, `.frama` picker) so iPad/macOS
+    /// single-key player shortcuts NEVER steal keystrokes while a file sheet is open (`[R11-CD-P2-02]`).
+    @Published public var isLocalFilePickerPresented: Bool = false
+
+    /// Native Cast/Crew Filmography modal sheet that preserves the underlying detail screen & back-stack (`[R11-A-P1-05]`).
+    @Published public var activePersonFilmographyMember: CinemaCastMember?
+
     public var hasAnyModalPresented: Bool {
         isPresentingAddServer
             || isPresentingRouteProbe
@@ -87,12 +169,17 @@ public final class FramaAppCoordinator: ObservableObject {
             || isPresentingInitialParentalPinSetup
             || isPresentingChangeParentalPinSheet
             || isPresentingCellularOriginalAlert
+            || isLocalFilePickerPresented
+            || activePersonFilmographyMember != nil
     }
     @Published public var previousSectionBeforeDownloads: FramaNavigationSection = .home
 
     /// Explicit target server IDs so context-menu actions on non-active servers operate on the clicked server!
     @Published public var routeManagementTargetServerID: String?
     @Published public var tvPushTargetServerID: String?
+    /// When `true`, `TvPushAndConfigSyncView` elevates the encrypted `.frama` backup/restore card to the top
+    /// (used when opening from empty-state "导入配置备份" or `.frama` file drop `[A-P2-08]`)!
+    @Published public var tvPushWizardPrefersBackupSection: Bool = false
 
     /// Pending servers decoded from `.frama` backup waiting for one-step password / OAuth re-activation
     @Published public var pendingImportedServers: [ImportedServerHint] = []
@@ -225,17 +312,34 @@ public final class FramaAppCoordinator: ObservableObject {
     // MARK: - Active Cinema Playback Session State
 
     @Published public var isPresentingPlayer = false
+    @Published public var isMinimizedForActivePiP = false
+    /// Authoritative playback lifecycle predicate (`[C9-P1-01]`): true across both full-screen presentation
+    /// AND minimized active system PiP so Kids Mode isolation, progress milestones, cellular guard, server switch,
+    /// and termination flushing NEVER drop an active PiP session!
+    public var hasActivePlaybackSession: Bool {
+        isPresentingPlayer || isMinimizedForActivePiP || nowPlayingItem != nil
+    }
+    @Published public var isExternalAudioRouteActive = false
+    @Published public var isMacHeroScrolledPastHeader = false
     @Published public var isPlayerInspectorVisible = false
+    @Published public var activePlayerInspectorTab: PlayerInspectorTab = .tracks
     @Published public var isPlayerPureCleanMode = false
     @Published public var isPlayerTouchLocked = false
+    private var cachedNowPlayingArtwork: (itemID: String, data: Data)?
+    private var nowPlayingArtworkTask: Task<Void, Never>?
     /// Decoupled macOS window states (`[LOCK-FLOAT-VS-MINI-DECOUPLED]`, `[A9-P1-01]`):
     /// `isFloatOnTopEnabled` (`⌘⇧T`) pins current window size on top; `isMiniPlayerModeEnabled` (`⌘⇧M`) shrinks to `480×270` floating mini window.
     @Published public var isFloatOnTopEnabled = false
     @Published public var isMiniPlayerModeEnabled = false
+    /// Reflects manually resized macOS compact player windows (`< 660x380`) so `⌘I`, context menu,
+    /// `Esc`, and `⌘⇧M` never diverge into ghost-inspector state (`[R12-B-P1-04]`)!
+    @Published public var isCompactMacPlayerWindow = false
     @Published public private(set) var macWindowRestoreStandardCounter: UInt64 = 0
     public var suppressNextMiniWindowRestoreAnimation = false
     @Published public private(set) var screenshotFlashCounter: UInt64 = 0
-    @Published public var isSubtitleBackdropBoxEnabled: Bool = true {
+    /// Translucent dark ink box behind subtitles for extreme whiteout snow scenes;
+    /// defaults to `false` so standard & mini stages stay airy with crisp dual-shadow legibility (`[B8-P1-02]`).
+    @Published public var isSubtitleBackdropBoxEnabled: Bool = false {
         didSet {
             if !isHydratingPreferences {
                 preferencesStore.set(isSubtitleBackdropBoxEnabled, forKey: "frama.pref.subtitleBackdropBox")
@@ -309,7 +413,7 @@ public final class FramaAppCoordinator: ObservableObject {
     @Published public private(set) var transientPlayerHUD: TransientPlayerFeedbackHUD?
     private var undoActionClosure: (@MainActor () -> Void)?
     private var transientHUDDismissTask: Task<Void, Never>?
-    private var activeLocalSecurityScopedURL: URL?
+    public private(set) var activeLocalSecurityScopedURL: URL?
     public private(set) var activeSecurityScopedLeaseCount: Int = 0
     /// Optional deterministic test hook for verifying 1:1 App Sandbox security-scoped resource pairing outside sandboxed `.app` bundles.
     public var securityScopedResourceHooks: (start: (URL) -> Bool, stop: (URL) -> Void)?
@@ -330,19 +434,167 @@ public final class FramaAppCoordinator: ObservableObject {
             } else {
                 prev.stopAccessingSecurityScopedResource()
             }
+            Self.removeTemporaryInboxCopyIfApplicable(prev)
             activeLocalSecurityScopedURL = nil
             activeSecurityScopedLeaseCount = max(0, activeSecurityScopedLeaseCount - 1)
         }
     }
 
+    /// App Store Guideline 2.5.1 hygiene (`[C8-P1-3, R13-CD-P1-2]`): mark `Documents/Inbox/` excluded from iCloud backup
+    /// and sweep ONLY stale system-copied Inbox files older than `minAgeSeconds` (default 120s) so cold-start
+    /// AirDrop / WeChat / Mail `.onOpenURL` deliveries are NEVER deleted before the app opens them!
+    public static func sanitizeDocumentsInboxIfNeeded(
+        inDocumentsDirectory documentsDir: URL? = nil,
+        excludingActiveURL: URL? = nil,
+        excludingURLs: [URL] = [],
+        minAgeSeconds: TimeInterval = 120
+    ) {
+        let fm = FileManager.default
+        guard let docs = documentsDir ?? fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return
+        }
+        let inboxDir = docs.appendingPathComponent("Inbox", isDirectory: true)
+        guard fm.fileExists(atPath: inboxDir.path) else { return }
+        var mutableInbox = inboxDir
+        var rv = URLResourceValues()
+        rv.isExcludedFromBackup = true
+        try? mutableInbox.setResourceValues(rv)
+
+        var excludedPaths = Set(excludingURLs.map { $0.standardizedFileURL.path })
+        if let activePath = excludingActiveURL?.standardizedFileURL.path {
+            excludedPaths.insert(activePath)
+        }
+        let cutoffDate = Date().addingTimeInterval(-max(0, minAgeSeconds))
+        if let children = try? fm.contentsOfDirectory(
+            at: inboxDir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey]
+        ) {
+            for child in children {
+                let childPath = child.standardizedFileURL.path
+                if excludedPaths.contains(childPath) {
+                    continue
+                }
+                if minAgeSeconds > 0 {
+                    let values = try? child.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+                    let fileDate = values?.contentModificationDate ?? values?.creationDate ?? Date()
+                    if fileDate > cutoffDate {
+                        // Preserve fresh incoming cold-start `.onOpenURL` deliveries within the grace window!
+                        continue
+                    }
+                }
+                try? fm.removeItem(at: child)
+            }
+        }
+    }
+
+    /// Immediately removes a one-off copy inside `Documents/Inbox/` once imported or finished playing (`[C8-P1-3]`).
+    public static func removeTemporaryInboxCopyIfApplicable(_ fileURL: URL, inDocumentsDirectory documentsDir: URL? = nil) {
+        guard fileURL.isFileURL else { return }
+        let fm = FileManager.default
+        guard let docs = documentsDir ?? fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return
+        }
+        let inboxPrefix = docs.appendingPathComponent("Inbox", isDirectory: true).standardizedFileURL.path
+        let targetPath = fileURL.standardizedFileURL.path
+        if targetPath.hasPrefix(inboxPrefix + "/") {
+            try? fm.removeItem(atPath: targetPath)
+        }
+    }
+
+    /// Dynamic library genres derived from real active server catalog metadata (`[A8-P1-01]`):
+    /// supports Simplified/Traditional Chinese, English, or custom NAS tags instead of hardcoded demo keywords.
+    public func dynamicLibraryGenres(
+        for section: FramaNavigationSection,
+        forceFavoritesOnly: Bool = false,
+        itemsOverride: [CinemaCatalogItem]? = nil
+    ) -> [String] {
+        let kindFilter: CinemaMediaKind? = {
+            switch section {
+            case .movies: return .movie
+            case .series: return .series
+            default: return nil
+            }
+        }()
+        var counts: [String: Int] = [:]
+        var canonicalDisplay: [String: String] = [:]
+        let pool = itemsOverride ?? (visibleItems.isEmpty ? allItems : visibleItems)
+        for item in pool {
+            if let kindFilter, item.kind != kindFilter { continue }
+            if forceFavoritesOnly && !item.isFavorite { continue }
+            for rawGenre in item.genres {
+                let trimmed = rawGenre.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, trimmed != "本机影片" else { continue }
+                let key = trimmed.lowercased()
+                counts[key, default: 0] += 1
+                if canonicalDisplay[key] == nil {
+                    canonicalDisplay[key] = trimmed
+                }
+            }
+        }
+        if let activeSelected = libraryGenreFilter?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !activeSelected.isEmpty
+        {
+            let key = activeSelected.lowercased()
+            if canonicalDisplay[key] == nil {
+                canonicalDisplay[key] = activeSelected
+                counts[key] = max(1, counts[key, default: 0])
+            }
+        }
+        let sorted = counts
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return (canonicalDisplay[lhs.key] ?? lhs.key) < (canonicalDisplay[rhs.key] ?? rhs.key)
+            }
+            .compactMap { canonicalDisplay[$0.key] }
+        if !sorted.isEmpty {
+            return Array(sorted.prefix(18))
+        }
+        return ["动作", "科幻", "剧情", "喜剧", "悬疑", "犯罪", "冒险", "动画", "纪录", "家庭", "爱情", "战争"]
+    }
+
+    private var floatOnTopBeforeMiniMode: Bool = false
+
+    public func toggleFloatOnTopWithHUD() {
+        guard isPresentingPlayer else { return }
+        isFloatOnTopEnabled.toggle()
+        emitTransientPlayerHUD(
+            systemImage: isFloatOnTopEnabled ? "pin.fill" : "pin.slash",
+            text: isFloatOnTopEnabled ? "已开启窗口置顶" : "已取消窗口置顶"
+        )
+    }
+
     public func toggleMiniPlayerMode() {
         guard isPresentingPlayer else { return }
-        isMiniPlayerModeEnabled.toggle()
-        if isMiniPlayerModeEnabled {
+        // If user manually dragged the window into compact mini size (`< 660x380`), `⌘⇧M` restores standard window (`[R12-B-P1-04]`)!
+        if !isMiniPlayerModeEnabled && isCompactMacPlayerWindow {
+            requestRestoreStandardMacPlayerWindow()
+            return
+        }
+        #if os(macOS)
+        // Unified fullscreen-safe handoff for menu bar `⌘⇧M`, top-bar button, and video context menu (`[B-P1-02]`)!
+        if !isMiniPlayerModeEnabled,
+           let app = NSApp,
+           let mainWin = app.windows.first(where: { $0.identifier?.rawValue == "frama-main-workbench" }) ?? app.mainWindow,
+           mainWin.styleMask.contains(.fullScreen)
+        {
+            floatOnTopBeforeMiniMode = isFloatOnTopEnabled
+            isMiniPlayerModeEnabled = true
             isFloatOnTopEnabled = true
             isPlayerInspectorVisible = false
-            emitTransientPlayerHUD(systemImage: "rectangle.bottomthird.inset.filled", text: "已切换至迷你小窗")
+            mainWin.toggleFullScreen(nil)
+            emitTransientPlayerHUD(systemImage: "rectangle.inset.bottomright.filled", text: "正在退出全屏并切换至迷你小窗")
+            return
+        }
+        #endif
+        isMiniPlayerModeEnabled.toggle()
+        if isMiniPlayerModeEnabled {
+            floatOnTopBeforeMiniMode = isFloatOnTopEnabled
+            isFloatOnTopEnabled = true
+            isPlayerInspectorVisible = false
+            emitTransientPlayerHUD(systemImage: "rectangle.inset.bottomright.filled", text: "已切换至迷你小窗")
         } else {
+            // Restore prior float-on-top preference so exiting mini mode NEVER traps full window above all apps (`[MAC-B2-P1-05]`)!
+            isFloatOnTopEnabled = floatOnTopBeforeMiniMode
             emitTransientPlayerHUD(systemImage: "macwindow", text: "已还原标准播放窗口")
         }
     }
@@ -351,6 +603,7 @@ public final class FramaAppCoordinator: ObservableObject {
         guard isPresentingPlayer else { return }
         if isMiniPlayerModeEnabled {
             isMiniPlayerModeEnabled = false
+            isFloatOnTopEnabled = floatOnTopBeforeMiniMode
         }
         macWindowRestoreStandardCounter &+= 1
         emitTransientPlayerHUD(systemImage: "macwindow", text: "已还原标准播放窗口")
@@ -360,6 +613,7 @@ public final class FramaAppCoordinator: ObservableObject {
         if isMiniPlayerModeEnabled {
             suppressNextMiniWindowRestoreAnimation = true
             isMiniPlayerModeEnabled = false
+            isFloatOnTopEnabled = floatOnTopBeforeMiniMode
         }
     }
 
@@ -367,13 +621,15 @@ public final class FramaAppCoordinator: ObservableObject {
         guard isPresentingPlayer else { return }
         let title = nowPlayingItem?.title ?? "Frama"
         do {
-            let saved = try playerEngine.captureLosslessFrame(titlePrefix: title)
+            let saved = try await playerEngine.captureLosslessFrameAsync(titlePrefix: title)
             screenshotFlashCounter &+= 1
-            emitTransientPlayerHUD(systemImage: "camera.shutter.button.fill", text: "已保存截帧 \(saved.lastPathComponent)")
             #if os(macOS)
+            // Single clean Finder-linked Toast on macOS — avoids dual HUD + Toast overlap on mini windows (`[R11-B-P1-3]`).
             presentToast("已保存无损截帧 \(saved.lastPathComponent)", actionTitle: "在访达中显示") {
                 NSWorkspace.shared.activateFileViewerSelecting([saved])
             }
+            #else
+            emitTransientPlayerHUD(systemImage: "camera.shutter.button.fill", text: "已保存截帧 \(saved.lastPathComponent)")
             #endif
         } catch {
             presentToast("截帧失败：\(FramaRedactor.userFacingMessage(for: error))")
@@ -493,6 +749,8 @@ public final class FramaAppCoordinator: ObservableObject {
         ]
 
         // Restore persisted playback & subtitle rendering preferences across restarts (`[A7-P1-05]`)
+        // Mark `Documents/Inbox` backup-excluded without deleting fresh cold-start `.onOpenURL` payloads (`[R13-CD-P1-2]`).
+        Self.sanitizeDocumentsInboxIfNeeded(minAgeSeconds: 120)
         self.playerEngine.setSubtitleBackdropBoxEnabled(self.isSubtitleBackdropBoxEnabled)
         let savedSubScale = preferencesStore.double(forKey: "frama.pref.subtitleScale")
         if savedSubScale >= 0.6 && savedSubScale <= 2.0 {
@@ -537,9 +795,9 @@ public final class FramaAppCoordinator: ObservableObject {
 
     public func openMacSettingsWindow() {
         #if os(macOS)
-        if Bundle.main.bundleURL.pathExtension == "app" {
-            let opened = NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-                || NSApp.sendAction(Selector(("showPreferencesWindow:")), to: nil, from: nil)
+        if Bundle.main.bundleURL.pathExtension == "app", let app = NSApp {
+            let opened = app.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+                || app.sendAction(Selector(("showPreferencesWindow:")), to: nil, from: nil)
             if opened {
                 return
             }
@@ -578,6 +836,8 @@ public final class FramaAppCoordinator: ObservableObject {
         isPresentingPreferences = false
         isPresentingChangeParentalPinSheet = false
         isPresentingCellularOriginalAlert = false
+        pendingFollowUpModal = nil
+        shouldAutoRetryPlaybackAfterRouteSwitch = false
         pendingCellularPlaybackAction = nil
         pendingCellularPowerSavingAction = nil
         pendingImportedServers.removeAll()
@@ -585,6 +845,7 @@ public final class FramaAppCoordinator: ObservableObject {
         pendingScannedTvPairURL = ""
         routeManagementTargetServerID = nil
         tvPushTargetServerID = nil
+        tvPushWizardPrefersBackupSection = false
     }
 
     public func openDownloadsSection() {
@@ -879,7 +1140,13 @@ public final class FramaAppCoordinator: ObservableObject {
         let nonEpisodeVisible = visibleItems.filter { !$0.isEpisodeResumeCard }
         let basePool = nonEpisodeVisible.isEmpty ? visibleItems : nonEpisodeVisible
         let candidates = basePool.filter { $0.backdropArtwork != nil }
-        return Array((candidates.isEmpty ? basePool : candidates).prefix(4))
+        let pool = candidates.isEmpty ? basePool : candidates
+        // Avoid duplicating the first Continue Watching card directly beneath Hero slide #0 when alternatives exist (`[R12-A-P3-01]`)!
+        if let firstResumeID = continueWatchingItems.first?.id, pool.count > 1, pool.first?.id == firstResumeID {
+            let reordered = Array(pool.dropFirst()) + [pool[0]]
+            return Array(reordered.prefix(4))
+        }
+        return Array(pool.prefix(4))
     }
 
     public var continueWatchingItems: [CinemaCatalogItem] {
@@ -928,13 +1195,18 @@ public final class FramaAppCoordinator: ObservableObject {
         isPresentingRouteProbe = true
     }
 
-    public func openTvPushWizard(for serverID: String? = nil) {
+    public func openTvPushWizard(for serverID: String? = nil, focusBackupImport: Bool = false) {
         guard !isKidsModeActive && !isSwitchingProfile else {
             presentToast("儿童模式下已锁定客厅电视推送与备份设置")
             return
         }
         tvPushTargetServerID = serverID ?? activeServer?.id
+        tvPushWizardPrefersBackupSection = focusBackupImport
         isPresentingTvPushWizard = true
+    }
+
+    public func openBackupImportWizard() {
+        openTvPushWizard(for: nil, focusBackupImport: true)
     }
 
     public var activeDetailItem: CinemaCatalogItem? {
@@ -1285,7 +1557,7 @@ public final class FramaAppCoordinator: ObservableObject {
         activeDetailItemID = nil
         clearAllSensitiveModalsAndPendingPayloads()
 
-        if isPresentingPlayer {
+        if hasActivePlaybackSession {
             await stopAndClosePlayer()
         } else if enteringKids {
             nowPlaying.clearNowPlayingMetadataOnly()
@@ -1344,7 +1616,11 @@ public final class FramaAppCoordinator: ObservableObject {
         }
         // Second post-transition sweep guarantees zero modal/playback race could slip through await suspension (`[C6-P1-01]`)!
         clearAllSensitiveModalsAndPendingPayloads()
-        if isKidsModeActive && isPresentingPlayer && nowPlayingItem?.isKidsFriendly != true {
+        if isKidsModeActive && selectedSection == .profileAndSettings {
+            // Never leave iPad/iPhone stranded on the Settings surface after Settings sidebar entry is hidden (`[A-P1-06]`)!
+            selectedSection = .home
+        }
+        if isKidsModeActive && hasActivePlaybackSession && nowPlayingItem?.isKidsFriendly != true {
             await stopAndClosePlayer()
         }
         if shouldReloadLiveCatalog {
@@ -1478,6 +1754,99 @@ public final class FramaAppCoordinator: ObservableObject {
         return lower.contains("401") || lower.contains("unauthorized") || lower.contains("authfailed")
     }
 
+    /// Queued follow-up modal presented deterministically from the outgoing sheet's `onDismiss` callback,
+    /// eliminating fragile 180ms/220ms sleep races and same-frame UIKit sheet collisions (`[A-P1-03, CD-P1-01]`)!
+    public enum PendingFollowUpModal: Equatable {
+        case tvQRScanner
+        case tvPushWizard(scannedPairURL: String?)
+        case addServer
+        case reauthentication(serverID: String?)
+        case kidsExitPinPrompt
+        case enterKidsMode
+    }
+
+    public var pendingFollowUpModal: PendingFollowUpModal?
+
+    public func flushPendingFollowUpModalIfNeeded() {
+        if shouldAutoRetryPlaybackAfterRouteSwitch && !isPresentingRouteProbe {
+            shouldAutoRetryPlaybackAfterRouteSwitch = false
+            if isPresentingPlayer, case .failed = playerEngine.state {
+                Task { [weak self] in
+                    await self?.retryCurrentPlayback()
+                }
+            }
+        }
+        guard let next = pendingFollowUpModal else { return }
+        pendingFollowUpModal = nil
+        guard !isSwitchingProfile else { return }
+        switch next {
+        case .kidsExitPinPrompt:
+            requestExitKidsModeWithParentalGate()
+        case .enterKidsMode:
+            Task { [weak self] in
+                await self?.requestEnterKidsMode()
+            }
+        case .tvQRScanner:
+            guard !isKidsModeActive else { return }
+            isPresentingTvQRScanner = true
+        case .tvPushWizard(let scannedPairURL):
+            guard !isKidsModeActive else { return }
+            if let scannedPairURL, !scannedPairURL.isEmpty {
+                pendingScannedTvPairURL = scannedPairURL
+            }
+            isPresentingTvPushWizard = true
+        case .addServer:
+            guard !isKidsModeActive else { return }
+            isPresentingAddServer = true
+        case .reauthentication(let serverID):
+            guard !isKidsModeActive else { return }
+            reauthenticatingServerID = serverID ?? requiresReauthenticationServerID ?? activeServerID
+            isPresentingAddServer = true
+        }
+    }
+
+    public func requestTvPushWizardAfterQRScan(scannedPairURL: String) {
+        guard !isKidsModeActive && !isSwitchingProfile else { return }
+        pendingScannedTvPairURL = scannedPairURL
+        if isPresentingTvQRScanner {
+            pendingFollowUpModal = .tvPushWizard(scannedPairURL: scannedPairURL)
+            isPresentingTvQRScanner = false
+        } else {
+            isPresentingTvPushWizard = true
+        }
+    }
+
+    public func requestFollowUpModalAfterClosingCommandPalette(_ modal: PendingFollowUpModal) {
+        if isPresentingCommandPalette {
+            pendingFollowUpModal = modal
+            isPresentingCommandPalette = false
+        } else {
+            pendingFollowUpModal = modal
+            flushPendingFollowUpModalIfNeeded()
+        }
+    }
+
+    public func requestBackupImportAfterClosingAddServer() {
+        guard !isKidsModeActive && !isSwitchingProfile else { return }
+        tvPushWizardPrefersBackupSection = true
+        if isPresentingAddServer {
+            pendingFollowUpModal = .tvPushWizard(scannedPairURL: nil)
+            isPresentingAddServer = false
+        } else {
+            isPresentingTvPushWizard = true
+        }
+    }
+
+    public func requestTvQRScannerAfterCurrentSheetDismisses() {
+        guard !isKidsModeActive && !isSwitchingProfile else { return }
+        if isPresentingTvPushWizard {
+            pendingFollowUpModal = .tvQRScanner
+            isPresentingTvPushWizard = false
+        } else {
+            isPresentingTvQRScanner = true
+        }
+    }
+
     public func openReauthenticationSheet(for serverID: String? = nil) {
         guard !isKidsModeActive && !isSwitchingProfile else {
             presentToast("儿童模式下请先由家长验证后再更新服务器账号")
@@ -1486,15 +1855,11 @@ public final class FramaAppCoordinator: ObservableObject {
         let targetID = serverID ?? requiresReauthenticationServerID ?? activeServerID
         reauthenticatingServerID = targetID
         let hadSiblingSheetOpen = isPresentingRouteProbe || isPresentingPreferences || isPresentingTvPushWizard
-        isPresentingRouteProbe = false
-        isPresentingPreferences = false
-        isPresentingTvPushWizard = false
         if hadSiblingSheetOpen {
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 220_000_000)
-                guard let self, !self.isKidsModeActive, !self.isSwitchingProfile else { return }
-                self.isPresentingAddServer = true
-            }
+            pendingFollowUpModal = .reauthentication(serverID: targetID)
+            isPresentingRouteProbe = false
+            isPresentingPreferences = false
+            isPresentingTvPushWizard = false
         } else {
             isPresentingAddServer = true
         }
@@ -1680,26 +2045,29 @@ public final class FramaAppCoordinator: ObservableObject {
             presentToast("儿童模式下已锁定媒体源，请先由家长验证退出儿童模式")
             return
         }
-        // Invalidate ALL dependent async domains so stale search/detail/season responses cannot overwrite new server
+        // Issue `.serverSwitch` token BEFORE first `await` so rapid A->B switches NEVER invert order (`[C-P2-2]`)!
+        let token = generationTracker.issue(for: .serverSwitch)
         _ = generationTracker.issue(for: .catalogLoad)
         _ = generationTracker.issue(for: .libraryBrowse)
         _ = generationTracker.issue(for: .personFilmography)
         _ = generationTracker.issue(for: .genreExploration)
         _ = generationTracker.issue(for: .searchQuery)
         _ = generationTracker.issue(for: .detailLoad)
-        // Cleanly stop any active online stream from the outgoing server before Rust revokes its loopback relay (`[C9-P1-04]`)!
-        if isPresentingPlayer,
+        _ = generationTracker.issue(for: .seasonSwitch)
+        _ = generationTracker.issue(for: .routeProbe)
+        isPresentingCellularOriginalAlert = false
+        pendingCellularPlaybackAction = nil
+        pendingCellularPowerSavingAction = nil
+        // Cleanly stop any active online stream (including minimized PiP) before Rust revokes its loopback relay (`[C9-P1-01, C9-P1-04]`)!
+        if hasActivePlaybackSession,
            activeOfflinePlayingEntryID == nil,
            let playingServer = nowPlayingItem?.serverId,
            playingServer != serverID,
            playingServer != "local-files"
         {
             await stopAndClosePlayer()
+            guard generationTracker.isCurrent(token, for: .serverSwitch) else { return }
         }
-
-        _ = generationTracker.issue(for: .seasonSwitch)
-        _ = generationTracker.issue(for: .routeProbe)
-        let token = generationTracker.issue(for: .serverSwitch)
 
         activeServerID = serverID
         activeAuthContext = nil
@@ -1724,6 +2092,7 @@ public final class FramaAppCoordinator: ObservableObject {
         libraryGenreFilter = nil
         libraryDecadeFilter = .all
         statusErrorMessage = nil
+        requiresReauthenticationServerID = nil
 
         guard let descriptor = servers.first(where: { $0.id == serverID }) else { return }
 
@@ -1789,7 +2158,7 @@ public final class FramaAppCoordinator: ObservableObject {
             return
         }
         guard let srv = servers.first(where: { $0.id == serverID }) else { return }
-        if isPresentingPlayer && nowPlayingItem?.serverId == serverID {
+        if hasActivePlaybackSession && nowPlayingItem?.serverId == serverID {
             await stopAndClosePlayer()
         }
         if srv.isLiveCoreAccount, let coreClient {
@@ -1957,6 +2326,9 @@ public final class FramaAppCoordinator: ObservableObject {
             servers[refreshedIndex].routes[rIdx].isSelected = (servers[refreshedIndex].routes[rIdx].id == route.id)
         }
         servers[refreshedIndex].latencyMs = route.latencyMs
+        if isPresentingPlayer, case .failed = playerEngine.state, nowPlayingItem?.serverId == serverID {
+            shouldAutoRetryPlaybackAfterRouteSwitch = true
+        }
         presentToast("已切换至「\(route.label)」")
     }
 
@@ -2012,11 +2384,14 @@ public final class FramaAppCoordinator: ObservableObject {
         selectedDetailSourceID = item.sources.first?.id
         let initialSeasonGen = generationTracker.current(for: .seasonSwitch)
 
-        // If invoked from ⌘K while fullscreen player is presented, clear outgoing playing state synchronously
-        // so `selectSeason` immediately targets `activeDetailItem`, then finish async player teardown (`[C9-P2-01]`)!
+        // If invoked from ⌘K while fullscreen player is presented, clear outgoing playing state SYNCHRONOUSLY
+        // so rapid re-entry into playback NEVER gets wiped by a delayed async `stopAndClosePlayer()` (`[C-P1-04]`)!
         if isPresentingPlayer {
-            Task { @MainActor in
-                await self.stopAndClosePlayer()
+            let closingGen = resetPresentingPlayerStateSynchronously()
+            Task { @MainActor [weak self] in
+                guard let self, self.generationTracker.isCurrent(closingGen, for: .playbackLaunch) else { return }
+                await self.playerEngine.shutdownAsync()
+                await self.playbackEventQueue.flushAndWait()
             }
         }
 
@@ -2147,6 +2522,59 @@ public final class FramaAppCoordinator: ObservableObject {
                 self.seasonLoadErrorBySeason[seasonNumber] = userMsg
                 FramaLog.warning(FramaLog.ui, "Load season episodes failed: \(error.localizedDescription)")
             }
+        }
+    }
+
+    /// Opens a native Person Filmography sheet preserving the current detail screen and navigation stack (`[R11-A-P1-05]`).
+    public func openPersonFilmography(_ member: CinemaCastMember) {
+        activePersonFilmographyMember = member
+        selectedPersonFilter = member
+        livePersonCatalogItems = nil
+
+        guard let srv = activeServer, srv.isLiveCoreAccount, let coreClient else {
+            isLoadingPersonFilmography = false
+            return
+        }
+        let token = generationTracker.issue(for: .personFilmography)
+        let expectedProfile = activeProfileID
+        let expectedServer = srv.id
+        isLoadingPersonFilmography = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.generationTracker.isCurrent(token, for: .personFilmography) {
+                    self.isLoadingPersonFilmography = false
+                }
+            }
+            do {
+                let cards = try await coreClient.personItems(personId: member.id, personName: member.name)
+                guard self.generationTracker.isCurrent(token, for: .personFilmography),
+                      self.activeProfileID == expectedProfile,
+                      self.activeServerID == expectedServer
+                else { return }
+                let mapped = cards.map { self.mapLiveCard($0, serverID: expectedServer) }
+                self.registerCatalogItems(mapped)
+                self.livePersonCatalogItems = self.isKidsModeActive ? mapped.filter(\.isKidsFriendly) : mapped
+            } catch {
+                guard self.generationTracker.isCurrent(token, for: .personFilmography) else { return }
+                FramaLog.warning(FramaLog.ui, "Load person filmography failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    public func dismissPersonFilmography() {
+        activePersonFilmographyMember = nil
+        selectedPersonFilter = nil
+        livePersonCatalogItems = nil
+        isLoadingPersonFilmography = false
+    }
+
+    public func personFilmographyItems(for member: CinemaCastMember) -> [CinemaCatalogItem] {
+        if let live = livePersonCatalogItems {
+            return isKidsModeActive ? live.filter(\.isKidsFriendly) : live
+        }
+        return visibleItems.filter { item in
+            item.cast.contains { $0.id == member.id || $0.name == member.name }
         }
     }
 
@@ -2984,6 +3412,7 @@ public final class FramaAppCoordinator: ObservableObject {
     public func togglePictureInPicture() {
         Task { @MainActor in
             if pipController.isActive {
+                isMinimizedForActivePiP = false
                 _ = pipController.toggle()
                 playerEngine.endOnDemandPiPHandoffIfNeeded()
             } else {
@@ -2996,9 +3425,45 @@ public final class FramaAppCoordinator: ObservableObject {
                 if ready {
                     if !pipController.toggle() {
                         playerEngine.endOnDemandPiPHandoffIfNeeded()
+                    } else if (playerEngine.selectedSubtitleTrackID ?? 0) != 0 || !playerEngine.currentSubtitleText.isEmpty {
+                        // Clear non-blocking user expectation notice for system PiP overlay limitations (`[R13-A-P2-01]`)
+                        emitTransientPlayerHUD(systemImage: "pip.enter", text: "已开启系统画中画（悬浮窗暂不叠加外挂字幕）")
                     }
                 }
             }
+        }
+    }
+
+    /// Back-button action inside the player (`[A8-P1-02, UX-10]`):
+    /// while system PiP OR Audio-Only Background Drama mode is active, minimize the full-screen player stage
+    /// into the floating resume capsule so users can browse the library without killing audio or PiP!
+    public func minimizeOrClosePlayer() {
+        if pipController.isActive || playerEngine.isAudioOnlyBackground {
+            isMinimizedForActivePiP = true
+            isPlayerInspectorVisible = false
+            isPresentingPlayer = false
+            presentToast(
+                pipController.isActive
+                    ? "画中画仍在悬浮播放，轻点底部提示条或系统窗口可随时返回"
+                    : "后台听剧继续播放中，轻点底部悬浮条可随时返回画面"
+            )
+        } else {
+            Task { await stopAndClosePlayer() }
+        }
+    }
+
+    /// Restores full-screen player UI when the user taps the system PiP expand button or the in-app PiP banner (`[A8-P1-02]`).
+    /// Enforces Kids Mode isolation so adult content can NEVER re-open inside Kids Mode (`[C9-P1-01]`)!
+    public func restorePlayerFromPictureInPicture() {
+        isMinimizedForActivePiP = false
+        guard let item = nowPlayingItem else { return }
+        if isKidsModeActive && !item.isKidsFriendly {
+            Task { await stopAndClosePlayer() }
+            return
+        }
+        isPresentingPlayer = true
+        if pipController.isActive {
+            _ = pipController.toggle()
         }
     }
 
@@ -3259,6 +3724,11 @@ public final class FramaAppCoordinator: ObservableObject {
         hasDismissedOutroCountdownForCurrentSession = false
         isPlayerPureCleanMode = false
         remoteSubtitleCandidates = []
+        // Clear any prior minimized PiP session before launching a new item so old PiP teardown cannot kill the new launch (`[C9-P1-01]`)!
+        isMinimizedForActivePiP = false
+        if pipController.isActive {
+            pipController.stopIfActive()
+        }
         isPresentingPlayer = true
         playerEngine.setSubtitleBackdropBoxEnabled(isSubtitleBackdropBoxEnabled)
         activateNowPlayingSession()
@@ -3656,7 +4126,7 @@ public final class FramaAppCoordinator: ObservableObject {
         guard let item = nowPlayingItem,
               item.kind == .series,
               let currentEp = nowPlayingEpisode,
-              isPresentingPlayer
+              hasActivePlaybackSession
         else {
             return
         }
@@ -3670,7 +4140,7 @@ public final class FramaAppCoordinator: ObservableObject {
         let isStrictlyOffline = !offlineManager.isNetworkReachable
         if !isStrictlyOffline, item.isLiveCoreItem, let coreClient {
             if let ctx = try? await coreClient.episodePlaybackContext(itemId: currentEp.id) {
-                guard isPresentingPlayer,
+                guard hasActivePlaybackSession,
                       generationTracker.current(for: .playbackLaunch) == expectedLaunchGen,
                       activeProfileID == expectedProfile,
                       activeServerID == expectedServer,
@@ -3695,7 +4165,9 @@ public final class FramaAppCoordinator: ObservableObject {
                     // Always pass `sourceID: nil` across episode boundaries because each episode has its own
                     // distinct `MediaSource.Id` (Rust Core automatically matches preferred codec/resolution memory)!
                     await startPlayback(item: item, episode: nextDesc, sourceID: nil, restartFromZero: true)
-                    presentToast("正在连播 \(nextDesc.codeLabel) · \(nextDesc.title)")
+                    if hasActivePlaybackSession, nowPlayingEpisode?.id == nextDesc.id, !playerEngine.state.isFailed {
+                        emitTransientPlayerHUD(systemImage: "forward.end.fill", text: "正在连播 \(nextDesc.codeLabel) · \(nextDesc.title)")
+                    }
                     return
                 } else {
                     liveCurrentEpisodeHasNext = false
@@ -3703,7 +4175,7 @@ public final class FramaAppCoordinator: ObservableObject {
                     return
                 }
             }
-            guard isPresentingPlayer,
+            guard hasActivePlaybackSession,
                   generationTracker.current(for: .playbackLaunch) == expectedLaunchGen,
                   nowPlayingEpisode?.id == expectedEpID
             else {
@@ -3732,7 +4204,9 @@ public final class FramaAppCoordinator: ObservableObject {
         if let idx = seasonEps.firstIndex(where: { $0.id == currentEp.id }), idx + 1 < seasonEps.count {
             let nextEp = seasonEps[idx + 1]
             await startPlayback(item: item, episode: nextEp, sourceID: nil, restartFromZero: true)
-            presentToast("正在连播 \(nextEp.codeLabel) · \(nextEp.title)")
+            if isPresentingPlayer, nowPlayingEpisode?.id == nextEp.id, !playerEngine.state.isFailed {
+                emitTransientPlayerHUD(systemImage: "forward.end.fill", text: "正在连播 \(nextEp.codeLabel) · \(nextEp.title)")
+            }
             return
         }
         let sortedFutureSeasons = candidateSeasons.keys.sorted().filter { $0 > currentEp.seasonNumber }
@@ -3741,7 +4215,9 @@ public final class FramaAppCoordinator: ObservableObject {
         {
             selectedDetailSeason = nextSeasonNum
             await startPlayback(item: item, episode: firstOfNextSeason, sourceID: nil, restartFromZero: true)
-            presentToast("已跨季连播第 \(nextSeasonNum) 季 · \(firstOfNextSeason.codeLabel)")
+            if isPresentingPlayer, nowPlayingEpisode?.id == firstOfNextSeason.id, !playerEngine.state.isFailed {
+                emitTransientPlayerHUD(systemImage: "forward.end.fill", text: "已跨季连播第 \(nextSeasonNum) 季 · \(firstOfNextSeason.codeLabel)")
+            }
             return
         }
         emitTransientPlayerHUD(
@@ -3818,14 +4294,18 @@ public final class FramaAppCoordinator: ObservableObject {
         if let idx = seasonEps.firstIndex(where: { $0.id == currentEp.id }), idx > 0 {
             let prevEp = seasonEps[idx - 1]
             await startPlayback(item: item, episode: prevEp, sourceID: nil, restartFromZero: true)
-            presentToast("已切换至上一集 \(prevEp.codeLabel)")
+            if isPresentingPlayer, nowPlayingEpisode?.id == prevEp.id, !playerEngine.state.isFailed {
+                emitTransientPlayerHUD(systemImage: "backward.end.fill", text: "已切换至上一集 \(prevEp.codeLabel)")
+            }
             return
         }
         let prevSeasonNum = currentEp.seasonNumber - 1
         if prevSeasonNum >= 1, let prevSeasonEps = item.seasons[prevSeasonNum], let lastOfPrev = prevSeasonEps.last {
             selectedDetailSeason = prevSeasonNum
             await startPlayback(item: item, episode: lastOfPrev, sourceID: nil, restartFromZero: true)
-            presentToast("已切换至上一季 \(lastOfPrev.codeLabel)")
+            if isPresentingPlayer, nowPlayingEpisode?.id == lastOfPrev.id, !playerEngine.state.isFailed {
+                emitTransientPlayerHUD(systemImage: "backward.end.fill", text: "已切换至上一季 \(lastOfPrev.codeLabel)")
+            }
             return
         }
 
@@ -3846,7 +4326,9 @@ public final class FramaAppCoordinator: ObservableObject {
                     if let curIdx = mappedCurrent.firstIndex(where: { $0.id == currentEp.id }), curIdx > 0 {
                         let prevEp = mappedCurrent[curIdx - 1]
                         await startPlayback(item: item, episode: prevEp, sourceID: nil, restartFromZero: true)
-                        presentToast("已切换至上一集 \(prevEp.codeLabel)")
+                        if isPresentingPlayer, nowPlayingEpisode?.id == prevEp.id, !playerEngine.state.isFailed {
+                            emitTransientPlayerHUD(systemImage: "backward.end.fill", text: "已切换至上一集 \(prevEp.codeLabel)")
+                        }
                         return
                     }
                 }
@@ -3869,7 +4351,9 @@ public final class FramaAppCoordinator: ObservableObject {
                 if let lastOfPrev = mappedPrev.last {
                     selectedDetailSeason = prevSeasonNum
                     await startPlayback(item: item, episode: lastOfPrev, sourceID: nil, restartFromZero: true)
-                    presentToast("已切换至上一季 \(lastOfPrev.codeLabel)")
+                    if isPresentingPlayer, nowPlayingEpisode?.id == lastOfPrev.id, !playerEngine.state.isFailed {
+                        emitTransientPlayerHUD(systemImage: "backward.end.fill", text: "已切换至上一季 \(lastOfPrev.codeLabel)")
+                    }
                     return
                 }
             }
@@ -3942,8 +4426,24 @@ public final class FramaAppCoordinator: ObservableObject {
         )
     }
 
+    /// Online subtitle search is strictly scoped to live remote Emby / Jellyfin items per `DESIGN_SYSTEM.md` §2.4
+    /// (NEVER exposed for local video files opened via `⌘O`/drag-drop, offline/showcase items, nor Plex / fnOS servers `[B-P1-02]`)!
+    public var supportsOnlineSubtitleSearch: Bool {
+        guard let item = nowPlayingItem,
+              item.isLiveCoreItem,
+              item.localMediaFileURL == nil
+        else { return false }
+        let kind = servers.first(where: { $0.id == item.serverId })?.serverKind ?? activeServer?.serverKind
+        return kind == .emby || kind == .jellyfin
+    }
+
     public func searchOnlineSubtitles(language: String? = nil) async {
         guard let item = nowPlayingItem else { return }
+        guard supportsOnlineSubtitleSearch, let coreClient else {
+            remoteSubtitleCandidates = []
+            presentToast("当前片源或协议不支持服务器在线字幕搜索，可直接载入本地 .ass / .srt 字幕")
+            return
+        }
         let effectiveLanguage: String = {
             if let explicit = language?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
                 return explicit
@@ -3963,88 +4463,63 @@ public final class FramaAppCoordinator: ObservableObject {
             }
         }
 
-        if item.isLiveCoreItem, let coreClient {
-            let targetID = expectedEpisodeID ?? expectedItemID
-            do {
-                let list = try await coreClient.searchRemoteSubtitles(itemId: targetID, language: effectiveLanguage)
-                guard generationTracker.isCurrent(token, for: .subtitleSearch),
-                      nowPlayingItem?.id == expectedItemID,
-                      nowPlayingEpisode?.id == expectedEpisodeID
-                else { return }
-                remoteSubtitleCandidates = list
-                if list.isEmpty {
-                    presentToast("服务器未找到匹配的在线字幕")
-                }
-            } catch {
-                guard generationTracker.isCurrent(token, for: .subtitleSearch) else { return }
-                presentToast("在线字幕检索失败：\(FramaRedactor.userFacingMessage(for: error))")
+        let targetID = expectedEpisodeID ?? expectedItemID
+        do {
+            let list = try await coreClient.searchRemoteSubtitles(itemId: targetID, language: effectiveLanguage)
+            guard generationTracker.isCurrent(token, for: .subtitleSearch),
+                  nowPlayingItem?.id == expectedItemID,
+                  nowPlayingEpisode?.id == expectedEpisodeID
+            else { return }
+            remoteSubtitleCandidates = list
+            if list.isEmpty {
+                presentToast("服务器未找到匹配的在线字幕")
             }
-        } else {
-            remoteSubtitleCandidates = [
-                RemoteSubtitleCandidate(
-                    id: "sub-ass-bilingual-1",
-                    name: "\(item.title).简英双语.特效字幕.ass",
-                    providerName: "AssRt / OpenSubtitles",
-                    format: "ASS",
-                    language: "简英双语",
-                    downloadCount: 18420,
-                    communityRating: 9.6,
-                    isHashMatch: true
-                ),
-            ]
+        } catch {
+            guard generationTracker.isCurrent(token, for: .subtitleSearch) else { return }
+            presentToast("在线字幕检索失败：\(FramaRedactor.userFacingMessage(for: error))")
         }
     }
 
     public func downloadAndMountRemoteSubtitle(_ candidate: RemoteSubtitleCandidate) async {
-        guard let item = nowPlayingItem else { return }
-        if item.isLiveCoreItem {
-            guard canMutateActiveRemoteServer else {
-                presentToast("儿童模式下不可修改家庭媒体库在线字幕，可导入本机字幕文件")
-                return
-            }
-            if let coreClient {
-                let expectedProfile = activeProfileID
-                let expectedServer = item.serverId
-                let expectedLaunchTok = generationTracker.current(for: .playbackLaunch)
-                let expectedItemID = item.id
-                let expectedEpisodeID = nowPlayingEpisode?.id
-                let expectedSourceID = nowPlayingSource?.id
-                let wasPlayingBeforeDownload = playerEngine.state.isActivePlaying
-                let targetID = expectedEpisodeID ?? expectedItemID
-                do {
-                    try await coreClient.downloadRemoteSubtitle(itemId: targetID, subtitleId: candidate.id)
-                    guard isPresentingPlayer,
-                          activeProfileID == expectedProfile,
-                          activeServerID == expectedServer,
-                          generationTracker.isCurrent(expectedLaunchTok, for: .playbackLaunch),
-                          nowPlayingItem?.id == expectedItemID,
-                          nowPlayingEpisode?.id == expectedEpisodeID,
-                          nowPlayingSource?.id == expectedSourceID
-                    else { return }
-                    let exactSec = playerEngine.currentTimeSec
-                    presentToast("已下载在线字幕至媒体服，正在无缝加载新轨道…")
-                    await startPlayback(
-                        item: item,
-                        episode: nowPlayingEpisode,
-                        sourceID: expectedSourceID,
-                        restartFromZero: false,
-                        bypassCellularConfirm: true,
-                        explicitStartPositionSec: exactSec > 0.5 ? exactSec : nil
-                    )
-                    if !wasPlayingBeforeDownload {
-                        playerEngine.pause()
-                    }
-                } catch {
-                    presentToast("下载在线字幕失败：\(FramaRedactor.userFacingMessage(for: error))")
-                }
-                return
-            }
+        guard let item = nowPlayingItem, supportsOnlineSubtitleSearch, let coreClient else { return }
+        guard canMutateActiveRemoteServer else {
+            presentToast("儿童模式下不可修改家庭媒体库在线字幕")
+            return
         }
-        let subFile = FileManager.default.temporaryDirectory
-            .appendingPathComponent("frama-dl-\(candidate.id).ass")
-        let sampleASS = Self.sampleBilingualASS(title: item.title)
-        try? Data(sampleASS.utf8).write(to: subFile, options: .atomic)
-        mountScopedLocalSubtitle(fileURL: subFile)
+        let expectedProfile = activeProfileID
+        let expectedServer = item.serverId
+        let expectedLaunchTok = generationTracker.current(for: .playbackLaunch)
+        let expectedItemID = item.id
+        let expectedEpisodeID = nowPlayingEpisode?.id
+        let expectedSourceID = nowPlayingSource?.id
+        let wasPlayingBeforeDownload = playerEngine.state.isActivePlaying
+        let targetID = expectedEpisodeID ?? expectedItemID
+        do {
+            try await coreClient.downloadRemoteSubtitle(itemId: targetID, subtitleId: candidate.id)
+            guard isPresentingPlayer,
+                  activeProfileID == expectedProfile,
+                  activeServerID == expectedServer,
+                  generationTracker.isCurrent(expectedLaunchTok, for: .playbackLaunch),
+                  nowPlayingItem?.id == expectedItemID,
+                  nowPlayingEpisode?.id == expectedEpisodeID,
+                  nowPlayingSource?.id == expectedSourceID
+            else { return }
+            let exactSec = playerEngine.currentTimeSec
+            presentToast("已下载在线字幕至媒体服，正在无缝加载新轨道…")
+            await startPlayback(
+                item: item,
+                episode: nowPlayingEpisode,
+                sourceID: expectedSourceID,
+                restartFromZero: false,
+                bypassCellularConfirm: true,
+                explicitStartPositionSec: exactSec > 0.5 ? exactSec : nil
+            )
+            if !wasPlayingBeforeDownload {
+                playerEngine.pause()
+            }
+        } catch {
+            presentToast("下载在线字幕失败：\(FramaRedactor.userFacingMessage(for: error))")
+        }
     }
 
     public func setAudioOnlyBackgroundDramaMode(_ enabled: Bool) {
@@ -4211,10 +4686,11 @@ public final class FramaAppCoordinator: ObservableObject {
         }
     }
 
-    /// Idempotent serialized session teardown: cancels in-flight launch, shuts down player,
-    /// reports `.stopped` through FIFO `PlaybackEventSerialQueue`, and revokes loopback relay.
-    public func stopAndClosePlayer() async {
-        _ = generationTracker.issue(for: .playbackLaunch)
+    /// Synchronous player UI/session state teardown shared by `stopAndClosePlayer()` and `openDetail(for:)`
+    /// so closing a player IMMEDIATELY dismisses playback-scoped toasts, undo closures, and cellular alerts (`[A-01, C-P1-04]`).
+    @discardableResult
+    private func resetPresentingPlayerStateSynchronously() -> UInt64 {
+        let closingGen = generationTracker.issue(for: .playbackLaunch)
         _ = generationTracker.issue(for: .subtitleSearch)
         committedPlaybackSessionToken = 0
         activePlaybackLaunchTask?.cancel()
@@ -4228,6 +4704,7 @@ public final class FramaAppCoordinator: ObservableObject {
 
         pipController.stopIfActive()
         pipController.setAutomaticInlinePiPEnabled(true)
+        playerEngine.setSuppressNativeTextSubtitles(false)
         nowPlaying.deactivate()
         releaseActiveLocalSecurityScopedResource()
         cancelAutoNextCountdown(markDismissedForSession: false)
@@ -4235,25 +4712,39 @@ public final class FramaAppCoordinator: ObservableObject {
         transientHUDDismissTask?.cancel()
         transientHUDDismissTask = nil
         transientPlayerHUD = nil
+        // Dismiss any active player toast & undo closure (e.g. "正在连播..." / "已跳过片头[撤销]") + cellular closures
+        dismissToast()
+        isPresentingCellularOriginalAlert = false
+        pendingCellularPlaybackAction = nil
+        pendingCellularPowerSavingAction = nil
         activeOfflinePlayingEntryID = nil
         nowPlayingItem = nil
         nowPlayingEpisode = nil
         nowPlayingSource = nil
         isPresentingPlayer = false
+        isMinimizedForActivePiP = false
         isPlayerInspectorVisible = false
         isPlayerTouchLocked = false
         isFloatOnTopEnabled = false
         isMiniPlayerModeEnabled = false
+        isCompactMacPlayerWindow = false
         sleepTimerPreset = .off
 
         enqueueFinalizationForActiveLiveSession(positionSec: finalPos)
+        return closingGen
+    }
+
+    /// Idempotent serialized session teardown: cancels in-flight launch, shuts down player,
+    /// reports `.stopped` through FIFO `PlaybackEventSerialQueue`, and revokes loopback relay.
+    public func stopAndClosePlayer() async {
+        _ = resetPresentingPlayerStateSynchronously()
         await playerEngine.shutdownAsync()
         await playbackEventQueue.flushAndWait()
     }
 
     public func flushPendingPlaybackEventsBeforeTermination() async {
         releaseActiveLocalSecurityScopedResource()
-        if isPresentingPlayer {
+        if hasActivePlaybackSession {
             let finalPos = playerEngine.currentTimeSec
             persistLocalProgress(positionSec: finalPos, isStopping: true, explicitDurationSec: playerEngine.durationSec)
             if let plan = activeLivePlaybackPlan {
@@ -4375,6 +4866,38 @@ public final class FramaAppCoordinator: ObservableObject {
     public func handleAppEnteredBackground() {
         resumingForegroundDownloadIDs.removeAll()
         offlineManager.checkpointInFlightForBackgroundSuspension()
+        // Immediately persist active playback progress locally + into SQLite offline queue so an iOS Jetsam
+        // kill in background NEVER drops the last <=12s of online or offline watch progress (`[CD-03]`)!
+        if hasActivePlaybackSession {
+            let currentPos = playerEngine.currentTimeSec
+            persistLocalProgress(positionSec: currentPos, isStopping: false, explicitDurationSec: playerEngine.durationSec)
+            if let plan = activeLivePlaybackPlan, !isReusingParentServerInKidsMode, let coreClient {
+                let snapshotInput = PlaybackEventInput(
+                    clientSessionId: plan.clientSessionId,
+                    serverId: plan.serverId,
+                    itemId: plan.itemId,
+                    mediaSourceId: plan.mediaSourceId,
+                    playSessionId: plan.playSessionId,
+                    kind: .progress,
+                    positionMs: UInt64(max(0, currentPos) * 1000),
+                    isPaused: !playerEngine.state.isActivePlaying
+                )
+                let taskKey = UUID()
+                let bgTask = Task { @MainActor [weak self] in
+                    _ = try? await coreClient.persistStoppedPlaybackImmediately(snapshotInput)
+                    self?.pendingImmediatePersistenceTasks.removeValue(forKey: taskKey)
+                }
+                pendingImmediatePersistenceTasks[taskKey] = bgTask
+            }
+        }
+    }
+
+    /// Deterministically awaits all in-flight immediate SQLite snapshot tasks before iOS releases `beginBackgroundTask` (`[R11-CD-P2-05]`).
+    public func flushPendingImmediatePersistence() async {
+        let tasks = Array(pendingImmediatePersistenceTasks.values)
+        for task in tasks {
+            await task.value
+        }
     }
 
     public func handleAppBecameActive() {
@@ -4590,13 +5113,13 @@ public final class FramaAppCoordinator: ObservableObject {
             while remain > 0 && !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 if Task.isCancelled { return }
-                guard let self, self.isPresentingPlayer, self.sleepTimerPreset != .endOfEpisode else { return }
+                guard let self, self.hasActivePlaybackSession, self.sleepTimerPreset != .endOfEpisode else { return }
                 if self.playerEngine.state.isActivePlaying {
                     remain -= 1
                     self.autoNextCountdownRemainingSec = remain
                 }
             }
-            guard !Task.isCancelled, let self, self.isPresentingPlayer, self.sleepTimerPreset != .endOfEpisode else { return }
+            guard !Task.isCancelled, let self, self.hasActivePlaybackSession, self.sleepTimerPreset != .endOfEpisode else { return }
             self.outroCountdownTask = nil
             self.autoNextCountdownRemainingSec = nil
             self.hasDismissedOutroCountdownForCurrentSession = true
@@ -4696,18 +5219,36 @@ public final class FramaAppCoordinator: ObservableObject {
                     self?.playerEngine.seekRelative(by: delta)
                     self?.syncSystemNowPlayingMetadata()
                 },
-                onNextTrack: { [weak self] in
-                    guard let self else { return }
-                    self.activeEpisodeAdvanceTask?.cancel()
-                    self.activeEpisodeAdvanceTask = Task { await self.playNextEpisodeIfAvailable() }
-                }
+                // Omit `onNextTrack` on Lock Screen / Control Center so iOS ALWAYS keeps `±10s` skip controls
+                // in the primary slots and never presents a dead next-track button for movies (`[A7-P1-4]`)!
+                onNextTrack: nil
             )
         )
     }
 
     private func bindPlayerCallbacks() {
+        pipController.onRestoreUserInterface = { [weak self] in
+            self?.restorePlayerFromPictureInPicture()
+        }
+
         pipController.onDidStopPictureInPicture = { [weak self] in
-            self?.playerEngine.endOnDemandPiPHandoffIfNeeded()
+            guard let self else { return }
+            if self.isMinimizedForActivePiP {
+                // User dismissed the system PiP floating window while browsing the library -> tear down cleanly (`[A8-P1-02]`)!
+                Task { await self.stopAndClosePlayer() }
+                return
+            }
+            #if os(macOS)
+            let mainWindowVisible = (NSApp?.windows ?? []).contains { win in
+                win.identifier?.rawValue == "frama-main-workbench" && win.isVisible
+            }
+            if !mainWindowVisible {
+                // Prevent windowless ghost audio playback when macOS main window was closed during PiP (`[C8-P2-4]`)!
+                Task { await self.stopAndClosePlayer() }
+                return
+            }
+            #endif
+            self.playerEngine.endOnDemandPiPHandoffIfNeeded()
         }
 
         pipController.onFailedToStartPictureInPicture = { [weak self] _ in
@@ -4739,7 +5280,7 @@ public final class FramaAppCoordinator: ObservableObject {
         offlineManager.onEnteredCellularNetwork = { [weak self] in
             guard let self else { return }
             self.networkPolicyGeneration &+= 1
-            guard self.isPresentingPlayer,
+            guard self.hasActivePlaybackSession,
                   self.activeOfflinePlayingEntryID == nil,
                   let item = self.nowPlayingItem
             else {
@@ -4779,7 +5320,7 @@ public final class FramaAppCoordinator: ObservableObject {
 
         playerEngine.onFrequentTimeUpdate = { [weak self] posSec in
             guard let self,
-                  self.isPresentingPlayer,
+                  self.hasActivePlaybackSession,
                   self.committedPlaybackSessionToken != 0,
                   self.committedPlaybackSessionToken == self.generationTracker.current(for: .playbackLaunch)
             else { return }
@@ -4811,7 +5352,7 @@ public final class FramaAppCoordinator: ObservableObject {
 
         playerEngine.onPositionMilestone = { [weak self] posSec, isPaused in
             guard let self,
-                  self.isPresentingPlayer,
+                  self.hasActivePlaybackSession,
                   self.committedPlaybackSessionToken != 0,
                   self.committedPlaybackSessionToken == self.generationTracker.current(for: .playbackLaunch)
             else { return }
@@ -4922,7 +5463,7 @@ public final class FramaAppCoordinator: ObservableObject {
 
         playerEngine.onPlaybackEnded = { [weak self] in
             guard let self,
-                  self.isPresentingPlayer,
+                  self.hasActivePlaybackSession,
                   self.committedPlaybackSessionToken != 0,
                   self.committedPlaybackSessionToken == self.generationTracker.current(for: .playbackLaunch),
                   self.nowPlayingItem != nil
@@ -5024,23 +5565,66 @@ public final class FramaAppCoordinator: ObservableObject {
 
     private func syncSystemNowPlayingMetadata() {
         guard let item = nowPlayingItem else {
+            nowPlayingArtworkTask?.cancel()
+            nowPlayingArtworkTask = nil
+            cachedNowPlayingArtwork = nil
             nowPlaying.clearNowPlayingMetadataOnly()
             return
         }
         if isKidsModeActive && !item.isKidsFriendly {
+            nowPlayingArtworkTask?.cancel()
+            nowPlayingArtworkTask = nil
+            cachedNowPlayingArtwork = nil
             nowPlaying.clearNowPlayingMetadataOnly()
             return
         }
         let subtitle = nowPlayingEpisode.map { "\($0.codeLabel) · \($0.title)" }
             ?? "\(ObsidianPalette.serverKindDisplayName(activeServer?.serverKind ?? .emby)) · \(String(item.year))"
+        let artData: Data? = (cachedNowPlayingArtwork?.itemID == item.id) ? cachedNowPlayingArtwork?.data : nil
+        if artData == nil {
+            hydrateNowPlayingArtworkIfNeeded(for: item)
+        }
         nowPlaying.updateNowPlaying(
             title: item.title,
             subtitle: subtitle,
             currentSec: playerEngine.currentTimeSec,
             durationSec: max(playerEngine.durationSec, item.durationSec),
             playbackRate: playerEngine.playbackSpeed,
-            isPlaying: playerEngine.state.isActivePlaying
+            isPlaying: playerEngine.state.isActivePlaying,
+            artworkData: artData
         )
+    }
+
+    private func hydrateNowPlayingArtworkIfNeeded(for item: CinemaCatalogItem) {
+        let itemID = item.id
+        guard cachedNowPlayingArtwork?.itemID != itemID else { return }
+        guard let rawSource = item.posterArtwork ?? item.backdropArtwork, !rawSource.isEmpty else { return }
+        if rawSource.hasPrefix("bundle://") {
+            let fileName = String(rawSource.dropFirst("bundle://".count))
+            let ns = fileName as NSString
+            if let url = FramaSharedResources.bundle.url(
+                forResource: ns.deletingPathExtension,
+                withExtension: ns.pathExtension
+            ), let bytes = try? Data(contentsOf: url) {
+                cachedNowPlayingArtwork = (itemID: itemID, data: bytes)
+                return
+            }
+        }
+        guard rawSource.hasPrefix("http://") || rawSource.hasPrefix("https://") else { return }
+        let auth = activeAuthContext
+        let serverID = item.serverId
+        nowPlayingArtworkTask?.cancel()
+        nowPlayingArtworkTask = Task { @MainActor [weak self] in
+            let bytes = await OriginSafeImageLoader.shared.loadImageData(
+                rawURL: rawSource,
+                role: .poster,
+                authContext: auth,
+                expectedServerID: serverID
+            )
+            guard !Task.isCancelled, let self, let bytes, self.nowPlayingItem?.id == itemID else { return }
+            self.cachedNowPlayingArtwork = (itemID: itemID, data: bytes)
+            self.syncSystemNowPlayingMetadata()
+        }
     }
 
     private func mergeLiveCatalogData(home: HomeData, extraCards: [MediaCard], serverID: String) {
@@ -5168,7 +5752,12 @@ public final class FramaAppCoordinator: ObservableObject {
             target.seasons[k] = v
         }
         target.cast = detail.people.prefix(16).map { p in
-            CinemaCastMember(id: p.id, name: p.name, roleName: p.role ?? p.personType ?? "主创")
+            CinemaCastMember(
+                id: p.id,
+                name: p.name,
+                roleName: p.role ?? p.personType ?? "主创",
+                imageUrl: p.imageUrl
+            )
         }
     }
 

@@ -181,5 +181,87 @@ final class FramaCoreKitTests: XCTestCase {
         XCTAssertFalse(pinVault.verifyPin("2580"))
         XCTAssertTrue(pinVault.verifyPin("8642"))
     }
+
+    func testNAT64AllPrefixLengthsAndZeroSlash8BlockSSRFWithoutFalsePositives() {
+        let blockedHosts = [
+            "0.0.0.1",
+            "::ffff:0.0.0.1",
+            "64:ff9b::0.0.0.1",
+            "240.0.0.1",
+            "64:ff9b:1:7f00:0000:0100::",      // /48 -> 127.0.0.1
+            "64:ff9b:1:a9fe:00a9:fe00::",      // /48 -> 169.254.169.254
+            "64:ff9b:1:017f:0000:0001::",      // /56 -> 127.0.0.1
+            "64:ff9b:1:0001:00a9:fea9:fe00::", // /64 -> 169.254.169.254
+            "64:ff9b:1:1::7f00:1",             // non-zero subnet /96 -> 127.0.0.1
+            "64:ff9b:1:1::1",                  // non-zero subnet /96 -> 0.0.0.1
+        ]
+        for host in blockedHosts {
+            XCTAssertEqual(
+                OriginSafeImageLoader.classifyHostSecurityZone(host),
+                .loopbackOrBlocked,
+                "Expected \(host) to classify as loopbackOrBlocked"
+            )
+        }
+
+        let benignLocalNat64Hosts = [
+            "64:ff9b:1:1::8.8.8.8",
+            "64:ff9b:1:0808:0008:0800::",
+            "64:ff9b:1::10.0.0.1",
+            "64:ff9b:1:0001:000a:0000:0100::",
+        ]
+        for host in benignLocalNat64Hosts {
+            XCTAssertEqual(
+                OriginSafeImageLoader.classifyHostSecurityZone(host),
+                .privateLan,
+                "Expected benign local-use NAT64 \(host) to classify as privateLan"
+            )
+        }
+    }
+
+    func testStrictLoopbackSeparationAndRFC5737SSRFGuard() throws {
+        // Loopback origin must NEVER be allowed to pivot into link-local/metadata/multicast/RFC5737 ranges
+        let loopbackOrigin = ServerAuthContext(
+            serverId: "srv-loopback",
+            originScheme: "http",
+            originHost: "127.0.0.1",
+            originPort: 8096,
+            authHeaderName: "X-Emby-Token",
+            authorizationHeader: "tok",
+            secondaryHeaderName: nil,
+            secondaryHeaderValue: nil,
+            fnosSigningSecret: nil,
+            proxyUrl: nil
+        )
+        let forbiddenFromLoopback = [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://0.0.0.1:8080/poster.jpg",
+            "http://224.0.0.1/poster.jpg",
+            "http://240.0.0.1/poster.jpg",
+            "http://192.0.2.10/poster.jpg",
+            "http://198.51.100.20/poster.jpg",
+            "http://203.0.113.30/poster.jpg",
+            "http://[fe80::1]/poster.jpg",
+            "http://[::ffff:169.254.169.254]/poster.jpg",
+        ]
+        for raw in forbiddenFromLoopback {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertFalse(
+                OriginSafeImageLoader.isInitialOrCrossOriginTargetAllowed(
+                    targetURL: url,
+                    authContext: loopbackOrigin
+                ),
+                "Loopback origin must NOT access \(raw)"
+            )
+        }
+
+        // Strict loopback -> strict loopback cross-port remains allowed for local development proxies
+        let localSibling = try XCTUnwrap(URL(string: "http://127.0.0.1:8097/img.jpg"))
+        XCTAssertTrue(
+            OriginSafeImageLoader.isInitialOrCrossOriginTargetAllowed(
+                targetURL: localSibling,
+                authContext: loopbackOrigin
+            )
+        )
+    }
 }
 #endif
