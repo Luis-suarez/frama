@@ -38,6 +38,7 @@ impl EmbyCore {
         server_id: String,
         proxy_url: Option<String>,
     ) -> Result<ServerProfile, CoreError> {
+        self.ensure_not_kids_readonly_borrow()?;
         let clean_sid = server_id.trim();
         if clean_sid.is_empty() {
             return Err(CoreError::InvalidInput {

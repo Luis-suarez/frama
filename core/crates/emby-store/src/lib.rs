@@ -1238,6 +1238,29 @@ impl StoreInner {
         Ok(deleted > 0)
     }
 
+    pub fn is_offline_event_still_current(
+        &self,
+        expected_profile_id: &str,
+        event_id: i64,
+        expected_seq: u64,
+    ) -> Result<bool, StoreError> {
+        let active_pid = self.get_active_profile()?.id;
+        if active_pid != expected_profile_id {
+            return Ok(false);
+        }
+        let seq_i64 = i64::try_from(expected_seq).unwrap_or(i64::MAX);
+        let exists = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM offline_playback_events WHERE id = ?1 AND seq = ?2",
+                params![event_id, seq_i64],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        Ok(exists)
+    }
+
     /// Remove stale offline events superseded by a newer online report of the SAME local session instance.
     pub fn prune_superseded_offline_events(
         &self,

@@ -34,6 +34,9 @@ impl EmbyCore {
         intro_end_ms: Option<u64>,
         outro_duration_ms: Option<u64>,
     ) -> Result<(), CoreError> {
+        if self.is_kids_readonly_borrow() {
+            return Ok(());
+        }
         let clean_scope = series_id.trim();
         if clean_scope.is_empty() {
             return Err(CoreError::InvalidInput {
@@ -133,6 +136,11 @@ impl EmbyCore {
         item_id: String,
         subtitle_id: String,
     ) -> Result<(), CoreError> {
+        if self.is_kids_readonly_borrow() {
+            return Err(CoreError::InvalidInput {
+                detail: "儿童模式下不可修改家长媒体库字幕".to_string(),
+            });
+        }
         let active = self.require_active_server().await?;
         let kind = ServerKind::from_storage_key(&active.server_type);
         if !capabilities_for_server_kind(kind).supports_remote_subtitle_search {
@@ -164,6 +172,15 @@ impl EmbyCore {
         &self,
         guard: &PlaybackResolutionGuard,
     ) -> Result<(), CoreError> {
+        self.ensure_playback_resolution_current_with_mode(guard, true)
+            .await
+    }
+
+    pub(crate) async fn ensure_playback_resolution_current_with_mode(
+        &self,
+        guard: &PlaybackResolutionGuard,
+        enforce_exclusive_resolve_seq: bool,
+    ) -> Result<(), CoreError> {
         let expected_prof = guard.profile_id.clone();
         let expected_srv = guard.server_id.clone();
         let expected_url = guard.base_url.clone();
@@ -189,12 +206,15 @@ impl EmbyCore {
                 .map_err(|e| CoreError::Storage {
                     detail: e.to_string(),
                 })?;
-        let seq_current = self
-            .media_relay
-            .is_resolve_seq_current(guard.resolve_seq)
-            .map_err(|e| CoreError::Storage {
-                detail: e.to_string(),
-            })?;
+        let seq_current = if enforce_exclusive_resolve_seq {
+            self.media_relay
+                .is_resolve_seq_current(guard.resolve_seq)
+                .map_err(|e| CoreError::Storage {
+                    detail: e.to_string(),
+                })?
+        } else {
+            true
+        };
         if !same_owner || current_gen != guard.relay_generation || !seq_current {
             return Err(CoreError::InvalidInput {
                 detail: "播放解析期间成员空间、服务器或中继状态已变更，请重试".to_string(),
@@ -203,15 +223,6 @@ impl EmbyCore {
         Ok(())
     }
 
-    /// Enforce uniform URL safety policy across ALL playback paths (relay, direct, AND HLS)
-    /// and register an atomic per-session loopback media relay batch when enabled and compatible:
-    /// - Unsafe primary stream URLs (`userinfo`, restricted cross-origin IP/localhost, invalid scheme)
-    ///   abort playback outright and NEVER fall back to direct Android networking (P1-01).
-    /// - Unsafe external subtitle URLs are stripped from `external_subtitles` so Android never fetches them.
-    /// - HLS playlists (`.m3u8`) pass the same safety validation and then skip single-file loopback
-    ///   relay so relative media segments resolve via `EmbyOriginSafeHttp`.
-    /// - Only safe URLs encountering an ephemeral port bind failure (`RelayError::BindFailed`) may
-    ///   fall back to direct Android networking.
     pub(crate) async fn attach_media_relay_grants(
         &self,
         guard: &PlaybackResolutionGuard,
@@ -220,7 +231,56 @@ impl EmbyCore {
         auth_context: &ServerAuthContext,
         external_subtitles: &mut Vec<ExternalSubtitleTrack>,
     ) -> Result<Option<String>, CoreError> {
-        self.ensure_playback_resolution_current(guard).await?;
+        self.attach_media_relay_grants_with_policy(
+            guard,
+            client_session_id,
+            stream_url,
+            auth_context,
+            external_subtitles,
+            false,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn attach_media_relay_grants_with_policy(
+        &self,
+        guard: &PlaybackResolutionGuard,
+        client_session_id: &str,
+        stream_url: &str,
+        auth_context: &ServerAuthContext,
+        external_subtitles: &mut Vec<ExternalSubtitleTrack>,
+        relay_hls_playlists: bool,
+        require_relay_fail_closed: bool,
+    ) -> Result<Option<String>, CoreError> {
+        self.attach_media_relay_grants_full(
+            guard,
+            client_session_id,
+            stream_url,
+            auth_context,
+            external_subtitles,
+            relay_hls_playlists,
+            require_relay_fail_closed,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn attach_media_relay_grants_full(
+        &self,
+        guard: &PlaybackResolutionGuard,
+        client_session_id: &str,
+        stream_url: &str,
+        auth_context: &ServerAuthContext,
+        external_subtitles: &mut Vec<ExternalSubtitleTrack>,
+        relay_hls_playlists: bool,
+        require_relay_fail_closed: bool,
+        enforce_exclusive_resolve_seq: bool,
+    ) -> Result<Option<String>, CoreError> {
+        self.ensure_playback_resolution_current_with_mode(guard, enforce_exclusive_resolve_seq)
+            .await?;
 
         let relay_auth = RelayAuthSnapshot {
             server_id: auth_context.server_id.clone(),
@@ -235,7 +295,6 @@ impl EmbyCore {
             proxy_url: auth_context.proxy_url.clone(),
         };
 
-        // Uniform safety policy enforced BEFORE HLS or direct fallback can return raw URLs to Android.
         if let Err(RelayError::InvalidTarget(reason)) =
             validate_target_url_policy(stream_url, &relay_auth)
         {
@@ -245,28 +304,34 @@ impl EmbyCore {
         }
         external_subtitles.retain(|sub| validate_target_url_policy(&sub.url, &relay_auth).is_ok());
 
-        if is_hls_stream_url(stream_url) {
+        if is_hls_stream_url(stream_url) && !relay_hls_playlists {
             return Ok(None);
         }
 
-        let prof_id = guard.profile_id.clone();
-        let relay_enabled = self
-            .store
-            .run(move |db| {
-                db.get_profile_setting_for_profile(&prof_id, SETTING_ENABLE_LOCAL_MEDIA_RELAY)
-            })
-            .await
-            .ok()
-            .flatten()
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
-            .unwrap_or(true);
-        if !relay_enabled {
-            return Ok(None);
+        if !require_relay_fail_closed {
+            let prof_id = guard.profile_id.clone();
+            let relay_enabled = self
+                .store
+                .run(move |db| {
+                    db.get_profile_setting_for_profile(&prof_id, SETTING_ENABLE_LOCAL_MEDIA_RELAY)
+                })
+                .await
+                .ok()
+                .flatten()
+                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
+                .unwrap_or(true);
+            if !relay_enabled {
+                return Ok(None);
+            }
         }
 
         let batch = RelaySessionGrantBatch {
             expected_generation: guard.relay_generation,
-            resolve_seq: Some(guard.resolve_seq),
+            resolve_seq: if enforce_exclusive_resolve_seq {
+                Some(guard.resolve_seq)
+            } else {
+                None
+            },
             client_session_id: client_session_id.to_string(),
             auth: relay_auth,
             primary_stream: RelayGrantSpec {
@@ -284,7 +349,13 @@ impl EmbyCore {
 
         match self.media_relay.register_session_grants(batch).await {
             Ok(granted) => {
-                if let Err(stale_err) = self.ensure_playback_resolution_current(guard).await {
+                if let Err(stale_err) = self
+                    .ensure_playback_resolution_current_with_mode(
+                        guard,
+                        enforce_exclusive_resolve_seq,
+                    )
+                    .await
+                {
                     self.media_relay.revoke_session(client_session_id);
                     return Err(stale_err);
                 }
@@ -311,9 +382,18 @@ impl EmbyCore {
                     detail: format!("本地媒体中继内部状态异常，已中止播放：{msg}"),
                 })
             }
-            Err(RelayError::BindFailed(_)) => {
-                // Only validated targets encountering real ephemeral port bind failure may fall back to direct playback.
-                self.ensure_playback_resolution_current(guard).await?;
+            Err(RelayError::BindFailed(reason)) => {
+                if require_relay_fail_closed {
+                    self.media_relay.revoke_session(client_session_id);
+                    return Err(CoreError::Network {
+                        detail: format!("本地安全媒体中继绑定失败，已阻止无隔离直连：{reason}"),
+                    });
+                }
+                self.ensure_playback_resolution_current_with_mode(
+                    guard,
+                    enforce_exclusive_resolve_seq,
+                )
+                .await?;
                 Ok(None)
             }
         }

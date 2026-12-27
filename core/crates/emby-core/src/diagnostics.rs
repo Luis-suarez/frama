@@ -247,6 +247,7 @@ impl EmbyCore {
     }
 
     pub(crate) async fn clear_playback_failure_samples_impl(&self) -> Result<u32, CoreError> {
+        self.ensure_not_kids_readonly_borrow()?;
         Ok(self
             .store
             .run(|db| db.clear_playback_failure_samples())

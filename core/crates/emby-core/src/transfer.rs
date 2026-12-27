@@ -19,7 +19,10 @@ use crate::routing::{
     SETTING_ENABLE_LOCAL_MEDIA_RELAY, SETTING_SUBTITLE_BOTTOM, SETTING_SUBTITLE_SCALE,
     SETTING_SUBTITLE_STYLE, SETTING_UPDATE_SOURCE_URL,
 };
-use crate::types::{AppPreferences, ConfigImportReport, CoreError, ImportedServerHint, ServerKind};
+use crate::types::{
+    AppPreferences, AppleConfigImportReport, ConfigImportReport, CoreError, ImportedServerHint,
+    ServerKind,
+};
 use crate::EmbyCore;
 
 const CONFIG_PAYLOAD_PREFIX: &str = "FRAMA-CFG-V1:";
@@ -315,6 +318,7 @@ impl EmbyCore {
         &self,
         passphrase: String,
     ) -> Result<String, CoreError> {
+        self.ensure_not_kids_readonly_borrow()?;
         let store_snap = self
             .store
             .run(|db| {
@@ -391,6 +395,37 @@ impl EmbyCore {
         payload: String,
         passphrase: String,
     ) -> Result<ConfigImportReport, CoreError> {
+        self.ensure_not_kids_readonly_borrow()?;
+        let (report, _) = self
+            .import_encrypted_config_with_proxy_policy(payload, passphrase, false)
+            .await?;
+        Ok(report)
+    }
+
+    pub(crate) async fn import_encrypted_config_for_apple_impl(
+        &self,
+        payload: String,
+        passphrase: String,
+    ) -> Result<AppleConfigImportReport, CoreError> {
+        self.ensure_not_kids_readonly_borrow()?;
+        let (report, stripped_tv_proxy_count) = self
+            .import_encrypted_config_with_proxy_policy(payload, passphrase, true)
+            .await?;
+        Ok(AppleConfigImportReport {
+            source_profile_name: report.source_profile_name,
+            preferences_applied: report.preferences_applied,
+            merged_route_count: report.merged_route_count,
+            stripped_tv_proxy_count,
+            pending_servers: report.pending_servers,
+        })
+    }
+
+    async fn import_encrypted_config_with_proxy_policy(
+        &self,
+        payload: String,
+        passphrase: String,
+        strip_tv_proxies: bool,
+    ) -> Result<(ConfigImportReport, u32), CoreError> {
         // Capture target profile BEFORE PBKDF2 key derivation/decryption so switching profiles
         // during decryption cannot silently redirect import into the newly active profile (P1-04).
         let target_profile_id = self.store.run(|db| db.get_active_profile()).await?.id;
@@ -426,6 +461,7 @@ impl EmbyCore {
         let mut endpoint_merges: Vec<EndpointMergeCandidate> = Vec::new();
         let mut proxy_merges: Vec<(String, String)> = Vec::new();
         let mut pending_servers = Vec::new();
+        let mut stripped_tv_proxy_count: u32 = 0;
 
         for bm in snapshot.servers {
             let Some(kind) = ServerKind::try_from_storage_key(&bm.server_kind) else {
@@ -437,8 +473,16 @@ impl EmbyCore {
             };
             // Strict proxy validation on import: reject invalid proxy URLs outright instead of
             // silently dropping them to direct networking.
-            let clean_bm_proxy =
+            let validated_bm_proxy =
                 crate::proxy::normalize_optional_proxy_input(bm.proxy_url.as_deref())?;
+            let clean_bm_proxy = if strip_tv_proxies {
+                if validated_bm_proxy.is_some() {
+                    stripped_tv_proxy_count = stripped_tv_proxy_count.saturating_add(1);
+                }
+                None
+            } else {
+                validated_bm_proxy
+            };
 
             let clean_username = bm.username.trim();
             let matching_servers: Vec<_> = if clean_username.is_empty() {
@@ -588,11 +632,14 @@ impl EmbyCore {
             self.media_relay.revoke_all();
         }
 
-        Ok(ConfigImportReport {
-            source_profile_name: snapshot.profile_name,
-            preferences_applied: true,
-            merged_route_count,
-            pending_servers,
-        })
+        Ok((
+            ConfigImportReport {
+                source_profile_name: snapshot.profile_name,
+                preferences_applied: true,
+                merged_route_count,
+                pending_servers,
+            },
+            stripped_tv_proxy_count,
+        ))
     }
 }

@@ -271,6 +271,9 @@ impl EmbyCore {
         &self,
         input: PlaybackSelectionMemoryInput,
     ) -> Result<(), CoreError> {
+        if self.is_kids_readonly_borrow() {
+            return Ok(());
+        }
         let active = self.require_active_server().await?;
         let clean_item_id = input.item_id.trim();
         if clean_item_id.is_empty() {
@@ -496,7 +499,7 @@ impl EmbyCore {
         }
 
         // Persist explicit media source choice immediately so returning to Detail or replaying remembers it.
-        if requested_id.is_some() {
+        if requested_id.is_some() && !self.is_kids_readonly_borrow() {
             let now = now_epoch_secs();
             let source_name = normalize_opt_string(selected.name.as_deref());
             let source_badge = build_video_badge(selected);

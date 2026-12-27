@@ -253,6 +253,12 @@ pub struct MediaCard {
     pub played_percentage: Option<f64>,
     pub resume_position_ms: u64,
     pub duration_ms: Option<u64>,
+    pub official_rating: Option<String>,
+    pub genres: Vec<String>,
+    pub series_id: Option<String>,
+    pub season_number: Option<u32>,
+    pub episode_number: Option<u32>,
+    pub video_badge: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -300,6 +306,8 @@ pub struct MediaSourceSummary {
     pub size_bytes: Option<u64>,
     pub bitrate: Option<u64>,
     pub video_badge: Option<String>,
+    pub video_codec: Option<String>,
+    pub audio_summary: Option<String>,
     pub supports_direct_play: bool,
     pub supports_direct_stream: bool,
 }
@@ -321,6 +329,7 @@ pub struct ItemDetail {
     pub overview: Option<String>,
     pub year: Option<u32>,
     pub rating: Option<f32>,
+    pub official_rating: Option<String>,
     pub genres: Vec<String>,
     pub poster_url: Option<String>,
     pub backdrop_url: Option<String>,
@@ -438,6 +447,14 @@ pub struct RememberedTrackSelection {
     pub subtitle_codec: Option<String>,
     pub subtitle_track_index: Option<u32>,
     pub subtitle_external_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PlexDiscoveredServer {
+    pub name: String,
+    pub machine_identifier: String,
+    pub preferred_uri: String,
+    pub is_local: bool,
 }
 
 #[derive(Clone, uniffi::Record)]
@@ -650,6 +667,18 @@ pub struct ConfigImportReport {
     pub source_profile_name: String,
     pub preferences_applied: bool,
     pub merged_route_count: u32,
+    pub pending_servers: Vec<ImportedServerHint>,
+}
+
+/// Apple-specific configuration import report where any per-server LAN HTTP proxy carried from
+/// Android TV migration bundles is automatically stripped so macOS/iOS continue following the
+/// system network stack and split-tunnel rules.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct AppleConfigImportReport {
+    pub source_profile_name: String,
+    pub preferences_applied: bool,
+    pub merged_route_count: u32,
+    pub stripped_tv_proxy_count: u32,
     pub pending_servers: Vec<ImportedServerHint>,
 }
 

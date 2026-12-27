@@ -2,9 +2,9 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,14 +12,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{HeaderName, HeaderValue};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
 use bytes::Bytes;
+use emby_api::net_guard::{
+    blocked_cross_origin_dns_message, canonicalize_ip_addr as canonicalize_ip,
+    is_active_apple_utun_vpn_ip, is_always_blocked_cross_origin_ip, is_known_tun_fake_ip_v6,
+    is_loopback_ip, is_private_lan_ip, is_system_proxied_dns_ip_blocked, is_tun_fake_ip_v4,
+    sanitize_tun_dns_addrs,
+};
 use emby_api::{
-    fnos_build_authx_header, fnos_sorted_query_material, normalize_http_proxy_url,
-    redact_url_origin_only, FNOS_CLIENT_VERSION,
+    fnos_build_authx_header, fnos_sorted_query_material, is_hls_stream_url,
+    normalize_http_proxy_url, redact_url_origin_only, strip_same_origin_url_credentials,
+    FNOS_CLIENT_VERSION,
 };
 use futures_core::Stream;
 use rand::rngs::OsRng;
@@ -31,6 +38,7 @@ use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 use url::Url;
 
 pub const DEFAULT_MAX_ACTIVE_GRANTS: usize = 48;
+pub const APPLE_MAX_ACTIVE_GRANTS: usize = 96;
 pub const DEFAULT_GRANT_TTL: Duration = Duration::from_secs(6 * 3600);
 pub const DEFAULT_REDIRECT_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_REDIRECT_HOPS: usize = 5;
@@ -45,6 +53,10 @@ const SESSION_CLIENT_IDLE_TTL: Duration = Duration::from_secs(60);
 /// (keeps all `reqwest::Client` construction inside `emby-api`).
 pub type SessionMediaClientFactory =
     Arc<dyn Fn(Arc<dyn Resolve>, Option<String>) -> Result<reqwest::Client, String> + Send + Sync>;
+
+/// Optional OS/environment HTTP proxy lookup injected on desktop/mobile Apple targets so
+/// non-TUN macOS `SCDynamicStore` HTTP/HTTPS system proxies pass peer-IP verification cleanly.
+pub type SystemProxyDetector = Arc<dyn Fn(&Url) -> Option<String> + Send + Sync>;
 
 const FORWARDED_REQUEST_HEADERS: &[&str] =
     &["range", "if-range", "if-none-match", "if-modified-since"];
@@ -118,11 +130,17 @@ pub struct RelayDnsResolver {
     upstream: Arc<dyn AsyncDnsLookup>,
     host_connect_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     active_pins: RwLock<HashMap<String, Vec<SocketAddr>>>,
+    allow_runtime_vpn_tun: bool,
 }
 
 impl RelayDnsResolver {
     pub fn system() -> Self {
-        Self::with_lookup(Arc::new(TokioDnsLookup))
+        Self {
+            upstream: Arc::new(TokioDnsLookup),
+            host_connect_locks: StdMutex::new(HashMap::new()),
+            active_pins: RwLock::new(HashMap::new()),
+            allow_runtime_vpn_tun: true,
+        }
     }
 
     pub fn with_lookup(upstream: Arc<dyn AsyncDnsLookup>) -> Self {
@@ -130,6 +148,7 @@ impl RelayDnsResolver {
             upstream,
             host_connect_locks: StdMutex::new(HashMap::new()),
             active_pins: RwLock::new(HashMap::new()),
+            allow_runtime_vpn_tun: false,
         }
     }
 
@@ -205,6 +224,7 @@ impl RelayDnsResolver {
             }
         };
 
+        let resolved_addrs = sanitize_tun_dns_addrs(resolved_addrs, self.allow_runtime_vpn_tun);
         if resolved_addrs.is_empty() {
             return Err(RelayUpstreamFailure::BadGateway(
                 "upstream DNS returned no addresses",
@@ -212,10 +232,22 @@ impl RelayDnsResolver {
         }
 
         if !auth.matches_origin(target_url) {
+            let hop_has_public = resolved_addrs
+                .iter()
+                .any(|sa| is_public_internet_ip(sa.ip()));
+            let effective_origin = if hop_has_public {
+                "__external_untrusted__.invalid"
+            } else {
+                auth.origin_host.as_str()
+            };
             for addr in &resolved_addrs {
-                if !is_cross_origin_ip_allowed(addr.ip(), &auth.origin_host) {
+                if !is_cross_origin_dns_ip_allowed(
+                    addr.ip(),
+                    effective_origin,
+                    self.allow_runtime_vpn_tun,
+                ) {
                     return Err(RelayUpstreamFailure::BadGateway(
-                        "blocked cross-origin DNS resolution to restricted IP range",
+                        blocked_cross_origin_dns_message(addr.ip()),
                     ));
                 }
             }
@@ -283,6 +315,7 @@ impl RelayDnsResolver {
             }
         };
 
+        let resolved_addrs = sanitize_tun_dns_addrs(resolved_addrs, self.allow_runtime_vpn_tun);
         if resolved_addrs.is_empty() {
             return Err(RelayUpstreamFailure::BadGateway(
                 "upstream DNS returned no addresses",
@@ -290,16 +323,97 @@ impl RelayDnsResolver {
         }
 
         if !auth.matches_origin(target_url) {
+            let hop_has_public = resolved_addrs
+                .iter()
+                .any(|sa| is_public_internet_ip(sa.ip()));
+            let effective_origin = if hop_has_public {
+                "__external_untrusted__.invalid"
+            } else {
+                auth.origin_host.as_str()
+            };
             for addr in &resolved_addrs {
-                if !is_cross_origin_ip_allowed(addr.ip(), &auth.origin_host) {
+                if !is_cross_origin_dns_ip_allowed(
+                    addr.ip(),
+                    effective_origin,
+                    self.allow_runtime_vpn_tun,
+                ) {
                     return Err(RelayUpstreamFailure::BadGateway(
-                        "blocked cross-origin DNS resolution to restricted IP range",
+                        blocked_cross_origin_dns_message(addr.ip()),
                     ));
                 }
             }
         }
 
         Ok(resolved_addrs)
+    }
+
+    /// Lightweight cross-origin DNS safety check when forwarding a hostname through a detected OS
+    /// system HTTP proxy (e.g. Clash Mi / Surge / Shadowrocket `127.0.0.1:<port>`):
+    /// - Literal IPs / `localhost` were already checked by `validate_cross_origin_host_literal`.
+    /// - Local DNS lookup failures, Fake-IPs (`198.18/15`, `172.19/16`, `100.64/10`, `10/8`,
+    ///   `fc00::/7`), and ISP-poisoned placeholders (`0.0.0.0`, `::`, `127.0.0.1`) are NOT blocked
+    ///   because the trusted system HTTP proxy resolves the hostname remotely.
+    /// - Still blocks cloud metadata (`169.254/16`, `fe80::/10`), multicast/broadcast, active
+    ///   physical `en*`/`bridge*` LAN subnets, and non-TUN `192.168/16`.
+    async fn validate_system_proxied_cross_origin_dns(
+        &self,
+        target_url: &Url,
+        auth: &RelayAuthSnapshot,
+        grant: &Arc<MediaRelayGrant>,
+    ) -> Result<(), RelayUpstreamFailure> {
+        let Some(raw_host) = target_url.host_str() else {
+            return Err(RelayUpstreamFailure::BadGateway(
+                "blocked upstream URL without host",
+            ));
+        };
+        let host = raw_host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        if host.parse::<IpAddr>().is_ok() {
+            return Ok(());
+        }
+        let port = target_url.port_or_known_default().unwrap_or(80);
+        let lookup_fut = self.upstream.lookup(host, port);
+        tokio::pin!(lookup_fut);
+        let dns_notified = grant.revoked_notify.notified();
+        tokio::pin!(dns_notified);
+        if grant.is_revoked() {
+            return Err(RelayUpstreamFailure::Revoked);
+        }
+        let lookup_res = tokio::select! {
+            biased;
+            _ = &mut dns_notified => return Err(RelayUpstreamFailure::Revoked),
+            res = &mut lookup_fut => {
+                if grant.is_revoked() {
+                    return Err(RelayUpstreamFailure::Revoked);
+                }
+                res
+            }
+        };
+        let Ok(resolved_addrs) = lookup_res else {
+            // Remote hostnames under a system HTTP proxy may fail raw local DNS.
+            return Ok(());
+        };
+        let sanitized = sanitize_tun_dns_addrs(resolved_addrs, self.allow_runtime_vpn_tun);
+        let hop_has_public = sanitized
+            .iter()
+            .any(|sa| is_public_internet_ip(sa.ip()) && !is_tun_fake_ip_v4(sa.ip()));
+        let origin_allows_private = !hop_has_public
+            && (is_private_lan_host_str(&auth.origin_host)
+                || is_loopback_host_str(&auth.origin_host));
+        for addr in &sanitized {
+            if is_system_proxied_dns_ip_blocked(
+                addr.ip(),
+                origin_allows_private,
+                self.allow_runtime_vpn_tun,
+            ) {
+                return Err(RelayUpstreamFailure::BadGateway(
+                    blocked_cross_origin_dns_message(addr.ip()),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Resolve the user-configured HTTP proxy host itself (LAN/private proxy hosts such as
@@ -591,6 +705,8 @@ impl fmt::Debug for RelaySessionGrantResult {
 struct CachedRedirect {
     version: u64,
     target_url: Url,
+    left_origin: bool,
+    entered_public: bool,
     expires_at: Instant,
 }
 
@@ -598,6 +714,74 @@ struct CachedRedirect {
 struct PerMethodRedirectCache {
     get: Option<CachedRedirect>,
     head: Option<CachedRedirect>,
+}
+
+const MAX_HLS_SUBRESOURCES_PER_GRANT: usize = 32_768;
+
+#[derive(Clone)]
+struct HlsSubresourceEntry {
+    target_url: Url,
+    /// Latches `true` once any hop/playlist left `grant.auth`'s origin (permanently strips auth headers).
+    left_origin: bool,
+    /// Latches `true` once any hop/playlist crossed onto a public-internet host (permanently blocks
+    /// bouncing back into private LAN `192.168.x.x` / `10.x.x.x` / `100.64.x.x` or loopback `127.0.0.1`).
+    entered_public_internet: bool,
+}
+
+#[derive(Default)]
+struct HlsSubresourceTable {
+    next_seq: u64,
+    by_id: HashMap<String, HlsSubresourceEntry>,
+    by_key: HashMap<(String, bool, bool), String>,
+    order: VecDeque<String>,
+}
+
+impl HlsSubresourceTable {
+    fn register(
+        &mut self,
+        target_url: Url,
+        left_origin: bool,
+        entered_public_internet: bool,
+    ) -> Option<String> {
+        let key = (
+            target_url.as_str().to_string(),
+            left_origin,
+            entered_public_internet,
+        );
+        if let Some(existing) = self.by_key.get(&key) {
+            return Some(existing.clone());
+        }
+        if self.by_id.len() >= MAX_HLS_SUBRESOURCES_PER_GRANT {
+            // Fail closed on abnormally huge playlists instead of FIFO-evicting initial segments.
+            return None;
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let mut nonce = [0u8; 8];
+        OsRng.fill_bytes(&mut nonce);
+        let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let sub_id = format!("s{}_{}", self.next_seq, hex);
+        self.by_key.insert(key, sub_id.clone());
+        self.by_id.insert(
+            sub_id.clone(),
+            HlsSubresourceEntry {
+                target_url,
+                left_origin,
+                entered_public_internet,
+            },
+        );
+        self.order.push_back(sub_id.clone());
+        Some(sub_id)
+    }
+
+    fn lookup(&self, sub_id: &str) -> Option<HlsSubresourceEntry> {
+        self.by_id.get(sub_id).cloned()
+    }
+
+    fn clear(&mut self) {
+        self.by_id.clear();
+        self.by_key.clear();
+        self.order.clear();
+    }
 }
 
 struct MediaRelayGrant {
@@ -610,6 +794,7 @@ struct MediaRelayGrant {
     cache_version_seq: AtomicU64,
     redirect_cache: RwLock<PerMethodRedirectCache>,
     session_clients: StdMutex<HashMap<PinnedClientKey, (Instant, reqwest::Client)>>,
+    hls_subresources: StdMutex<HlsSubresourceTable>,
 }
 
 impl MediaRelayGrant {
@@ -629,6 +814,7 @@ impl MediaRelayGrant {
             cache_version_seq: AtomicU64::new(0),
             redirect_cache: RwLock::new(PerMethodRedirectCache::default()),
             session_clients: StdMutex::new(HashMap::new()),
+            hls_subresources: StdMutex::new(HlsSubresourceTable::default()),
         }
     }
 
@@ -641,7 +827,34 @@ impl MediaRelayGrant {
         if let Ok(mut clients) = self.session_clients.lock() {
             clients.clear();
         }
+        if let Ok(mut subs) = self.hls_subresources.lock() {
+            subs.clear();
+        }
         self.revoked_notify.notify_waiters();
+    }
+
+    fn register_hls_subresource(
+        &self,
+        target_url: Url,
+        left_origin: bool,
+        entered_public_internet: bool,
+    ) -> Option<String> {
+        if self.is_revoked() {
+            return None;
+        }
+        let mut guard = self.hls_subresources.lock().ok()?;
+        if self.is_revoked() {
+            guard.clear();
+            return None;
+        }
+        guard.register(target_url, left_origin, entered_public_internet)
+    }
+
+    fn lookup_hls_subresource(&self, sub_id: &str) -> Option<HlsSubresourceEntry> {
+        if self.is_revoked() {
+            return None;
+        }
+        self.hls_subresources.lock().ok()?.lookup(sub_id)
     }
 
     fn get_or_create_session_client(
@@ -712,18 +925,32 @@ impl MediaRelayGrant {
             .unwrap_or(0)
     }
 
-    fn cached_target(&self, method: &Method, now: Instant) -> Option<(u64, Url)> {
+    fn cached_target(&self, method: &Method, now: Instant) -> Option<(u64, Url, bool, bool)> {
         let guard = self.redirect_cache.read().ok()?;
         let slot = if *method == Method::HEAD {
             guard.head.as_ref()
         } else {
             guard.get.as_ref()
         };
-        slot.filter(|entry| now < entry.expires_at)
-            .map(|entry| (entry.version, entry.target_url.clone()))
+        slot.filter(|entry| now < entry.expires_at).map(|entry| {
+            (
+                entry.version,
+                entry.target_url.clone(),
+                entry.left_origin,
+                entry.entered_public,
+            )
+        })
     }
 
-    fn store_cached_target(&self, method: &Method, target_url: Url, ttl: Duration, now: Instant) {
+    fn store_cached_target(
+        &self,
+        method: &Method,
+        target_url: Url,
+        left_origin: bool,
+        entered_public: bool,
+        ttl: Duration,
+        now: Instant,
+    ) {
         if self.is_revoked() {
             return;
         }
@@ -732,6 +959,8 @@ impl MediaRelayGrant {
             let entry = Some(CachedRedirect {
                 version,
                 target_url,
+                left_origin,
+                entered_public,
                 expires_at: now + ttl,
             });
             if *method == Method::HEAD {
@@ -849,15 +1078,38 @@ impl GrantRegistry {
             subtitles.into_iter().take(allowed_subs).collect();
         let needed = 1 + kept_subs.len();
 
+        let is_background_download = session_id.starts_with("dl-");
         while self.grants.len() + needed > cap {
-            if let Some(oldest_sid) = self.session_order.pop_front() {
-                if let Some(tokens) = self.session_tokens.remove(&oldest_sid) {
-                    for tok in tokens {
-                        if let Some(grant) = self.grants.remove(&tok) {
-                            grant.mark_revoked();
+            let victim_idx = if is_background_download {
+                // Background offline downloads must NEVER evict active foreground playback grants.
+                self.session_order
+                    .iter()
+                    .position(|sid| sid.starts_with("dl-"))
+            } else {
+                // Foreground playback prioritizes evicting background downloads first, then oldest playback.
+                self.session_order
+                    .iter()
+                    .position(|sid| sid.starts_with("dl-"))
+                    .or(if self.session_order.is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    })
+            };
+            if let Some(idx) = victim_idx {
+                if let Some(oldest_sid) = self.session_order.remove(idx) {
+                    if let Some(tokens) = self.session_tokens.remove(&oldest_sid) {
+                        for tok in tokens {
+                            if let Some(grant) = self.grants.remove(&tok) {
+                                grant.mark_revoked();
+                            }
                         }
                     }
                 }
+            } else if is_background_download {
+                return Err(RelayError::InvalidTarget(
+                    "active foreground playback grants occupy relay capacity".to_string(),
+                ));
             } else {
                 break;
             }
@@ -943,8 +1195,10 @@ struct RelayState {
     http: reqwest::Client,
     dns_resolver: Arc<RelayDnsResolver>,
     session_client_factory: Option<SessionMediaClientFactory>,
+    system_proxy_detector: Option<SystemProxyDetector>,
     registry: Arc<RwLock<GrantRegistry>>,
     redirect_cache_ttl: Duration,
+    listen_port: Arc<AtomicU16>,
 }
 
 struct RunningRelay {
@@ -1043,13 +1297,20 @@ impl MediaRelayServer {
                 http,
                 dns_resolver,
                 session_client_factory,
+                system_proxy_detector: None,
                 registry: Arc::new(RwLock::new(GrantRegistry::default())),
                 redirect_cache_ttl,
+                listen_port: Arc::new(AtomicU16::new(0)),
             },
             running: AsyncMutex::new(None),
             max_grants: max_grants.max(1),
             grant_ttl,
         }
+    }
+
+    pub fn with_system_proxy_detector(mut self, detector: Option<SystemProxyDetector>) -> Self {
+        self.state.system_proxy_detector = detector;
+        self
     }
 
     pub async fn is_running(&self) -> bool {
@@ -1126,6 +1387,7 @@ impl MediaRelayServer {
         let now = Instant::now();
         let expires_at = now + self.grant_ttl;
 
+        let primary_is_hls = is_hls_stream_url(primary_url.as_str());
         let primary_token = generate_grant_token();
         let primary_grant = Arc::new(MediaRelayGrant::new(
             primary_url,
@@ -1169,8 +1431,14 @@ impl MediaRelayServer {
             }
         }
 
+        let primary_relay_url = if primary_is_hls {
+            format!("http://127.0.0.1:{port}/r/{primary_token}/playlist.m3u8")
+        } else {
+            format!("http://127.0.0.1:{port}/r/{primary_token}")
+        };
+
         Ok(RelaySessionGrantResult {
-            primary_url: format!("http://127.0.0.1:{port}/r/{primary_token}"),
+            primary_url: primary_relay_url,
             subtitle_urls,
         })
     }
@@ -1240,9 +1508,11 @@ impl MediaRelayServer {
             .local_addr()
             .map_err(|e| RelayError::BindFailed(e.to_string()))?
             .port();
+        self.state.listen_port.store(port, Ordering::Release);
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let router = Router::new()
-            .route("/r/{token}", any(handle_relay_request))
+            .route("/r/{token}", any(handle_relay_root_request))
+            .route("/r/{token}/{tail}", any(handle_relay_tail_request))
             .fallback(handle_not_found)
             .with_state(self.state.clone());
 
@@ -1292,52 +1562,29 @@ pub fn validate_target_url_policy(raw: &str, auth: &RelayAuthSnapshot) -> Result
     Ok(parsed)
 }
 
-fn canonicalize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                IpAddr::V4(mapped)
-            } else {
-                IpAddr::V6(v6)
-            }
+fn classify_reqwest_upstream_error(err: &reqwest::Error, proxied: bool) -> &'static str {
+    if err.is_timeout() {
+        if proxied {
+            "proxied upstream request timed out"
+        } else {
+            "upstream request timed out"
         }
-    }
-}
-
-fn is_loopback_ip(ip: IpAddr) -> bool {
-    match canonicalize_ip(ip) {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => v6.is_loopback(),
-    }
-}
-
-fn is_private_lan_ip(ip: IpAddr) -> bool {
-    match canonicalize_ip(ip) {
-        IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            v4.is_private() || (a == 100 && (64..=127).contains(&b))
+    } else if err.is_connect() {
+        if proxied {
+            "proxied upstream connection failed"
+        } else {
+            "upstream connection failed"
         }
-        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
-    }
-}
-
-fn is_always_blocked_cross_origin_ip(ip: IpAddr) -> bool {
-    match canonicalize_ip(ip) {
-        IpAddr::V4(v4) => {
-            v4.is_unspecified()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4.is_documentation()
-                || v4 == Ipv4Addr::new(0, 0, 0, 0)
+    } else if err.is_body() || err.is_decode() {
+        if proxied {
+            "proxied upstream stream read error"
+        } else {
+            "upstream stream read error"
         }
-        IpAddr::V6(v6) => {
-            v6.is_unspecified()
-                || v6.is_multicast()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-                || v6 == Ipv6Addr::UNSPECIFIED
-        }
+    } else if proxied {
+        "proxied upstream request failed"
+    } else {
+        "upstream request failed"
     }
 }
 
@@ -1372,6 +1619,32 @@ pub fn is_cross_origin_ip_allowed(ip: IpAddr, origin_host: &str) -> bool {
         return is_private_lan_host_str(origin_host) || is_loopback_host_str(origin_host);
     }
     true
+}
+
+fn is_cross_origin_dns_ip_allowed(
+    ip: IpAddr,
+    origin_host: &str,
+    allow_runtime_vpn_tun: bool,
+) -> bool {
+    if is_cross_origin_ip_allowed(ip, origin_host) {
+        return true;
+    }
+    let canon = canonicalize_ip(ip);
+    if is_always_blocked_cross_origin_ip(canon) || is_loopback_ip(canon) {
+        return false;
+    }
+    // Standard Clash Mi / Mihomo Fake-IPv6 prefixes (`fc00::/8`, `fdfe:dcba:9876::/48`) never
+    // overlap RFC 4193 local LAN ULA (`fd00::/8`).
+    if is_known_tun_fake_ip_v6(canon) {
+        return true;
+    }
+    // On Apple runtime targets (`RelayDnsResolver::system()`), permit custom VPN TUN Fake-IP pools
+    // (e.g. `172.19/16`, `100.64/10`, `10/8`, `fc00::/7`) ONLY when the OS kernel FIB routes the
+    // IP strictly into an active `utun*`/`ipsec*` tunnel without overlapping any physical `en*` LAN.
+    if allow_runtime_vpn_tun && is_active_apple_utun_vpn_ip(canon) {
+        return true;
+    }
+    false
 }
 
 fn validate_cross_origin_host_literal(
@@ -1415,10 +1688,73 @@ async fn handle_not_found() -> impl IntoResponse {
     (StatusCode::NOT_FOUND, "not found")
 }
 
-async fn handle_relay_request(
+const MAX_HLS_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
+
+/// Build a zero-privilege auth snapshot used whenever an HLS playlist or redirect chain has left
+/// the media server's origin: strips ALL credentials and treats private LAN / loopback as forbidden.
+fn untrusted_external_only_auth(base: &RelayAuthSnapshot) -> RelayAuthSnapshot {
+    RelayAuthSnapshot {
+        server_id: base.server_id.clone(),
+        origin_scheme: "https".to_string(),
+        origin_host: "__external_untrusted__.invalid".to_string(),
+        origin_port: 443,
+        auth_header_name: String::new(),
+        authorization_header: String::new(),
+        secondary_header_name: None,
+        secondary_header_value: None,
+        fnos_signing_secret: None,
+        proxy_url: base.proxy_url.clone(),
+    }
+}
+
+fn is_public_internet_ip(ip: IpAddr) -> bool {
+    let canon = canonicalize_ip(ip);
+    !is_always_blocked_cross_origin_ip(canon) && !is_loopback_ip(canon) && !is_private_lan_ip(canon)
+}
+
+fn url_has_literal_public_ip(url: &Url) -> bool {
+    url.host_str()
+        .map(|h| h.trim().trim_start_matches('[').trim_end_matches(']'))
+        .and_then(|clean| clean.parse::<IpAddr>().ok())
+        .is_some_and(is_public_internet_ip)
+}
+
+fn extract_opaque_hls_sub_id(tail: Option<&str>) -> Option<&str> {
+    let seg = tail?.strip_prefix("hls-")?;
+    let (sub_id, _ext_name) = seg.rsplit_once('-')?;
+    if sub_id.starts_with('s') && sub_id.len() >= 18 {
+        Some(sub_id)
+    } else {
+        None
+    }
+}
+
+async fn handle_relay_root_request(
     State(state): State<RelayState>,
     Path(token): Path<String>,
     method: Method,
+    uri: Uri,
+    req_headers: HeaderMap,
+) -> Response {
+    handle_relay_request_inner(state, token, None, method, uri, req_headers).await
+}
+
+async fn handle_relay_tail_request(
+    State(state): State<RelayState>,
+    Path((token, tail)): Path<(String, String)>,
+    method: Method,
+    uri: Uri,
+    req_headers: HeaderMap,
+) -> Response {
+    handle_relay_request_inner(state, token, Some(tail), method, uri, req_headers).await
+}
+
+async fn handle_relay_request_inner(
+    state: RelayState,
+    token: String,
+    tail: Option<String>,
+    method: Method,
+    uri: Uri,
     req_headers: HeaderMap,
 ) -> Response {
     if method != Method::GET && method != Method::HEAD {
@@ -1431,6 +1767,21 @@ async fn handle_relay_request(
     }
     if !is_valid_token_shape(&token) {
         return (StatusCode::NOT_FOUND, "unknown relay handle").into_response();
+    }
+    if tail.as_deref() == Some("blocked") {
+        return (
+            StatusCode::BAD_GATEWAY,
+            "blocked unsafe HLS subresource target",
+        )
+            .into_response();
+    }
+    // Reject any attempt to pass raw/base64 URLs via query parameters (`?u=...`)
+    if uri.query().is_some_and(|q| !q.is_empty()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "query parameters are disallowed on opaque relay handles",
+        )
+            .into_response();
     }
 
     let now = Instant::now();
@@ -1456,44 +1807,97 @@ async fn handle_relay_request(
         return (StatusCode::GONE, "relay handle expired").into_response();
     }
 
+    let resolved_subresource: Option<HlsSubresourceEntry> = match tail.as_deref() {
+        None | Some("playlist.m3u8") => None,
+        Some(other_tail) => {
+            let Some(sub_id) = extract_opaque_hls_sub_id(Some(other_tail)) else {
+                return (StatusCode::NOT_FOUND, "unknown relay subresource handle").into_response();
+            };
+            let Some(entry) = grant.lookup_hls_subresource(sub_id) else {
+                return (
+                    StatusCode::NOT_FOUND,
+                    "expired or unregistered HLS subresource handle",
+                )
+                    .into_response();
+            };
+            Some(entry)
+        }
+    };
+
+    let is_primary_target = resolved_subresource.is_none();
+    let initial_left_origin = resolved_subresource.as_ref().is_some_and(|e| e.left_origin);
+    let initial_public_only = resolved_subresource
+        .as_ref()
+        .is_some_and(|e| e.entered_public_internet);
+    let initial_target = resolved_subresource
+        .map(|e| e.target_url)
+        .unwrap_or_else(|| grant.target_url.clone());
+
     let reqwest_method = if method == Method::HEAD {
         reqwest::Method::HEAD
     } else {
         reqwest::Method::GET
     };
 
-    if let Some((cache_ver, cached_url)) = grant.cached_target(&method, now) {
-        if grant.is_revoked() {
-            return (StatusCode::NOT_FOUND, "relay handle revoked").into_response();
-        }
-        match send_validated_upstream_hop(
-            &state.http,
-            &state.dns_resolver,
-            state.session_client_factory.as_ref(),
-            reqwest_method.clone(),
-            &cached_url,
-            &req_headers,
-            &grant,
-        )
-        .await
+    let port = state.listen_port.load(Ordering::Acquire);
+
+    if is_primary_target {
+        if let Some((cache_ver, cached_url, cached_left_origin, cached_entered_public)) =
+            grant.cached_target(&method, now)
         {
-            Ok(resp) if !is_cached_target_invalid(resp.status().as_u16()) => {
-                return build_streaming_response(resp, method == Method::HEAD, Arc::clone(&grant));
-            }
-            Err(RelayUpstreamFailure::Revoked) => {
+            if grant.is_revoked() {
                 return (StatusCode::NOT_FOUND, "relay handle revoked").into_response();
             }
-            Ok(_) | Err(_) => {
-                grant.clear_cached_target_if_version(&method, cache_ver);
+            let cached_left = cached_left_origin || !grant.auth.matches_origin(&cached_url);
+            let cached_public =
+                cached_entered_public || (cached_left && url_has_literal_public_ip(&cached_url));
+            match send_validated_upstream_hop(
+                &state.http,
+                &state.dns_resolver,
+                state.session_client_factory.as_ref(),
+                state.system_proxy_detector.as_ref(),
+                reqwest_method.clone(),
+                &cached_url,
+                &req_headers,
+                &grant,
+                cached_left,
+                cached_public,
+            )
+            .await
+            {
+                Ok((resp, hop_public)) if !is_cached_target_invalid(resp.status().as_u16()) => {
+                    return build_relay_downstream_response(
+                        resp,
+                        &cached_url,
+                        port,
+                        &token,
+                        method == Method::HEAD,
+                        cached_left,
+                        cached_public || (cached_left && hop_public),
+                        Arc::clone(&grant),
+                    )
+                    .await;
+                }
+                Err(RelayUpstreamFailure::Revoked) => {
+                    return (StatusCode::NOT_FOUND, "relay handle revoked").into_response();
+                }
+                Ok(_) | Err(_) => {
+                    grant.clear_cached_target_if_version(&method, cache_ver);
+                }
             }
         }
     }
 
-    match execute_with_origin_safe_redirects(
+    match execute_target_with_origin_safe_redirects(
         &state.http,
         &state.dns_resolver,
         state.session_client_factory.as_ref(),
+        state.system_proxy_detector.as_ref(),
         reqwest_method,
+        &initial_target,
+        is_primary_target,
+        initial_left_origin,
+        initial_public_only,
         &grant,
         &req_headers,
         &method,
@@ -1501,7 +1905,19 @@ async fn handle_relay_request(
     )
     .await
     {
-        Ok(resp) => build_streaming_response(resp, method == Method::HEAD, grant),
+        Ok((resp, final_url, left_origin, entered_public)) => {
+            build_relay_downstream_response(
+                resp,
+                &final_url,
+                port,
+                &token,
+                method == Method::HEAD,
+                left_origin,
+                entered_public,
+                grant,
+            )
+            .await
+        }
         Err(RelayUpstreamFailure::Revoked) => {
             (StatusCode::NOT_FOUND, "relay handle revoked").into_response()
         }
@@ -1511,52 +1927,75 @@ async fn handle_relay_request(
     }
 }
 
+#[derive(Debug)]
 enum RelayUpstreamFailure {
     Revoked,
     BadGateway(&'static str),
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_with_origin_safe_redirects(
+async fn execute_target_with_origin_safe_redirects(
     http: &reqwest::Client,
     dns_resolver: &Arc<RelayDnsResolver>,
     session_client_factory: Option<&SessionMediaClientFactory>,
+    system_proxy_detector: Option<&SystemProxyDetector>,
     method: reqwest::Method,
+    initial_target: &Url,
+    allow_cache_store: bool,
+    initial_left_origin: bool,
+    initial_public_only: bool,
     grant: &Arc<MediaRelayGrant>,
     client_headers: &HeaderMap,
     axum_method: &Method,
     redirect_cache_ttl: Duration,
-) -> Result<reqwest::Response, RelayUpstreamFailure> {
-    let mut current_url = grant.target_url.clone();
+) -> Result<(reqwest::Response, Url, bool, bool), RelayUpstreamFailure> {
+    let mut current_url = initial_target.clone();
     let mut current_method = method;
     let mut redirect_count: usize = 0;
+    let mut left_origin = initial_left_origin || !grant.auth.matches_origin(&current_url);
+    let mut entered_public =
+        initial_public_only || (left_origin && url_has_literal_public_ip(&current_url));
 
     loop {
         if grant.is_revoked() {
             return Err(RelayUpstreamFailure::Revoked);
         }
-        let resp = send_validated_upstream_hop(
+        if !grant.auth.matches_origin(&current_url) {
+            left_origin = true;
+            if url_has_literal_public_ip(&current_url) {
+                entered_public = true;
+            }
+        }
+        let (resp, hop_public) = send_validated_upstream_hop(
             http,
             dns_resolver,
             session_client_factory,
+            system_proxy_detector,
             current_method.clone(),
             &current_url,
             client_headers,
             grant,
+            left_origin,
+            entered_public,
         )
         .await?;
+        if left_origin && hop_public {
+            entered_public = true;
+        }
 
         let status = resp.status().as_u16();
         if !is_redirect_code(status) {
-            if redirect_count > 0 && resp.status().is_success() {
+            if allow_cache_store && redirect_count > 0 && resp.status().is_success() {
                 grant.store_cached_target(
                     axum_method,
-                    current_url,
+                    current_url.clone(),
+                    left_origin,
+                    entered_public,
                     redirect_cache_ttl,
                     Instant::now(),
                 );
             }
-            return Ok(resp);
+            return Ok((resp, current_url, left_origin, entered_public));
         }
 
         let Some(location) = resp
@@ -1566,7 +2005,7 @@ async fn execute_with_origin_safe_redirects(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            return Ok(resp);
+            return Ok((resp, current_url, left_origin, entered_public));
         };
 
         let next_url = current_url
@@ -1610,18 +2049,28 @@ async fn execute_with_origin_safe_redirects(
         }
         drop(resp);
         current_url = next_url;
+        if !grant.auth.matches_origin(&current_url) {
+            left_origin = true;
+            if url_has_literal_public_ip(&current_url) {
+                entered_public = true;
+            }
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_validated_upstream_hop(
     http: &reqwest::Client,
     dns_resolver: &Arc<RelayDnsResolver>,
     session_client_factory: Option<&SessionMediaClientFactory>,
+    system_proxy_detector: Option<&SystemProxyDetector>,
     method: reqwest::Method,
     target_url: &Url,
     client_headers: &HeaderMap,
     grant: &Arc<MediaRelayGrant>,
-) -> Result<reqwest::Response, RelayUpstreamFailure> {
+    left_origin: bool,
+    force_public_only_ip_boundary: bool,
+) -> Result<(reqwest::Response, bool), RelayUpstreamFailure> {
     if grant.is_revoked() {
         return Err(RelayUpstreamFailure::Revoked);
     }
@@ -1635,23 +2084,45 @@ async fn send_validated_upstream_hop(
             "blocked upstream URL with embedded userinfo",
         ));
     }
-    if !grant.auth.matches_origin(target_url) {
-        validate_cross_origin_host_literal(target_url, &grant.auth)
+    let untrusted_auth = untrusted_external_only_auth(&grant.auth);
+    let effective_auth: &RelayAuthSnapshot = if force_public_only_ip_boundary {
+        &untrusted_auth
+    } else {
+        &grant.auth
+    };
+    let should_attach_origin_auth =
+        !left_origin && !force_public_only_ip_boundary && grant.auth.matches_origin(target_url);
+    if !should_attach_origin_auth {
+        validate_cross_origin_host_literal(target_url, effective_auth)
             .map_err(RelayUpstreamFailure::BadGateway)?;
     }
 
-    // Strict per-server HTTP proxy path (Phase 1 passwordless HTTP proxy):
-    // - Delegates remote target DNS resolution and egress routing to the user-trusted proxy.
-    // - NEVER falls back to direct networking if the proxy or session factory is unavailable.
-    // - Still enforces cross-origin literal IP blocking, userinfo blocking, auth header stripping,
-    //   and verifies that the actual TCP peer belongs to the resolved proxy host itself.
-    if let Some(raw_proxy) = grant
+    // Strict per-server HTTP proxy OR detected host OS system HTTP proxy (e.g. macOS SCDynamicStore):
+    // - Delegates remote target egress routing to the user-trusted proxy while verifying that the
+    //   actual TCP peer belongs to the resolved proxy host itself (`[D7-P2-01]`).
+    // - When using an OS-wide system proxy on a cross-origin redirect hop, still validates target DNS
+    //   IP boundaries first so public cross-origin hops can never bounce back into private LAN / loopback.
+    let explicit_server_proxy = grant
         .auth
         .proxy_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let detected_sys_proxy = if explicit_server_proxy.is_none() {
+        system_proxy_detector.and_then(|det| det(target_url))
+    } else {
+        None
+    };
+    if let Some(raw_proxy) = explicit_server_proxy
+        .as_deref()
+        .or(detected_sys_proxy.as_deref())
     {
+        if explicit_server_proxy.is_none() && !should_attach_origin_auth {
+            dns_resolver
+                .validate_system_proxied_cross_origin_dns(target_url, effective_auth, grant)
+                .await?;
+        }
         let Some(factory) = session_client_factory else {
             return Err(RelayUpstreamFailure::BadGateway(
                 "proxy relay client factory unavailable",
@@ -1706,7 +2177,7 @@ async fn send_validated_upstream_hop(
             }
         }
 
-        if grant.auth.matches_origin(target_url) {
+        if should_attach_origin_auth {
             req = apply_origin_bound_auth(req, target_url, &grant.auth);
         }
 
@@ -1724,7 +2195,9 @@ async fn send_validated_upstream_hop(
                 if grant.is_revoked() {
                     return Err(RelayUpstreamFailure::Revoked);
                 }
-                res.map_err(|_| RelayUpstreamFailure::BadGateway("proxied upstream request failed"))?
+                res.map_err(|e| {
+                    RelayUpstreamFailure::BadGateway(classify_reqwest_upstream_error(&e, true))
+                })?
             }
         };
 
@@ -1732,7 +2205,9 @@ async fn send_validated_upstream_hop(
             drop(resp);
             return Err(err);
         }
-        return Ok(resp);
+        let hop_public = url_has_literal_public_ip(target_url)
+            || proxy_addrs.iter().any(|sa| is_public_internet_ip(sa.ip()));
+        return Ok((resp, hop_public));
     }
 
     // Fast & isolated direct production path: perform real-time DNS validation per hop, then reuse
@@ -1740,7 +2215,7 @@ async fn send_validated_upstream_hop(
     // Any DNS switch to a different/restricted IP misses the pin key or fails validation above.
     if let Some(factory) = session_client_factory {
         let validated_addrs = dns_resolver
-            .resolve_validated_addrs(target_url, &grant.auth, grant)
+            .resolve_validated_addrs(target_url, effective_auth, grant)
             .await?;
         let raw_host = target_url
             .host_str()
@@ -1777,7 +2252,7 @@ async fn send_validated_upstream_hop(
             }
         }
 
-        if grant.auth.matches_origin(target_url) {
+        if should_attach_origin_auth {
             req = apply_origin_bound_auth(req, target_url, &grant.auth);
         }
 
@@ -1795,7 +2270,9 @@ async fn send_validated_upstream_hop(
                 if grant.is_revoked() {
                     return Err(RelayUpstreamFailure::Revoked);
                 }
-                res.map_err(|_| RelayUpstreamFailure::BadGateway("upstream request failed"))?
+                res.map_err(|e| {
+                    RelayUpstreamFailure::BadGateway(classify_reqwest_upstream_error(&e, false))
+                })?
             }
         };
 
@@ -1803,13 +2280,17 @@ async fn send_validated_upstream_hop(
             drop(resp);
             return Err(err);
         }
-        return Ok(resp);
+        let hop_public = url_has_literal_public_ip(target_url)
+            || validated_addrs
+                .iter()
+                .any(|sa| is_public_internet_ip(sa.ip()));
+        return Ok((resp, hop_public));
     }
 
     // Legacy fallback path (when no session factory was injected): hold per-host exclusive pin
     // across DNS lookup + TCP connect + response headers on the shared non-pooled HTTP/1.1 client.
     let dns_pin_guard = dns_resolver
-        .resolve_and_pin_exclusive(target_url, &grant.auth, grant)
+        .resolve_and_pin_exclusive(target_url, effective_auth, grant)
         .await?;
 
     let mut req = http
@@ -1824,7 +2305,7 @@ async fn send_validated_upstream_hop(
         }
     }
 
-    if grant.auth.matches_origin(target_url) {
+    if should_attach_origin_auth {
         req = apply_origin_bound_auth(req, target_url, &grant.auth);
     }
 
@@ -1846,6 +2327,12 @@ async fn send_validated_upstream_hop(
         }
     };
 
+    let hop_public = url_has_literal_public_ip(target_url)
+        || dns_pin_guard.as_ref().is_some_and(|pin| {
+            pin.validated_addrs
+                .iter()
+                .any(|sa| is_public_internet_ip(sa.ip()))
+        });
     if let Some(pin) = &dns_pin_guard {
         if let Err(err) = pin.verify_connected_peer(resp.remote_addr()) {
             drop(resp);
@@ -1853,7 +2340,7 @@ async fn send_validated_upstream_hop(
         }
     }
     drop(dns_pin_guard);
-    Ok(resp)
+    Ok((resp, hop_public))
 }
 
 fn apply_origin_bound_auth(
@@ -1982,6 +2469,305 @@ impl Stream for RevocableChunkStream {
             Poll::Pending => Poll::Pending,
         }
     }
+}
+
+fn is_likely_hls_playlist(resp: &reqwest::Response, final_url: &Url) -> bool {
+    if let Some(ct) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let lower = ct.to_ascii_lowercase();
+        if lower.contains("mpegurl") {
+            return true;
+        }
+    }
+    final_url.path().to_ascii_lowercase().ends_with(".m3u8")
+}
+
+fn origin_url_for_auth(auth: &RelayAuthSnapshot) -> Option<Url> {
+    let host = if auth.origin_host.contains(':') && !auth.origin_host.starts_with('[') {
+        format!("[{}]", auth.origin_host)
+    } else {
+        auth.origin_host.clone()
+    };
+    Url::parse(&format!(
+        "{}://{}:{}/",
+        auth.origin_scheme, host, auth.origin_port
+    ))
+    .ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_hls_subresource_loopback_url(
+    raw_ref: &str,
+    base_url: &Url,
+    port: u16,
+    token: &str,
+    grant: &MediaRelayGrant,
+    parent_left_origin: bool,
+    parent_entered_public: bool,
+    origin_base: Option<&Url>,
+) -> Result<String, &'static str> {
+    let trimmed = raw_ref.trim();
+    if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("data:") {
+        return Ok(raw_ref.to_string());
+    }
+    let Ok(mut resolved) = base_url.join(trimmed) else {
+        return Ok(format!("http://127.0.0.1:{port}/r/{token}/blocked"));
+    };
+    if !parent_left_origin {
+        if let Some(orig) = origin_base {
+            strip_same_origin_url_credentials(orig, &mut resolved);
+        }
+    }
+    let child_left_origin = parent_left_origin || !grant.auth.matches_origin(&resolved);
+    let child_entered_public =
+        parent_entered_public || (child_left_origin && url_has_literal_public_ip(&resolved));
+    let untrusted_auth = untrusted_external_only_auth(&grant.auth);
+    let validation_auth = if parent_entered_public {
+        &untrusted_auth
+    } else {
+        &grant.auth
+    };
+    if validate_target_url_policy(resolved.as_str(), validation_auth).is_err() {
+        return Ok(format!("http://127.0.0.1:{port}/r/{token}/blocked"));
+    }
+    let lower_path = resolved.path().to_ascii_lowercase();
+    let tail_name = if lower_path.ends_with(".m3u8") {
+        "sub.m3u8"
+    } else if lower_path.ends_with(".m4s") {
+        "seg.m4s"
+    } else if lower_path.ends_with(".mp4") {
+        "seg.mp4"
+    } else if lower_path.ends_with(".aac") {
+        "seg.aac"
+    } else if lower_path.ends_with(".vtt") {
+        "seg.vtt"
+    } else if lower_path.ends_with(".key") {
+        "seg.key"
+    } else {
+        "seg.ts"
+    };
+    if grant.is_revoked() {
+        return Err("relay handle revoked");
+    }
+    let Some(sub_id) =
+        grant.register_hls_subresource(resolved, child_left_origin, child_entered_public)
+    else {
+        return Err("HLS playlist exceeded subresource safety limit");
+    };
+    Ok(format!(
+        "http://127.0.0.1:{port}/r/{token}/hls-{sub_id}-{tail_name}"
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_hls_tag_line_uris(
+    line: &str,
+    base_url: &Url,
+    port: u16,
+    token: &str,
+    grant: &MediaRelayGrant,
+    parent_left_origin: bool,
+    parent_entered_public: bool,
+    origin_base: Option<&Url>,
+) -> Result<String, &'static str> {
+    let mut out = String::with_capacity(line.len() + 64);
+    let mut rest = line;
+    while let Some(pos) = rest.find("URI=\"") {
+        let prefix_end = pos + "URI=\"".len();
+        out.push_str(&rest[..prefix_end]);
+        let after = &rest[prefix_end..];
+        if let Some(close_idx) = after.find('"') {
+            let inner_uri = &after[..close_idx];
+            let rewritten = encode_hls_subresource_loopback_url(
+                inner_uri,
+                base_url,
+                port,
+                token,
+                grant,
+                parent_left_origin,
+                parent_entered_public,
+                origin_base,
+            )?;
+            out.push_str(&rewritten);
+            out.push('"');
+            rest = &after[close_idx + 1..];
+        } else {
+            out.push_str(after);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn rewrite_hls_playlist_body(
+    playlist_text: &str,
+    base_url: &Url,
+    port: u16,
+    token: &str,
+    grant: &MediaRelayGrant,
+    parent_left_origin: bool,
+    parent_entered_public: bool,
+) -> Result<String, &'static str> {
+    let playlist_left = parent_left_origin || !grant.auth.matches_origin(base_url);
+    let playlist_public =
+        parent_entered_public || (playlist_left && url_has_literal_public_ip(base_url));
+    let origin_base = if playlist_left {
+        None
+    } else {
+        origin_url_for_auth(&grant.auth)
+    };
+    let mut out = String::with_capacity(playlist_text.len() + 512);
+    for raw_line in playlist_text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            out.push('\n');
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if trimmed.contains("URI=\"") {
+                out.push_str(&rewrite_hls_tag_line_uris(
+                    raw_line,
+                    base_url,
+                    port,
+                    token,
+                    grant,
+                    playlist_left,
+                    playlist_public,
+                    origin_base.as_ref(),
+                )?);
+            } else {
+                out.push_str(raw_line);
+            }
+            out.push('\n');
+        } else {
+            out.push_str(&encode_hls_subresource_loopback_url(
+                trimmed,
+                base_url,
+                port,
+                token,
+                grant,
+                playlist_left,
+                playlist_public,
+                origin_base.as_ref(),
+            )?);
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_relay_downstream_response(
+    mut resp: reqwest::Response,
+    final_url: &Url,
+    port: u16,
+    token: &str,
+    is_head: bool,
+    left_origin: bool,
+    entered_public: bool,
+    grant: Arc<MediaRelayGrant>,
+) -> Response {
+    if grant.is_revoked() {
+        return (StatusCode::NOT_FOUND, "relay handle revoked").into_response();
+    }
+    if !is_head
+        && port > 0
+        && resp.status().is_success()
+        && is_likely_hls_playlist(&resp, final_url)
+    {
+        let mut buf = Vec::new();
+        loop {
+            if grant.is_revoked() {
+                return (StatusCode::NOT_FOUND, "relay handle revoked").into_response();
+            }
+            let notified = grant.revoked_notify.notified();
+            tokio::pin!(notified);
+            let next_chunk = tokio::select! {
+                biased;
+                _ = &mut notified => return (StatusCode::NOT_FOUND, "relay handle revoked").into_response(),
+                c = resp.chunk() => c,
+            };
+            match next_chunk {
+                Ok(Some(chunk)) => {
+                    if buf.len().saturating_add(chunk.len()) > MAX_HLS_PLAYLIST_BYTES {
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            "HLS playlist exceeded 8 MiB safety limit",
+                        )
+                            .into_response();
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    return (StatusCode::BAD_GATEWAY, "failed reading HLS playlist").into_response()
+                }
+            }
+        }
+        if let Ok(raw_text) = std::str::from_utf8(&buf) {
+            let trimmed_bom = raw_text.trim_start_matches('\u{feff}').trim_start();
+            if trimmed_bom.starts_with("#EXTM3U") {
+                let rewritten = match rewrite_hls_playlist_body(
+                    raw_text,
+                    final_url,
+                    port,
+                    token,
+                    &grant,
+                    left_origin,
+                    entered_public,
+                ) {
+                    Ok(text) => text,
+                    Err(err_msg) => {
+                        return (StatusCode::BAD_GATEWAY, err_msg).into_response();
+                    }
+                };
+                let bytes = Bytes::from(rewritten.into_bytes());
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(
+                        "content-type",
+                        "application/vnd.apple.mpegurl; charset=utf-8",
+                    )
+                    .header("content-length", bytes.len().to_string())
+                    .header("cache-control", "no-cache")
+                    .body(Body::from(bytes))
+                    .unwrap_or_else(|_| {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "playlist build error").into_response()
+                    });
+            }
+        }
+        // Not an `#EXTM3U` text playlist after inspection: forward buffered bytes untouched.
+        let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+        let mut builder = Response::builder().status(status);
+        if let Some(headers) = builder.headers_mut() {
+            for &name in FORWARDED_RESPONSE_HEADERS {
+                if name != "content-length" {
+                    if let Some(val) = resp.headers().get(name) {
+                        if let (Ok(hn), Ok(hv)) = (
+                            HeaderName::from_bytes(name.as_bytes()),
+                            HeaderValue::from_bytes(val.as_bytes()),
+                        ) {
+                            headers.insert(hn, hv);
+                        }
+                    }
+                }
+            }
+            if let Ok(hv) = HeaderValue::from_str(&buf.len().to_string()) {
+                headers.insert(axum::http::header::CONTENT_LENGTH, hv);
+            }
+        }
+        return builder
+            .body(Body::from(Bytes::from(buf)))
+            .unwrap_or_else(|_| {
+                (StatusCode::INTERNAL_SERVER_ERROR, "response build error").into_response()
+            });
+    }
+    build_streaming_response(resp, is_head, grant)
 }
 
 fn build_streaming_response(
@@ -2123,6 +2909,7 @@ mod tests {
     use axum::http::HeaderMap as AxumHeaderMap;
     use axum::routing::get;
     use emby_api::{DeviceHeaderInfo, EmbyClient};
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Mutex;
 
@@ -3864,5 +4651,593 @@ mod tests {
             caller.get(&direct_url).send().await.unwrap().status(),
             StatusCode::OK
         );
+    }
+
+    #[tokio::test]
+    async fn hls_playlist_rewrites_segments_keys_and_strips_auth_on_cross_origin_cdn_and_302() {
+        let origin_saw_auth = Arc::new(AtomicU32::new(0));
+        let cdn_leaked_auth = Arc::new(AtomicBool::new(false));
+
+        let cdn_leak_clone = Arc::clone(&cdn_leaked_auth);
+        let cdn_app = Router::new().route(
+            "/cdn/seg-cdn.ts",
+            get(move |headers: AxumHeaderMap| {
+                let leak = Arc::clone(&cdn_leak_clone);
+                async move {
+                    if headers.contains_key("authorization")
+                        || headers.contains_key("x-emby-authorization")
+                        || headers.contains_key("x-emby-token")
+                        || headers.contains_key("x-plex-token")
+                        || headers.contains_key("cookie")
+                    {
+                        leak.store(true, Ordering::SeqCst);
+                    }
+                    (StatusCode::OK, "CDN_SEGMENT_PAYLOAD")
+                }
+            }),
+        );
+        let cdn_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn_port = cdn_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(cdn_listener, cdn_app).await.unwrap();
+        });
+
+        let auth_hits_m = Arc::clone(&origin_saw_auth);
+        let auth_hits_v = Arc::clone(&origin_saw_auth);
+        let auth_hits_k = Arc::clone(&origin_saw_auth);
+        let auth_hits_s1 = Arc::clone(&origin_saw_auth);
+        let auth_hits_s2 = Arc::clone(&origin_saw_auth);
+
+        let origin_app = Router::new()
+            .route(
+                "/videos/99/master.m3u8",
+                get(move |headers: AxumHeaderMap| {
+                    let hits = Arc::clone(&auth_hits_m);
+                    async move {
+                        if headers
+                            .get("x-emby-token")
+                            .and_then(|v| v.to_str().ok())
+                            == Some("TOP_SECRET_EMBY_TOK")
+                        {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            return (StatusCode::UNAUTHORIZED, "missing auth").into_response();
+                        }
+                        (
+                            StatusCode::OK,
+                            [(CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\nhls1/main.m3u8?PlaySessionId=ps1&api_key=SHOULD_BE_STRIPPED\n",
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/videos/99/hls1/main.m3u8",
+                get(move |headers: AxumHeaderMap, uri: Uri| {
+                    let hits = Arc::clone(&auth_hits_v);
+                    async move {
+                        assert!(
+                            !uri.query().unwrap_or("").contains("api_key"),
+                            "same-origin query api_key must be stripped: {uri}"
+                        );
+                        if headers
+                            .get("x-emby-token")
+                            .and_then(|v| v.to_str().ok())
+                            == Some("TOP_SECRET_EMBY_TOK")
+                        {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            return (StatusCode::UNAUTHORIZED, "missing auth").into_response();
+                        }
+                        let body = format!(
+                            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6.0,\nseg0.ts\n#EXTINF:6.0,\nredirect-cdn.ts\n#EXTINF:6.0,\nhttp://127.0.0.1:{cdn_port}/cdn/seg-cdn.ts?sig=PRESIGNED_OK\n#EXTINF:6.0,\nhttp://169.254.169.254/latest/meta-data\n#EXT-X-ENDLIST\n"
+                        );
+                        (
+                            StatusCode::OK,
+                            [(CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                            body,
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/videos/99/hls1/key.bin",
+                get(move |headers: AxumHeaderMap| {
+                    let hits = Arc::clone(&auth_hits_k);
+                    async move {
+                        if headers
+                            .get("x-emby-token")
+                            .and_then(|v| v.to_str().ok())
+                            == Some("TOP_SECRET_EMBY_TOK")
+                        {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::OK, "0123456789ABCDEF").into_response()
+                        } else {
+                            (StatusCode::UNAUTHORIZED, "missing auth").into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/videos/99/hls1/init.mp4",
+                get(|| async { (StatusCode::OK, "FMP4_INIT_HEADER") }),
+            )
+            .route(
+                "/videos/99/hls1/seg0.ts",
+                get(move |headers: AxumHeaderMap| {
+                    let hits = Arc::clone(&auth_hits_s1);
+                    async move {
+                        if headers
+                            .get("x-emby-token")
+                            .and_then(|v| v.to_str().ok())
+                            == Some("TOP_SECRET_EMBY_TOK")
+                        {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::OK, "ORIGIN_SEG0_PAYLOAD").into_response()
+                        } else {
+                            (StatusCode::UNAUTHORIZED, "missing auth").into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/videos/99/hls1/redirect-cdn.ts",
+                get(move |headers: AxumHeaderMap| {
+                    let hits = Arc::clone(&auth_hits_s2);
+                    async move {
+                        if headers
+                            .get("x-emby-token")
+                            .and_then(|v| v.to_str().ok())
+                            == Some("TOP_SECRET_EMBY_TOK")
+                        {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                        }
+                        (
+                            StatusCode::FOUND,
+                            [(
+                                LOCATION,
+                                format!("http://127.0.0.1:{cdn_port}/cdn/seg-cdn.ts?from=302"),
+                            )],
+                            "",
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(origin_listener, origin_app).await.unwrap();
+        });
+
+        let relay = test_relay_server_with_resolver(
+            Arc::new(RelayDnsResolver::system()),
+            16,
+            Duration::from_secs(300),
+            Duration::from_secs(60),
+        );
+        let auth = RelayAuthSnapshot {
+            server_id: "srv-hls".to_string(),
+            origin_scheme: "http".to_string(),
+            origin_host: "127.0.0.1".to_string(),
+            origin_port,
+            auth_header_name: "X-Emby-Authorization".to_string(),
+            authorization_header: "MediaBrowser Token=\"TOP_SECRET_EMBY_TOK\"".to_string(),
+            secondary_header_name: Some("X-Emby-Token".to_string()),
+            secondary_header_value: Some("TOP_SECRET_EMBY_TOK".to_string()),
+            fnos_signing_secret: None,
+            proxy_url: None,
+        };
+
+        let master_relay_url = relay
+            .register_grant(RelayGrantInput {
+                client_session_id: "sess-hls-1".to_string(),
+                target_url: format!("http://127.0.0.1:{origin_port}/videos/99/master.m3u8"),
+                auth,
+                allow_cross_protocol_downgrade: true,
+            })
+            .await
+            .unwrap();
+        assert!(
+            master_relay_url.ends_with("/playlist.m3u8"),
+            "HLS primary grant must preserve .m3u8 suffix for AVURLAsset compatibility: {master_relay_url}"
+        );
+
+        let caller = EmbyClient::new(DeviceHeaderInfo {
+            client_name: "AVPlayerSim".to_string(),
+            device_name: "iPhone".to_string(),
+            device_id: "ios-1".to_string(),
+            app_version: "0.2.0".to_string(),
+        })
+        .unwrap()
+        .build_media_relay_http_client()
+        .unwrap();
+
+        let master_text = caller
+            .get(&master_relay_url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(master_text.contains("#EXTM3U"));
+        let sub_playlist_url = master_text
+            .lines()
+            .find(|l| l.starts_with("http://127.0.0.1:"))
+            .expect("variant playlist must be rewritten to loopback URL");
+        assert!(
+            sub_playlist_url.contains("/hls-s") && sub_playlist_url.ends_with("-sub.m3u8"),
+            "variant playlist must use opaque server-registered handle with zero ?u= query: {sub_playlist_url}"
+        );
+        assert!(!sub_playlist_url.contains("?u="));
+
+        // Forged ?u=<base64> or unregistered opaque subresource handle MUST be rejected!
+        let base_prefix = master_relay_url.trim_end_matches("/playlist.m3u8");
+        assert_eq!(
+            caller
+                .get(format!("{base_prefix}/seg.ts?u=aHR0cDovLzEyNy4wLjAuMTo4MA"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            caller
+                .get(format!("{base_prefix}/hls-s999999_0000000000000000-seg.ts"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        let variant_text = caller
+            .get(sub_playlist_url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(variant_text.contains("#EXT-X-KEY:METHOD=AES-128,URI=\"http://127.0.0.1:"));
+        assert!(variant_text.contains("#EXT-X-MAP:URI=\"http://127.0.0.1:"));
+        assert!(
+            variant_text.contains("/blocked"),
+            "SSRF link-local segment in playlist must be neutralized to /blocked: {variant_text}"
+        );
+
+        // Extract rewritten key URL and media segment URLs and fetch them with ZERO auth headers from player:
+        let key_url = variant_text
+            .lines()
+            .find(|l| l.starts_with("#EXT-X-KEY:"))
+            .and_then(|l| l.split("URI=\"").nth(1))
+            .and_then(|s| s.split('"').next())
+            .unwrap();
+        assert_eq!(
+            caller
+                .get(key_url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "0123456789ABCDEF"
+        );
+
+        let seg_lines: Vec<&str> = variant_text
+            .lines()
+            .filter(|l| l.starts_with("http://127.0.0.1:"))
+            .collect();
+        assert_eq!(seg_lines.len(), 4);
+
+        assert_eq!(
+            caller
+                .get(seg_lines[0])
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "ORIGIN_SEG0_PAYLOAD"
+        );
+        // Segment 1 redirects 302 from origin -> cross-origin CDN: auth sent to origin, stripped on CDN!
+        assert_eq!(
+            caller
+                .get(seg_lines[1])
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "CDN_SEGMENT_PAYLOAD"
+        );
+        // Segment 2 points directly to cross-origin CDN: zero auth headers sent!
+        assert_eq!(
+            caller
+                .get(seg_lines[2])
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "CDN_SEGMENT_PAYLOAD"
+        );
+        // Segment 3 (169.254.169.254 SSRF) returns 502 Bad Gateway!
+        assert_eq!(
+            caller.get(seg_lines[3]).send().await.unwrap().status(),
+            StatusCode::BAD_GATEWAY
+        );
+
+        assert!(
+            !cdn_leaked_auth.load(Ordering::SeqCst),
+            "cross-origin CDN must receive ZERO auth headers"
+        );
+        assert!(origin_saw_auth.load(Ordering::SeqCst) >= 5);
+
+        // Revoking the session immediately invalidates ALL subresource & segment URLs!
+        assert!(relay.revoke_session("sess-hls-1") >= 1);
+        assert_eq!(
+            caller.get(seg_lines[0]).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    struct StaticMockDnsLookup(Vec<SocketAddr>);
+    impl AsyncDnsLookup for StaticMockDnsLookup {
+        fn lookup(
+            &self,
+            _host: &str,
+            port: u16,
+        ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send + '_>> {
+            let out: Vec<SocketAddr> = self
+                .0
+                .iter()
+                .map(|sa| SocketAddr::new(sa.ip(), port))
+                .collect();
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_public_and_private_dns_records_fail_closed_on_lan_origin() {
+        let mixed_resolver = Arc::new(RelayDnsResolver::with_lookup(Arc::new(
+            StaticMockDnsLookup(vec![
+                "93.184.216.34:80".parse().unwrap(),
+                "192.168.1.1:80".parse().unwrap(),
+            ]),
+        )));
+        let relay = test_relay_server_with_resolver(
+            mixed_resolver,
+            DEFAULT_MAX_ACTIVE_GRANTS,
+            DEFAULT_GRANT_TTL,
+            DEFAULT_REDIRECT_CACHE_TTL,
+        );
+        let lan_auth = RelayAuthSnapshot {
+            server_id: "srv-lan".to_string(),
+            origin_scheme: "http".to_string(),
+            origin_host: "192.168.1.10".to_string(),
+            origin_port: 8096,
+            auth_header_name: "X-Emby-Token".to_string(),
+            authorization_header: "secret".to_string(),
+            secondary_header_name: None,
+            secondary_header_value: None,
+            fnos_signing_secret: None,
+            proxy_url: None,
+        };
+        let relay_url = relay
+            .register_grant(RelayGrantInput {
+                client_session_id: "sess-mixed-dns".to_string(),
+                target_url: "http://mixed-cdn.attacker.example/video.mp4".to_string(),
+                auth: lan_auth,
+                allow_cross_protocol_downgrade: true,
+            })
+            .await
+            .unwrap();
+
+        let caller = test_caller_client();
+        let resp = caller.get(&relay_url).send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_GATEWAY,
+            "Mixed public + private DNS A-records must fail closed with 502 Bad Gateway"
+        );
+    }
+
+    #[test]
+    fn canonicalize_ip_blocks_rfc8215_local_nat64_and_ipv4_compatible_loopback() {
+        let compat_loopback: IpAddr = "::7f00:1".parse().unwrap();
+        assert!(is_loopback_ip(compat_loopback));
+        assert!(!is_private_lan_ip(compat_loopback));
+
+        let rfc8215_loopback: IpAddr = "64:ff9b:1::7f00:1".parse().unwrap();
+        assert!(is_loopback_ip(rfc8215_loopback));
+
+        let rfc8215_lan: IpAddr = "64:ff9b:1::1".parse().unwrap();
+        assert!(!is_loopback_ip(rfc8215_lan));
+        assert!(
+            is_private_lan_ip(rfc8215_lan),
+            "RFC 8215 64:ff9b:1::/48 must never fall through as public internet"
+        );
+    }
+
+    #[tokio::test]
+    async fn clash_mi_dual_stack_fake_ip_198_18_and_fc00_allows_cross_origin_and_drops_ula() {
+        // Reproduces Clash Mi / Mihomo iOS TUN dual-stack Fake-IP (`198.18.0.1/16` + `fc00::/18` or `fdfe:dcba:9876::/64`).
+        // Previously, the paired ULA IPv6 Fake-IP caused `resolve_validated_addrs` to reject the entire hop with 502!
+        let dual_fake_resolver = Arc::new(RelayDnsResolver::with_lookup(Arc::new(
+            StaticMockDnsLookup(vec![
+                "198.18.0.42:443".parse().unwrap(),
+                "[fc00::2a]:443".parse().unwrap(),
+                "[fdfe:dcba:9876::2a]:443".parse().unwrap(),
+            ]),
+        )));
+        let auth = RelayAuthSnapshot {
+            server_id: "srv-public".to_string(),
+            origin_scheme: "https".to_string(),
+            origin_host: "emby.example.com".to_string(),
+            origin_port: 443,
+            auth_header_name: "X-Emby-Token".to_string(),
+            authorization_header: "secret".to_string(),
+            secondary_header_name: None,
+            secondary_header_value: None,
+            fnos_signing_secret: None,
+            proxy_url: None,
+        };
+        let target = Url::parse("https://cdn-302.example.net/video.mkv").unwrap();
+        let grant = Arc::new(MediaRelayGrant::new(
+            target.clone(),
+            auth.clone(),
+            true,
+            Instant::now() + Duration::from_secs(60),
+        ));
+        let validated = dual_fake_resolver
+            .resolve_validated_addrs(&target, &auth, &grant)
+            .await
+            .expect(
+                "Clash Mi dual-stack Fake-IP (198.18.x.x + fc00::/7) must not be blocked with 502",
+            );
+        assert_eq!(
+            validated,
+            vec!["198.18.0.42:443".parse::<SocketAddr>().unwrap()]
+        );
+
+        // Security invariant: Fake-IP paired with loopback / link-local / RFC1918 MUST STILL fail closed!
+        for (bad_ip, expected_tag) in [
+            ("127.0.0.1:443", "(loopback)"),
+            ("169.254.169.254:443", "(link-local)"),
+            ("192.168.1.1:443", "(private-192.168)"),
+        ] {
+            let mixed_bad = Arc::new(RelayDnsResolver::with_lookup(Arc::new(
+                StaticMockDnsLookup(vec![
+                    "198.18.0.42:443".parse().unwrap(),
+                    bad_ip.parse().unwrap(),
+                ]),
+            )));
+            let res = mixed_bad
+                .resolve_validated_addrs(&target, &auth, &grant)
+                .await;
+            match res {
+                Err(RelayUpstreamFailure::BadGateway(msg)) => {
+                    assert!(
+                        msg.contains(expected_tag),
+                        "Expected diagnostic tag {expected_tag} for {bad_ip}, got: {msg}"
+                    );
+                }
+                other => panic!("198.18.0.42 paired with {bad_ip} must fail closed, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn clash_mi_standalone_fake_v6_unspecified_aaaa_and_system_proxy_paths_never_false_block()
+    {
+        let auth = RelayAuthSnapshot {
+            server_id: "srv-public".to_string(),
+            origin_scheme: "https".to_string(),
+            origin_host: "emby.example.com".to_string(),
+            origin_port: 443,
+            auth_header_name: "X-Emby-Token".to_string(),
+            authorization_header: "secret".to_string(),
+            secondary_header_name: None,
+            secondary_header_value: None,
+            fnos_signing_secret: None,
+            proxy_url: None,
+        };
+        let target = Url::parse("https://cdn-302.example.net/video.mkv").unwrap();
+        let grant = Arc::new(MediaRelayGrant::new(
+            target.clone(),
+            auth.clone(),
+            true,
+            Instant::now() + Duration::from_secs(60),
+        ));
+
+        // 1. Standalone Mihomo Fake-IPv6 (`fc00::/8` and `fdfe:dcba:9876::/48`) allowed on cross-origin hop
+        for fake_v6 in ["[fc00::42]:443", "[fdfe:dcba:9876::42]:443"] {
+            let resolver = Arc::new(RelayDnsResolver::with_lookup(Arc::new(
+                StaticMockDnsLookup(vec![fake_v6.parse().unwrap()]),
+            )));
+            let validated = resolver
+                .resolve_validated_addrs(&target, &auth, &grant)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("Expected standalone Mihomo Fake-IPv6 {fake_v6} allowed, got {e:?}")
+                });
+            assert_eq!(validated, vec![fake_v6.parse::<SocketAddr>().unwrap()]);
+        }
+
+        // 2. Real random RFC 4193 ULA (`fd12:...`) without active Apple utun MUST still fail closed!
+        let real_ula_resolver = Arc::new(RelayDnsResolver::with_lookup(Arc::new(
+            StaticMockDnsLookup(vec!["[fd12:3456:789a::1]:443".parse().unwrap()]),
+        )));
+        let ula_res = real_ula_resolver
+            .resolve_validated_addrs(&target, &auth, &grant)
+            .await;
+        assert!(
+            matches!(ula_res, Err(RelayUpstreamFailure::BadGateway(m)) if m.contains("(ula-v6)")),
+            "Real RFC 4193 ULA must remain blocked, got: {ula_res:?}"
+        );
+
+        // 3. `198.18.0.42` + `::` (Clash DNS blocking AAAA) strips `::` and succeeds
+        let fake_plus_unspec = Arc::new(RelayDnsResolver::with_lookup(Arc::new(
+            StaticMockDnsLookup(vec![
+                "198.18.0.42:443".parse().unwrap(),
+                "[::]:443".parse().unwrap(),
+            ]),
+        )));
+        let cleaned = fake_plus_unspec
+            .resolve_validated_addrs(&target, &auth, &grant)
+            .await
+            .expect("198.18.0.42 + :: must strip unspecified AAAA and succeed");
+        assert_eq!(
+            cleaned,
+            vec!["198.18.0.42:443".parse::<SocketAddr>().unwrap()]
+        );
+
+        // 4. Under detected OS system HTTP proxy (e.g. Clash Mi `127.0.0.1:7890`), custom Fake-IPs
+        //    (`172.19.x.x`, `100.64.x.x`, `10.x.x.x`, `fc00::42`) and poisoned placeholders pass
+        //    validation, while metadata (`169.254.169.254`) and home LAN (`192.168.1.1`) still block!
+        for allowed in [
+            "172.19.0.42:443",
+            "100.64.0.88:443",
+            "10.8.0.42:443",
+            "[fc00::42]:443",
+            "127.0.0.1:443",
+            "0.0.0.0:443",
+        ] {
+            let resolver = Arc::new(RelayDnsResolver::with_lookup(Arc::new(
+                StaticMockDnsLookup(vec![allowed.parse().unwrap()]),
+            )));
+            resolver
+                .validate_system_proxied_cross_origin_dns(&target, &auth, &grant)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("Expected {allowed} not to false-block system HTTP proxy, got {e:?}")
+                });
+        }
+        for (blocked, tag) in [
+            ("169.254.169.254:443", "(link-local)"),
+            ("[fe80::1]:443", "(link-local-v6)"),
+            ("192.168.1.1:443", "(private-192.168)"),
+        ] {
+            let resolver = Arc::new(RelayDnsResolver::with_lookup(Arc::new(
+                StaticMockDnsLookup(vec![blocked.parse().unwrap()]),
+            )));
+            let res = resolver
+                .validate_system_proxied_cross_origin_dns(&target, &auth, &grant)
+                .await;
+            assert!(
+                matches!(res, Err(RelayUpstreamFailure::BadGateway(m)) if m.contains(tag)),
+                "Expected {blocked} to remain blocked under system HTTP proxy with {tag}, got {res:?}"
+            );
+        }
     }
 }

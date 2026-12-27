@@ -1,7 +1,7 @@
 use std::time::UNIX_EPOCH;
 
 use crate::backends::RemoteProgressSnapshot;
-use crate::mappers::now_epoch_secs;
+use crate::mappers::*;
 use crate::playback::should_skip_stale_offline_event;
 use crate::*;
 use emby_api::{DeviceHeaderInfo, EmbyClient, MediaItemDto};
@@ -2233,6 +2233,8 @@ async fn plex_login_exchanges_account_token_for_server_token_and_immutable_user_
         duration_cache: Mutex::new(HashMap::new()),
         last_endpoint_probe: Mutex::new(HashMap::new()),
         recent_item_details: Mutex::new(HashMap::new()),
+        kids_readonly_borrow: std::sync::atomic::AtomicBool::new(false),
+        offline_flush_lock: tokio::sync::Mutex::new(()),
     };
 
     let prof = core
@@ -7298,6 +7300,554 @@ async fn ota_dual_source_fallback_inline_sha256_cooldown_and_dismiss() {
         .unwrap();
     assert!(disabled_auto.is_none());
     assert_eq!(primary_hits.load(Ordering::SeqCst), hits_before_auto + 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn offline_cached_progress_and_online_session_share_monotonic_seq_and_kids_readonly_borrow_blocks_writes(
+) {
+    let app = Router::new()
+        .route(
+            "/System/Info/Public",
+            get(|| async {
+                Json(serde_json::json!({
+                    "Id": "emby-seq-srv",
+                    "ServerName": "Monotonic Seq Cinema",
+                    "Version": "4.8.10"
+                }))
+            }),
+        )
+        .route(
+            "/Users/AuthenticateByName",
+            post(|| async {
+                Json(serde_json::json!({
+                    "AccessToken": "tok-seq",
+                    "ServerId": "emby-seq-srv",
+                    "User": { "Id": "u-seq", "Name": "viewer" }
+                }))
+            }),
+        )
+        .route(
+            "/Users/u-seq/Items/ep-1",
+            get(|| async {
+                Json(serde_json::json!({
+                    "Id": "ep-1",
+                    "Name": "极昼首集",
+                    "Type": "Episode",
+                    "SeriesId": "ser-1",
+                    "RunTimeTicks": 18_000_000_000u64,
+                    "UserData": { "PlaybackPositionTicks": 0, "Played": false }
+                }))
+            }),
+        )
+        .route(
+            "/Items/ep-1/PlaybackInfo",
+            post(|| async {
+                Json(serde_json::json!({
+                    "PlaySessionId": "ps-seq-1",
+                    "MediaSources": [{
+                        "Id": "src-1",
+                        "Name": "4K HEVC",
+                        "Container": "mp4",
+                        "SupportsDirectPlay": true,
+                        "DirectStreamUrl": "/Videos/ep-1/stream.mp4?Static=true&MediaSourceId=src-1",
+                        "RunTimeTicks": 18_000_000_000u64,
+                        "MediaStreams": [
+                            { "Index": 0, "Type": "Video", "Codec": "hevc", "Width": 3840, "Height": 2160 }
+                        ]
+                    }]
+                }))
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let tmp = std::env::temp_dir().join(format!("frama-core-monotonic-seq-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let core = EmbyCore::new(
+        tmp.to_string_lossy().into_owned(),
+        DeviceInfo {
+            client_name: "Frama".into(),
+            device_name: "MacBook Pro".into(),
+            device_id: "mac-seq".into(),
+            app_version: core_version(),
+        },
+    )
+    .unwrap();
+
+    let srv = core
+        .add_and_login_server(ServerLoginInput {
+            server_kind: ServerKind::Emby,
+            server_url: format!("http://{addr}"),
+            username: "viewer".into(),
+            password: "pw".into(),
+            display_name: None,
+            proxy_url: None,
+        })
+        .await
+        .unwrap();
+
+    // 1. Offline cached file playback writes 300s (5:00) using the shared monotonic seq allocator,
+    // and out-of-order stale progress with an older generation-time `client_seq` NEVER rolls back a newer stop!
+    let seq_milestone_300 = core.allocate_client_playback_seq();
+    let seq_stop_340 = core.allocate_client_playback_seq();
+    assert!(seq_stop_340 > seq_milestone_300);
+
+    let wrote_stop_340 = core
+        .record_offline_cached_playback_progress(
+            srv.id.clone(),
+            "ep-1".into(),
+            "src-1".into(),
+            340_000,
+            Some(1_800_000),
+            true,
+            Some(seq_stop_340),
+        )
+        .await
+        .unwrap();
+    assert!(wrote_stop_340);
+
+    let stale_arrival_300 = core
+        .record_offline_cached_playback_progress(
+            srv.id.clone(),
+            "ep-1".into(),
+            "src-1".into(),
+            300_000,
+            Some(1_800_000),
+            false,
+            Some(seq_milestone_300),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !stale_arrival_300,
+        "delayed milestone with older generation-time client_seq must NOT overwrite newer Stopped 340s"
+    );
+
+    // 2. Subsequent online playback in the same process resolves from 340s and writes 900s (15:00);
+    // its monotonic seq MUST be >= offline's last_seq so SQLite never rejects the online update.
+    let plan1 = core.resolve_playback("ep-1".into(), None).await.unwrap();
+    assert_eq!(plan1.resume_position_ms, 340_000);
+
+    let wrote_online = core
+        .persist_stopped_playback_immediately(PlaybackEventInput {
+            server_id: Some(srv.id.clone()),
+            client_session_id: Some(plan1.client_session_id.clone()),
+            item_id: "ep-1".into(),
+            media_source_id: plan1.media_source_id.clone(),
+            play_session_id: plan1.play_session_id.clone(),
+            kind: PlaybackEventKind::Stopped,
+            position_ms: 900_000,
+            is_paused: true,
+        })
+        .await
+        .unwrap();
+    assert!(wrote_online);
+
+    let plan2 = core.resolve_playback("ep-1".into(), None).await.unwrap();
+    assert_eq!(
+        plan2.resume_position_ms, 900_000,
+        "online playback seq must advance past offline cached progress instead of being blocked by timestamp seq"
+    );
+
+    // 3. Enabling Kids read-only borrow mode blocks all mutations, offline flushes, and server/config edits.
+    core.set_kids_readonly_borrow_mode(true);
+    let blocked_offline = core
+        .record_offline_cached_playback_progress(
+            srv.id.clone(),
+            "ep-1".into(),
+            "src-1".into(),
+            1_500_000,
+            Some(1_800_000),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!blocked_offline);
+    let flush_while_kids = core.flush_offline_playback_events().await.unwrap();
+    assert_eq!(
+        flush_while_kids.sent_count, 0,
+        "flush_offline_playback_events must send ZERO events while Kids read-only borrow mode is active"
+    );
+    assert!(core.export_encrypted_config("123456".into()).await.is_err());
+    assert!(core.remove_server(srv.id.clone()).await.is_err());
+    let blocked_immediate = core
+        .persist_stopped_playback_immediately(PlaybackEventInput {
+            server_id: Some(srv.id.clone()),
+            client_session_id: Some(plan2.client_session_id.clone()),
+            item_id: "ep-1".into(),
+            media_source_id: plan2.media_source_id.clone(),
+            play_session_id: plan2.play_session_id.clone(),
+            kind: PlaybackEventKind::Stopped,
+            position_ms: 1_500_000,
+            is_paused: true,
+        })
+        .await
+        .unwrap();
+    assert!(!blocked_immediate);
+    core.save_series_skip_preference("ser-1".into(), Some(85_000), Some(110_000))
+        .await
+        .unwrap();
+    core.set_kids_readonly_borrow_mode(false);
+
+    let plan3 = core.resolve_playback("ep-1".into(), None).await.unwrap();
+    assert_eq!(
+        plan3.resume_position_ms, 900_000,
+        "Kids read-only borrow mode must leave parent resume progress untouched"
+    );
+    assert_eq!(plan3.custom_intro_end_ms, None);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn apple_playback_cellular_cap_forces_transcode_or_rejects_unknown_bitrate_even_with_m3u8_direct_url(
+) {
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use tokio::net::TcpListener;
+
+    let app = Router::new()
+        .route(
+            "/System/Info/Public",
+            get(|| async {
+                Json(serde_json::json!({
+                    "Id": "srv-cell",
+                    "ServerName": "Cellular Guard Emby",
+                    "Version": "4.8.10.0"
+                }))
+            }),
+        )
+        .route(
+            "/Users/AuthenticateByName",
+            post(|| async {
+                Json(serde_json::json!({
+                    "User": { "Id": "u-cell", "Name": "mobile" },
+                    "AccessToken": "tok-cell",
+                    "ServerId": "srv-cell"
+                }))
+            }),
+        )
+        .route(
+            "/Users/u-cell/Items/ep-unknown-no-trans",
+            get(|| async {
+                Json(serde_json::json!({
+                    "Id": "ep-unknown-no-trans",
+                    "Name": "Unknown Bitrate Uncapped HLS",
+                    "Type": "Movie"
+                }))
+            }),
+        )
+        .route(
+            "/Items/ep-unknown-no-trans/PlaybackInfo",
+            post(|| async {
+                Json(serde_json::json!({
+                    "PlaySessionId": "ps-no-trans",
+                    "MediaSources": [{
+                        "Id": "src-uncapped-hls",
+                        "Name": "Original Master HLS",
+                        "Container": "m3u8",
+                        "SupportsDirectPlay": true,
+                        "SupportsDirectStream": true,
+                        "SupportsTranscoding": false,
+                        "DirectStreamUrl": "/Videos/ep-unknown-no-trans/original_master.m3u8",
+                        "MediaStreams": [
+                            { "Index": 0, "Type": "Video", "Codec": "hevc", "Width": 3840, "Height": 2160 }
+                        ]
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/Users/u-cell/Items/ep-unknown-with-trans",
+            get(|| async {
+                Json(serde_json::json!({
+                    "Id": "ep-unknown-with-trans",
+                    "Name": "Unknown Bitrate Transcodable",
+                    "Type": "Movie"
+                }))
+            }),
+        )
+        .route(
+            "/Items/ep-unknown-with-trans/PlaybackInfo",
+            post(|| async {
+                Json(serde_json::json!({
+                    "PlaySessionId": "ps-with-trans",
+                    "MediaSources": [{
+                        "Id": "src-trans",
+                        "Name": "4K Master",
+                        "Container": "m3u8",
+                        "SupportsDirectPlay": true,
+                        "SupportsDirectStream": true,
+                        "SupportsTranscoding": true,
+                        "DirectStreamUrl": "/Videos/ep-unknown-with-trans/original_master.m3u8",
+                        "TranscodingUrl": "/videos/ep-unknown-with-trans/capped_8m.m3u8?MaxStreamingBitrate=8000000",
+                        "MediaStreams": [
+                            { "Index": 0, "Type": "Video", "Codec": "hevc", "Width": 3840, "Height": 2160 }
+                        ]
+                    }]
+                }))
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let tmp = std::env::temp_dir().join(format!("frama-core-cell-unknown-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let core = EmbyCore::new(
+        tmp.to_string_lossy().into_owned(),
+        DeviceInfo {
+            client_name: "Frama iOS".into(),
+            device_name: "iPhone".into(),
+            device_id: "ios-cell".into(),
+            app_version: core_version(),
+        },
+    )
+    .unwrap();
+
+    core.add_and_login_server(ServerLoginInput {
+        server_kind: ServerKind::Emby,
+        server_url: format!("http://{addr}"),
+        username: "mobile".into(),
+        password: "pw".into(),
+        display_name: None,
+        proxy_url: None,
+    })
+    .await
+    .unwrap();
+
+    // Case 1: Unknown bitrate + server offers NO transcoding -> must reject with cellular confirmation prompt,
+    // NEVER silently stream the uncapped original `.m3u8` `DirectStreamUrl`!
+    let err = core
+        .resolve_apple_playback("ep-unknown-no-trans".into(), None, Some(8_000_000), true)
+        .await
+        .unwrap_err();
+    match err {
+        CoreError::UnsupportedMedia { detail } => {
+            assert!(
+                detail.contains("蜂窝"),
+                "expected cellular cap prompt message, got: {detail}"
+            );
+        }
+        other => panic!("expected UnsupportedMedia, got: {other:?}"),
+    }
+
+    // Case 2: Unknown bitrate + server offers `TranscodingUrl` -> must pick `capped_8m.m3u8`, NOT `original_master.m3u8`!
+    let plan = core
+        .resolve_apple_playback("ep-unknown-with-trans".into(), None, Some(8_000_000), true)
+        .await
+        .unwrap();
+    assert!(
+        plan.stream_url.contains("capped_8m.m3u8"),
+        "expected bitrate-capped transcoding URL, got: {}",
+        plan.stream_url
+    );
+    core.revoke_playback_relay(plan.client_session_id).await;
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn ios_mkv_remux_offline_download_and_inflight_kids_borrow_aborts_offline_flush() {
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    let report_posts = Arc::new(AtomicUsize::new(0));
+    let fetch_entered = Arc::new(Notify::new());
+    let release_fetch = Arc::new(Notify::new());
+
+    let report_posts_cl = report_posts.clone();
+    let fetch_entered_cl = fetch_entered.clone();
+    let release_fetch_cl = release_fetch.clone();
+
+    let app = Router::new()
+        .route(
+            "/System/Info/Public",
+            get(|| async {
+                Json(serde_json::json!({
+                    "Id": "srv-r8",
+                    "ServerName": "R8 Guard Emby",
+                    "Version": "4.8.10.0"
+                }))
+            }),
+        )
+        .route(
+            "/Users/AuthenticateByName",
+            post(|| async {
+                Json(serde_json::json!({
+                    "User": { "Id": "u-r8", "Name": "parent" },
+                    "AccessToken": "tok-r8",
+                    "ServerId": "srv-r8"
+                }))
+            }),
+        )
+        .route(
+            "/Users/u-r8/Items/ep-mkv-1",
+            get(move || {
+                let entered = fetch_entered_cl.clone();
+                let release = release_fetch_cl.clone();
+                async move {
+                    entered.notify_waiters();
+                    release.notified().await;
+                    Json(serde_json::json!({
+                        "Id": "ep-mkv-1",
+                        "Name": "MKV Episode",
+                        "Type": "Episode",
+                        "RunTimeTicks": 12_000_000_000_u64,
+                        "UserData": {
+                            "PlaybackPositionTicks": 1_000_000_000_u64,
+                            "Played": false
+                        }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/Items/ep-mkv-1/PlaybackInfo",
+            post(|| async {
+                Json(serde_json::json!({
+                    "PlaySessionId": "ps-remux",
+                    "MediaSources": [{
+                        "Id": "src-mkv-remuxable",
+                        "Name": "4K MKV Remux",
+                        "Container": "mkv",
+                        "SupportsDirectPlay": true,
+                        "SupportsDirectStream": true,
+                        "SupportsTranscoding": true,
+                        "MediaStreams": [
+                            { "Index": 0, "Type": "Video", "Codec": "hevc", "Width": 3840, "Height": 2160 }
+                        ]
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/Sessions/Playing/Stopped",
+            post(move || {
+                let cnt = report_posts_cl.clone();
+                async move {
+                    cnt.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::NO_CONTENT
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = std::env::temp_dir().join(format!(
+        "frama-r8-guard-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let core = EmbyCore::new(
+        tmp.to_string_lossy().into_owned(),
+        DeviceInfo {
+            client_name: "Frama iOS".into(),
+            device_name: "iPhone".into(),
+            device_id: "ios-r8".into(),
+            app_version: "0.2.0".into(),
+        },
+    )
+    .unwrap();
+
+    let srv = core
+        .add_and_login_server(ServerLoginInput {
+            server_kind: ServerKind::Emby,
+            server_url: format!("http://{addr}"),
+            username: "parent".into(),
+            password: "pw".into(),
+            display_name: None,
+            proxy_url: None,
+        })
+        .await
+        .unwrap();
+
+    // 1) iOS (`require_avplayer_compatible = true`) offline download of `.mkv` on a transcoding-capable
+    //    Emby server MUST resolve a lossless-video MP4 remux stream (`container == Some("mp4")`)!
+    let unblock_bg = {
+        let rel = release_fetch.clone();
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                rel.notify_waiters();
+            }
+        })
+    };
+    let dl_plan = core
+        .resolve_apple_offline_download("ep-mkv-1".into(), None, true, Some(srv.id.clone()))
+        .await
+        .unwrap();
+    let _ = unblock_bg.await;
+    assert!(
+        dl_plan.stream_url.contains("stream.mp4") && dl_plan.stream_url.contains("VideoCodec=copy"),
+        "expected server-side MP4 remux URL for iOS MKV offline cache, got: {}",
+        dl_plan.stream_url
+    );
+    assert_eq!(
+        dl_plan
+            .media_sources
+            .first()
+            .and_then(|s| s.container.as_deref()),
+        Some("mp4"),
+        "remuxed offline plan must mark media_source container as mp4 for AVPlayer"
+    );
+    core.revoke_playback_relay(dl_plan.client_session_id).await;
+
+    // 2) Enqueue an offline stopped event in Personal Space, start `flush_offline_playback_events`,
+    //    flip into Kids read-only borrow mode WHILE `fetch_remote_progress` is suspended -> 0 POSTs!
+    let seq = core.allocate_client_playback_seq();
+    assert!(core
+        .record_offline_cached_playback_progress(
+            srv.id.clone(),
+            "ep-mkv-1".into(),
+            "src-mkv-remuxable".into(),
+            300_000,
+            Some(1_200_000),
+            true,
+            Some(seq),
+        )
+        .await
+        .unwrap());
+
+    let core_flush = core.clone();
+    let entered_wait = fetch_entered.notified();
+    let flush_handle =
+        tokio::spawn(async move { core_flush.flush_offline_playback_events().await });
+    entered_wait.await;
+    // User switches into Kids read-only borrow while `fetch_remote_progress` is in-flight!
+    core.set_kids_readonly_borrow_mode(true);
+    release_fetch.notify_waiters();
+    let flush_res = flush_handle.await.unwrap().unwrap();
+    assert_eq!(
+        flush_res.sent_count, 0,
+        "in-flight switch to Kids borrow MUST abort POST!"
+    );
+    assert_eq!(
+        report_posts.load(Ordering::SeqCst),
+        0,
+        "zero playback POSTs allowed after Kids switch!"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

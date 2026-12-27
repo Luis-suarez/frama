@@ -1,0 +1,795 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+/// Canonicalize mapped/NAT64 IP representations so SSRF and TUN checks cannot be bypassed by
+/// IPv4-mapped (`::ffff:0:0/96`), IPv4-compatible (`::/96`), RFC 6052 (`64:ff9b::/96`), or
+/// RFC 8215 (`64:ff9b:1::/48`) encodings.
+pub fn canonicalize_ip_addr(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return IpAddr::V4(mapped);
+            }
+            let seg = v6.segments();
+            // Deprecated IPv4-compatible IPv6 `::a.b.c.d` (excluding `::` and `::1`).
+            if seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0
+                && !(seg[6] == 0 && (seg[7] == 0 || seg[7] == 1))
+            {
+                return IpAddr::V4(Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    (seg[6] & 0xff) as u8,
+                    (seg[7] >> 8) as u8,
+                    (seg[7] & 0xff) as u8,
+                ));
+            }
+            // RFC 6052 Well-Known NAT64 prefix `64:ff9b::/96`.
+            if seg[0] == 0x0064
+                && seg[1] == 0xff9b
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0
+            {
+                return IpAddr::V4(Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    (seg[6] & 0xff) as u8,
+                    (seg[7] >> 8) as u8,
+                    (seg[7] & 0xff) as u8,
+                ));
+            }
+            // RFC 8215 Local-Use NAT64 prefix `64:ff9b:1::/48`.
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
+                let embedded_v4 = if seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+                    Ipv4Addr::new(
+                        (seg[6] >> 8) as u8,
+                        (seg[6] & 0xff) as u8,
+                        (seg[7] >> 8) as u8,
+                        (seg[7] & 0xff) as u8,
+                    )
+                } else {
+                    Ipv4Addr::new(
+                        (seg[3] >> 8) as u8,
+                        (seg[3] & 0xff) as u8,
+                        (seg[4] >> 8) as u8,
+                        (seg[4] & 0xff) as u8,
+                    )
+                };
+                if embedded_v4.is_loopback()
+                    || embedded_v4.is_unspecified()
+                    || embedded_v4.is_link_local()
+                    || embedded_v4.is_broadcast()
+                    || embedded_v4.is_multicast()
+                {
+                    return IpAddr::V4(embedded_v4);
+                }
+            }
+            IpAddr::V6(v6)
+        }
+    }
+}
+
+/// RFC 2544 Benchmarking range `198.18.0.0/15`: canonical Fake-IPv4 pool used by
+/// Clash Mi / Mihomo, Surge, Stash, Shadowrocket, and Quantumult X TUN adapters.
+pub fn is_tun_fake_ip_v4(ip: IpAddr) -> bool {
+    match canonicalize_ip_addr(ip) {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+/// Known Mihomo / Clash Mi IPv6 Fake-IP pools that never collide with RFC 4193 local LAN ULA (`fd00::/8`):
+/// - `fc00::/8`: RFC 4193 `L=0` globally unassigned block (Mihomo/Clash Mi default `fake-ip-range6: fc00::/18`);
+/// - `fdfe:dcba:9876::/48`: Mihomo / Clash.Meta hardcoded default TUN & Fake-IPv6 prefix.
+pub fn is_known_tun_fake_ip_v6(ip: IpAddr) -> bool {
+    match canonicalize_ip_addr(ip) {
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            (seg[0] & 0xff00) == 0xfc00
+                || (seg[0] == 0xfdfe && seg[1] == 0xdcba && seg[2] == 0x9876)
+        }
+        IpAddr::V4(_) => false,
+    }
+}
+
+pub fn is_ipv6_ula(ip: IpAddr) -> bool {
+    match canonicalize_ip_addr(ip) {
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+        IpAddr::V4(_) => false,
+    }
+}
+
+pub fn is_unspecified_ip(ip: IpAddr) -> bool {
+    match canonicalize_ip_addr(ip) {
+        IpAddr::V4(v4) => v4.is_unspecified() || v4 == Ipv4Addr::new(0, 0, 0, 0),
+        IpAddr::V6(v6) => v6.is_unspecified() || v6 == Ipv6Addr::UNSPECIFIED,
+    }
+}
+
+pub fn is_link_local_ip(ip: IpAddr) -> bool {
+    match canonicalize_ip_addr(ip) {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+pub fn is_loopback_ip(ip: IpAddr) -> bool {
+    match canonicalize_ip_addr(ip) {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
+pub fn is_private_lan_ip(ip: IpAddr) -> bool {
+    match canonicalize_ip_addr(ip) {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_private() || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
+        }
+    }
+}
+
+pub fn is_always_blocked_cross_origin_ip(ip: IpAddr) -> bool {
+    match canonicalize_ip_addr(ip) {
+        IpAddr::V4(v4) => {
+            v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || v4 == Ipv4Addr::new(0, 0, 0, 0)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6 == Ipv6Addr::UNSPECIFIED
+        }
+    }
+}
+
+/// Static, zero-PII diagnostic message classifying which restricted IP category caused a
+/// cross-origin DNS block. Never includes any literal IP address bytes.
+pub fn blocked_cross_origin_dns_message(ip: IpAddr) -> &'static str {
+    match canonicalize_ip_addr(ip) {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            if v4.is_loopback() {
+                "blocked cross-origin DNS resolution to restricted IP range (loopback)"
+            } else if v4.is_unspecified() {
+                "blocked cross-origin DNS resolution to restricted IP range (unspecified)"
+            } else if v4.is_link_local() {
+                "blocked cross-origin DNS resolution to restricted IP range (link-local)"
+            } else if v4.is_broadcast() || v4.is_multicast() {
+                "blocked cross-origin DNS resolution to restricted IP range (multicast)"
+            } else if v4.is_documentation() {
+                "blocked cross-origin DNS resolution to restricted IP range (documentation)"
+            } else if a == 10 {
+                "blocked cross-origin DNS resolution to restricted IP range (private-10)"
+            } else if a == 172 && (16..=31).contains(&b) {
+                "blocked cross-origin DNS resolution to restricted IP range (private-172)"
+            } else if a == 192 && b == 168 {
+                "blocked cross-origin DNS resolution to restricted IP range (private-192.168)"
+            } else if a == 100 && (64..=127).contains(&b) {
+                "blocked cross-origin DNS resolution to restricted IP range (cgnat-100.64)"
+            } else {
+                "blocked cross-origin DNS resolution to restricted IP range (other-v4)"
+            }
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            if v6.is_loopback() {
+                "blocked cross-origin DNS resolution to restricted IP range (loopback-v6)"
+            } else if v6.is_unspecified() {
+                "blocked cross-origin DNS resolution to restricted IP range (unspecified-v6)"
+            } else if (seg[0] & 0xffc0) == 0xfe80 {
+                "blocked cross-origin DNS resolution to restricted IP range (link-local-v6)"
+            } else if v6.is_multicast() {
+                "blocked cross-origin DNS resolution to restricted IP range (multicast-v6)"
+            } else if (seg[0] & 0xfe00) == 0xfc00 {
+                "blocked cross-origin DNS resolution to restricted IP range (ula-v6)"
+            } else if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
+                "blocked cross-origin DNS resolution to restricted IP range (nat64-local)"
+            } else {
+                "blocked cross-origin DNS resolution to restricted IP range (other-v6)"
+            }
+        }
+    }
+}
+
+/// Sanitize OS DNS lookup results under VPN/TUN proxies (e.g. Clash Mi / Mihomo, Surge, Stash,
+/// Shadowrocket, Sing-box):
+/// 1. When unspecified placeholder records (`::` or `0.0.0.0`, returned by DNS filters that block
+///    AAAA queries) appear alongside real/Fake-IP addresses, drop the placeholder records.
+///    If *all* records are unspecified, preserve them so the caller fails closed.
+/// 2. When RFC 2544 Fake-IPv4 (`198.18.0.0/15`) is present alongside `fc00::/7` ULA IPv6, drop
+///    the ULA IPv6 entries so connections use IPv4 Fake-IP cleanly without IPv6 node timeouts.
+/// 3. When any IPv4 address is present alongside known Mihomo Fake-IPv6 (`fc00::/8` or
+///    `fdfe:dcba:9876::/48`) — or, when `allow_runtime_vpn_tun` is enabled on Apple platforms,
+///    an IPv6 ULA actively routed into a safe `utun*` interface — drop those Fake-IPv6 entries
+///    and prefer the IPv4 record.
+///
+/// Security invariant: NEVER drops loopback (`127/8`, `::1`), link-local (`169.254/16`, `fe80::/10`),
+/// or RFC1918 LAN records (`192.168/16`, `10/8`, `172.16/12`), so mixed public + LAN DNS rebinding
+/// continues to fail closed.
+pub fn sanitize_tun_dns_addrs(
+    mut addrs: Vec<SocketAddr>,
+    allow_runtime_vpn_tun: bool,
+) -> Vec<SocketAddr> {
+    if addrs.iter().any(|sa| !is_unspecified_ip(sa.ip())) {
+        addrs.retain(|sa| !is_unspecified_ip(sa.ip()));
+    }
+
+    let has_fake_v4 = addrs.iter().any(|sa| is_tun_fake_ip_v4(sa.ip()));
+    if has_fake_v4 && addrs.iter().any(|sa| is_ipv6_ula(sa.ip())) {
+        addrs.retain(|sa| !is_ipv6_ula(sa.ip()));
+        return addrs;
+    }
+
+    let has_any_v4 = addrs
+        .iter()
+        .any(|sa| matches!(canonicalize_ip_addr(sa.ip()), IpAddr::V4(_)));
+    if has_any_v4 {
+        let filtered: Vec<SocketAddr> = addrs
+            .iter()
+            .copied()
+            .filter(|sa| {
+                let ip = sa.ip();
+                if is_known_tun_fake_ip_v6(ip) {
+                    return false;
+                }
+                if allow_runtime_vpn_tun && is_ipv6_ula(ip) && is_active_apple_utun_vpn_ip(ip) {
+                    return false;
+                }
+                true
+            })
+            .collect();
+        if !filtered.is_empty() {
+            addrs = filtered;
+        }
+    }
+
+    addrs
+}
+
+/// Snapshot of an active OS network interface address and subnet prefix length.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceAddrNet {
+    pub if_name: String,
+    pub addr: IpAddr,
+    pub prefix_len: u8,
+}
+
+/// Returns `true` for Apple VPN packet-tunnel interfaces (`utun<N>`, `ipsec<N>`).
+pub fn is_apple_vpn_tun_iface(if_name: &str) -> bool {
+    for prefix in ["utun", "ipsec"] {
+        if let Some(rest) = if_name.strip_prefix(prefix) {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn ip_in_subnet(ip: IpAddr, net: IpAddr, prefix_len: u8) -> bool {
+    match (canonicalize_ip_addr(ip), canonicalize_ip_addr(net)) {
+        (IpAddr::V4(ip4), IpAddr::V4(net4)) => {
+            if prefix_len == 0 {
+                return false;
+            }
+            let bits = prefix_len.min(32);
+            let mask = !0u32 << (32 - bits);
+            (u32::from_be_bytes(ip4.octets()) & mask) == (u32::from_be_bytes(net4.octets()) & mask)
+        }
+        (IpAddr::V6(ip6), IpAddr::V6(net6)) => {
+            if prefix_len == 0 {
+                return false;
+            }
+            let bits = prefix_len.min(128);
+            let mask = !0u128 << (128 - bits);
+            (u128::from_be_bytes(ip6.octets()) & mask)
+                == (u128::from_be_bytes(net6.octets()) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn is_rfc1918_192_168(ip: IpAddr) -> bool {
+    matches!(canonicalize_ip_addr(ip), IpAddr::V4(v4) if {
+        let [a, b, _, _] = v4.octets();
+        a == 192 && b == 168
+    })
+}
+
+/// Returns `true` when `ip` falls inside any active non-TUN physical/local interface's
+/// directly connected subnet (e.g. Wi-Fi `en0` `192.168.1.0/24` or enterprise `en0` `10.10.0.0/16`).
+pub fn is_ip_in_active_non_tun_subnet(ip: IpAddr, active_ifaces: &[InterfaceAddrNet]) -> bool {
+    let canon = canonicalize_ip_addr(ip);
+    active_ifaces.iter().any(|iface| {
+        !is_apple_vpn_tun_iface(&iface.if_name)
+            && iface.prefix_len > 0
+            && ip_in_subnet(canon, iface.addr, iface.prefix_len)
+    })
+}
+
+/// Pure, deterministic core decision function for Apple VPN TUN Fake-IP verification.
+///
+/// Returns `true` ONLY when ALL 4 security invariants hold simultaneously:
+/// 1. `dest_ip` is NEVER loopback (`127/8`, `::1`), link-local/metadata (`169.254/16`, `fe80::/10`),
+///    unspecified (`0.0.0.0`, `::`), multicast, broadcast, or documentation.
+/// 2. `egress_src_ip` (selected by the OS kernel FIB via zero-packet UDP `connect`) matches an
+///    active `IFF_UP` `utun*`/`ipsec*` VPN tunnel interface.
+/// 3. `dest_ip` does NOT fall inside ANY active non-TUN interface (`en*`, `bridge*`, `lo*`, etc.)
+///    directly connected subnet.
+/// 4. Anti-VLAN-SSRF guard: `192.168.0.0/16` is NEVER allowed unless the matched `utun*` interface
+///    itself carries an address inside `192.168.0.0/16` (and still does not overlap any `en*` LAN).
+pub fn is_ip_routed_to_safe_apple_utun(
+    dest_ip: IpAddr,
+    egress_src_ip: IpAddr,
+    active_ifaces: &[InterfaceAddrNet],
+) -> bool {
+    let dest = canonicalize_ip_addr(dest_ip);
+    let src = canonicalize_ip_addr(egress_src_ip);
+
+    if is_always_blocked_cross_origin_ip(dest) || is_loopback_ip(dest) {
+        return false;
+    }
+
+    let Some(matched_tun) = active_ifaces.iter().find(|iface| {
+        is_apple_vpn_tun_iface(&iface.if_name) && canonicalize_ip_addr(iface.addr) == src
+    }) else {
+        return false;
+    };
+
+    if is_ip_in_active_non_tun_subnet(dest, active_ifaces) {
+        return false;
+    }
+
+    if is_rfc1918_192_168(dest) && !is_rfc1918_192_168(matched_tun.addr) {
+        return false;
+    }
+
+    true
+}
+
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+mod apple_route_probe {
+    use super::{
+        canonicalize_ip_addr, is_always_blocked_cross_origin_ip, is_ip_in_active_non_tun_subnet,
+        is_ip_routed_to_safe_apple_utun, is_loopback_ip, InterfaceAddrNet,
+    };
+    use std::ffi::CStr;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+
+    struct IfAddrsGuard(*mut libc::ifaddrs);
+    impl Drop for IfAddrsGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { libc::freeifaddrs(self.0) };
+            }
+        }
+    }
+
+    unsafe fn extract_sockaddr_ip(sa: *const libc::sockaddr) -> Option<IpAddr> {
+        if sa.is_null() {
+            return None;
+        }
+        match (*sa).sa_family as i32 {
+            libc::AF_INET => {
+                let sin = &*(sa.cast::<libc::sockaddr_in>());
+                let octets = sin.sin_addr.s_addr.to_ne_bytes();
+                Some(IpAddr::V4(Ipv4Addr::from(octets)))
+            }
+            libc::AF_INET6 => {
+                let sin6 = &*(sa.cast::<libc::sockaddr_in6>());
+                let mut bytes = sin6.sin6_addr.s6_addr;
+                // BSD/Apple encodes link-local scope ID into bytes [2..4]; normalize it out.
+                if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 {
+                    bytes[2] = 0;
+                    bytes[3] = 0;
+                }
+                Some(IpAddr::V6(Ipv6Addr::from(bytes)))
+            }
+            _ => None,
+        }
+    }
+
+    fn mask_prefix_len(mask_ip: Option<IpAddr>, is_v4: bool) -> u8 {
+        match mask_ip {
+            Some(IpAddr::V4(v4)) if is_v4 => u32::from_be_bytes(v4.octets()).leading_ones() as u8,
+            Some(IpAddr::V6(v6)) if !is_v4 => u128::from_be_bytes(v6.octets()).leading_ones() as u8,
+            _ => {
+                if is_v4 {
+                    32
+                } else {
+                    128
+                }
+            }
+        }
+    }
+
+    pub(super) fn enumerate_active_ifaces() -> Vec<InterfaceAddrNet> {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
+            return Vec::new();
+        }
+        let _guard = IfAddrsGuard(head);
+        let mut out = Vec::new();
+        let mut cur = head;
+        while !cur.is_null() {
+            unsafe {
+                let ifa = &*cur;
+                let is_up = (ifa.ifa_flags & (libc::IFF_UP as u32)) != 0;
+                if is_up && !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+                    if let Ok(name) = CStr::from_ptr(ifa.ifa_name).to_str() {
+                        if let Some(addr) = extract_sockaddr_ip(ifa.ifa_addr) {
+                            let is_v4 = matches!(addr, IpAddr::V4(_));
+                            let mask_ip = extract_sockaddr_ip(ifa.ifa_netmask);
+                            let prefix_len = mask_prefix_len(mask_ip, is_v4);
+                            out.push(InterfaceAddrNet {
+                                if_name: name.to_string(),
+                                addr,
+                                prefix_len,
+                            });
+                        }
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+        }
+        out
+    }
+
+    /// Zero-packet kernel FIB egress interface source-IP lookup via unconnected UDP `connect()`.
+    fn probe_kernel_egress_source_ip(dest: IpAddr) -> Option<IpAddr> {
+        let bind_addr: SocketAddr = match dest {
+            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        };
+        let sock = UdpSocket::bind(bind_addr).ok()?;
+        sock.connect(SocketAddr::new(dest, 443)).ok()?;
+        sock.local_addr().ok().map(|a| a.ip())
+    }
+
+    pub(super) fn is_active_utun_vpn_ip(dest_ip: IpAddr) -> bool {
+        let dest = canonicalize_ip_addr(dest_ip);
+        if is_always_blocked_cross_origin_ip(dest) || is_loopback_ip(dest) {
+            return false;
+        }
+        let Some(egress_src) = probe_kernel_egress_source_ip(dest) else {
+            return false;
+        };
+        let ifaces = enumerate_active_ifaces();
+        is_ip_routed_to_safe_apple_utun(dest, egress_src, &ifaces)
+    }
+
+    pub(super) fn is_in_active_non_tun_subnet(dest_ip: IpAddr) -> bool {
+        let ifaces = enumerate_active_ifaces();
+        is_ip_in_active_non_tun_subnet(dest_ip, &ifaces)
+    }
+}
+
+/// Checks whether the Apple OS kernel currently routes `dest_ip` into an active `utun*`/`ipsec*`
+/// VPN tunnel interface without overlapping any physical LAN (`en*`/`bridge*`) subnet and while
+/// unconditionally blocking loopback/link-local/metadata ranges.
+///
+/// Always returns `false` on non-Apple targets.
+pub fn is_active_apple_utun_vpn_ip(dest_ip: IpAddr) -> bool {
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    {
+        apple_route_probe::is_active_utun_vpn_ip(dest_ip)
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    {
+        let _ = dest_ip;
+        false
+    }
+}
+
+/// Checks whether `dest_ip` falls inside an active Apple non-TUN physical/local interface subnet.
+/// Always returns `false` on non-Apple targets.
+pub fn is_in_active_apple_non_tun_subnet(dest_ip: IpAddr) -> bool {
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    {
+        apple_route_probe::is_in_active_non_tun_subnet(dest_ip)
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    {
+        let _ = dest_ip;
+        false
+    }
+}
+
+/// Cross-origin DNS guard specifically when forwarding a hostname through an active OS system HTTP
+/// proxy (e.g. Clash Mi / Surge / Shadowrocket `127.0.0.1:<port>`):
+/// - Literal IP / `localhost` URLs have already been validated and blocked before reaching here.
+/// - Local DNS under an active proxy may return Fake-IPs (`198.18/15`, `172.19/16`, `100.64/10`,
+///   `10/8`, `fc00::/7`) or ISP-poisoned placeholders (`0.0.0.0`, `::`, `127.0.0.1`) that the
+///   trusted proxy itself will resolve remotely — do NOT false-block those.
+/// - Still blocks cloud metadata / link-local (`169.254/16`, `fe80::/10`), multicast/broadcast,
+///   any active physical `en*`/`bridge*` LAN subnet, and `192.168.0.0/16` (unless origin is already
+///   LAN/loopback or the IP is safely routed into a `192.168.x.x` `utun*` VPN interface).
+pub fn is_system_proxied_dns_ip_blocked(
+    ip: IpAddr,
+    origin_allows_private_lan: bool,
+    allow_runtime_iface_probe: bool,
+) -> bool {
+    let canon = canonicalize_ip_addr(ip);
+    if is_link_local_ip(canon) {
+        return true;
+    }
+    match canon {
+        IpAddr::V4(v4) if v4.is_broadcast() || v4.is_multicast() || v4.is_documentation() => {
+            return true;
+        }
+        IpAddr::V6(v6) if v6.is_multicast() => return true,
+        _ => {}
+    }
+    if origin_allows_private_lan {
+        return false;
+    }
+    if is_tun_fake_ip_v4(canon)
+        || is_known_tun_fake_ip_v6(canon)
+        || is_unspecified_ip(canon)
+        || is_loopback_ip(canon)
+    {
+        return false;
+    }
+    if is_private_lan_ip(canon) {
+        if allow_runtime_iface_probe && is_in_active_apple_non_tun_subnet(canon) {
+            return true;
+        }
+        if is_rfc1918_192_168(canon) {
+            if allow_runtime_iface_probe && is_active_apple_utun_vpn_ip(canon) {
+                return false;
+            }
+            return true;
+        }
+        return false;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_ifaces(tun_v4: &str, tun_v6: &str, en0_v4: &str) -> Vec<InterfaceAddrNet> {
+        vec![
+            InterfaceAddrNet {
+                if_name: "lo0".to_string(),
+                addr: "127.0.0.1".parse().unwrap(),
+                prefix_len: 8,
+            },
+            InterfaceAddrNet {
+                if_name: "en0".to_string(),
+                addr: en0_v4.parse().unwrap(),
+                prefix_len: 24,
+            },
+            InterfaceAddrNet {
+                if_name: "utun4".to_string(),
+                addr: tun_v4.parse().unwrap(),
+                prefix_len: 30,
+            },
+            InterfaceAddrNet {
+                if_name: "utun4".to_string(),
+                addr: tun_v6.parse().unwrap(),
+                prefix_len: 126,
+            },
+        ]
+    }
+
+    #[test]
+    fn apple_utun_policy_allows_clash_mi_fake_ip_pools_and_blocks_lan_loopback_metadata() {
+        let ifaces = sample_ifaces("172.19.0.1", "fdfe:dcba:9876::1", "192.168.1.50");
+
+        // Clash Mi / Sing-box / Karing Fake-IPs routed via utun4 are allowed
+        for fake in ["198.18.0.42", "172.19.0.42", "100.64.0.88", "10.8.0.42"] {
+            assert!(
+                is_ip_routed_to_safe_apple_utun(
+                    fake.parse().unwrap(),
+                    "172.19.0.1".parse().unwrap(),
+                    &ifaces,
+                ),
+                "Expected TUN-routed Fake-IP {fake} via utun4 to be allowed"
+            );
+        }
+        for fake_v6 in ["fc00::42", "fdfe:dcba:9876::42", "fd12:3456::42"] {
+            assert!(
+                is_ip_routed_to_safe_apple_utun(
+                    fake_v6.parse().unwrap(),
+                    "fdfe:dcba:9876::1".parse().unwrap(),
+                    &ifaces,
+                ),
+                "Expected TUN-routed IPv6 Fake-IP {fake_v6} via utun4 to be allowed"
+            );
+        }
+
+        // Security redlines: loopback, link-local/metadata, unspecified, physical en0 LAN,
+        // and cross-VLAN 192.168.x.x MUST ALL FAIL CLOSED even if egress source claims utun4!
+        for blocked in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "192.168.1.1",  // directly on en0 /24
+            "192.168.50.1", // cross-VLAN home router (utun4 is not 192.168.x.x)
+            "::1",
+            "fe80::1",
+            "::",
+        ] {
+            let egress = if blocked.contains(':') {
+                "fdfe:dcba:9876::1"
+            } else {
+                "172.19.0.1"
+            };
+            assert!(
+                !is_ip_routed_to_safe_apple_utun(
+                    blocked.parse().unwrap(),
+                    egress.parse().unwrap(),
+                    &ifaces,
+                ),
+                "Expected restricted/LAN IP {blocked} to remain strictly blocked"
+            );
+        }
+
+        // If kernel routes via physical en0 instead of utun*, MUST fail closed!
+        assert!(!is_ip_routed_to_safe_apple_utun(
+            "172.19.0.42".parse().unwrap(),
+            "192.168.1.50".parse().unwrap(),
+            &ifaces,
+        ));
+    }
+
+    #[test]
+    fn apple_utun_policy_fails_closed_when_fake_ip_overlaps_physical_en0_subnet() {
+        // Corporate Wi-Fi on en0 uses 10.10.0.0/16; even if global VPN routes 10.10.5.5 via utun4,
+        // overlapping en0's physical subnet MUST fail closed!
+        let ifaces = vec![
+            InterfaceAddrNet {
+                if_name: "en0".to_string(),
+                addr: "10.10.1.50".parse().unwrap(),
+                prefix_len: 16,
+            },
+            InterfaceAddrNet {
+                if_name: "utun4".to_string(),
+                addr: "172.19.0.1".parse().unwrap(),
+                prefix_len: 30,
+            },
+        ];
+        assert!(!is_ip_routed_to_safe_apple_utun(
+            "10.10.5.5".parse().unwrap(),
+            "172.19.0.1".parse().unwrap(),
+            &ifaces,
+        ));
+        assert!(is_ip_routed_to_safe_apple_utun(
+            "172.19.0.42".parse().unwrap(),
+            "172.19.0.1".parse().unwrap(),
+            &ifaces,
+        ));
+    }
+
+    #[test]
+    fn sanitize_tun_dns_addrs_strips_unspecified_and_known_fake_v6_without_hiding_lan_ssrf() {
+        // 198.18.0.42 + :: (AAAA blocked placeholder) -> keeps 198.18.0.42
+        let out = sanitize_tun_dns_addrs(
+            vec![
+                "198.18.0.42:443".parse().unwrap(),
+                "[::]:443".parse().unwrap(),
+            ],
+            false,
+        );
+        assert_eq!(out, vec!["198.18.0.42:443".parse::<SocketAddr>().unwrap()]);
+
+        // Only :: -> preserved so caller rejects it!
+        let only_unspec = sanitize_tun_dns_addrs(vec!["[::]:443".parse().unwrap()], false);
+        assert_eq!(only_unspec, vec!["[::]:443".parse::<SocketAddr>().unwrap()]);
+
+        // Public IPv4 + Mihomo Fake-IPv6 (fc00::/8 or fdfe:dcba:9876::/48) -> drops Fake-IPv6
+        let pub_plus_fake6 = sanitize_tun_dns_addrs(
+            vec![
+                "93.184.216.34:443".parse().unwrap(),
+                "[fc00::42]:443".parse().unwrap(),
+                "[fdfe:dcba:9876::42]:443".parse().unwrap(),
+            ],
+            false,
+        );
+        assert_eq!(
+            pub_plus_fake6,
+            vec!["93.184.216.34:443".parse::<SocketAddr>().unwrap()]
+        );
+
+        // Public IPv4 + real random RFC 4193 ULA (fd12::1) -> NOT stripped so SSRF check catches it!
+        let pub_plus_real_ula = sanitize_tun_dns_addrs(
+            vec![
+                "93.184.216.34:443".parse().unwrap(),
+                "[fd12:3456:789a::1]:443".parse().unwrap(),
+            ],
+            false,
+        );
+        assert_eq!(pub_plus_real_ula.len(), 2);
+
+        // 198.18.0.42 + 192.168.1.1 -> NOT stripped so SSRF check catches it!
+        let fake_plus_lan = sanitize_tun_dns_addrs(
+            vec![
+                "198.18.0.42:443".parse().unwrap(),
+                "192.168.1.1:443".parse().unwrap(),
+            ],
+            false,
+        );
+        assert_eq!(fake_plus_lan.len(), 2);
+    }
+
+    #[test]
+    fn system_proxied_dns_guard_allows_fake_ip_and_poisoned_placeholders_while_blocking_metadata_and_lan(
+    ) {
+        // Fake-IPs & DNS-poisoned placeholders pass through to the user-trusted system HTTP proxy
+        for allowed in [
+            "198.18.0.42",
+            "172.19.0.42",
+            "100.64.0.88",
+            "10.8.0.1",
+            "fc00::42",
+            "fdfe:dcba:9876::42",
+            "0.0.0.0",
+            "::",
+            "127.0.0.1",
+            "93.184.216.34",
+        ] {
+            assert!(
+                !is_system_proxied_dns_ip_blocked(allowed.parse().unwrap(), false, false),
+                "Expected {allowed} not to false-block trusted system HTTP proxy forwarding"
+            );
+        }
+
+        // Cloud metadata, link-local, and home router 192.168.x.x stay blocked
+        for blocked in ["169.254.169.254", "fe80::1", "192.168.1.1", "224.0.0.1"] {
+            assert!(
+                is_system_proxied_dns_ip_blocked(blocked.parse().unwrap(), false, false),
+                "Expected {blocked} to stay blocked even under system HTTP proxy"
+            );
+        }
+    }
+
+    #[test]
+    fn blocked_dns_diagnostic_messages_never_leak_literal_ip_bytes() {
+        let samples = [
+            ("127.0.0.1", "(loopback)"),
+            ("169.254.169.254", "(link-local)"),
+            ("0.0.0.0", "(unspecified)"),
+            ("10.1.2.3", "(private-10)"),
+            ("172.19.0.42", "(private-172)"),
+            ("192.168.1.1", "(private-192.168)"),
+            ("100.64.0.88", "(cgnat-100.64)"),
+            ("::1", "(loopback-v6)"),
+            ("::", "(unspecified-v6)"),
+            ("fe80::1", "(link-local-v6)"),
+            ("fd12:3456::1", "(ula-v6)"),
+            ("64:ff9b:1::1", "(nat64-local)"),
+        ];
+        for (ip_str, expected_tag) in samples {
+            let msg = blocked_cross_origin_dns_message(ip_str.parse().unwrap());
+            assert!(msg.starts_with("blocked cross-origin DNS resolution to restricted IP range "));
+            assert!(
+                msg.ends_with(expected_tag),
+                "unexpected msg for {ip_str}: {msg}"
+            );
+            assert!(
+                !msg.contains(ip_str),
+                "diagnostic must never leak IP {ip_str}"
+            );
+        }
+    }
+}

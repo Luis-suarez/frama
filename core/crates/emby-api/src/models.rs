@@ -340,6 +340,14 @@ pub struct MediaItemDto {
     pub critic_rating: Option<f32>,
     #[serde(default, deserialize_with = "de_opt_string_flexible")]
     pub overview: Option<String>,
+    #[serde(
+        default,
+        alias = "officialRating",
+        alias = "contentRating",
+        alias = "ContentRating",
+        deserialize_with = "de_opt_string_flexible"
+    )]
+    pub official_rating: Option<String>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub genres: Vec<String>,
     #[serde(default, deserialize_with = "de_opt_string_flexible")]
@@ -643,6 +651,7 @@ fn is_sensitive_same_origin_query_key(key: &str) -> bool {
             | "apikey"
             | "x-emby-token"
             | "x-plex-token"
+            | "trim-mc-token"
             | "authx"
             | "token"
             | "access_token"
@@ -652,6 +661,15 @@ fn is_sensitive_same_origin_query_key(key: &str) -> bool {
             | "secret"
             | "signature"
             | "sig"
+            | "sign"
+            | "key"
+            | "policy"
+            | "expires"
+            | "ossaccesskeyid"
+            | "x-amz-signature"
+            | "x-amz-credential"
+            | "x-amz-security-token"
+            | "u"
     )
 }
 
@@ -959,7 +977,7 @@ fn strip_same_origin_url_credentials_bounded(base_url: &Url, url: &mut Url, dept
 /// Strip same-origin credentials (`api_key`, `X-Emby-Token`, `X-Plex-Token`, `authx`, `token`,
 /// `AccessToken`, `password`, etc.) from top-level and bounded nested/double-encoded query
 /// parameters while leaving cross-origin pre-signed CDN URLs untouched.
-pub(crate) fn strip_same_origin_url_credentials(base_url: &Url, url: &mut Url) {
+pub fn strip_same_origin_url_credentials(base_url: &Url, url: &mut Url) {
     strip_same_origin_url_credentials_bounded(base_url, url, 0);
 }
 

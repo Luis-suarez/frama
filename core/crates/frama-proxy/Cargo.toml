@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 axum.workspace = true
+base64.workspace = true
 bytes = "1"
 emby-api = { path = "../emby-api" }
 futures-core = "0.3"

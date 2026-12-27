@@ -146,6 +146,12 @@ struct FnOsItemDto {
     #[serde(default)]
     overview: Option<String>,
     #[serde(default)]
+    content_rating: Option<String>,
+    #[serde(default)]
+    official_rating: Option<String>,
+    #[serde(default)]
+    certification: Option<String>,
+    #[serde(default)]
     poster: Option<String>,
     #[serde(default)]
     posters: Option<serde_json::Value>,
@@ -488,9 +494,24 @@ pub fn fnos_build_image_url(base_url: &Url, path: Option<&str>, max_width: u32) 
     if trimmed.is_empty() {
         return None;
     }
+    let clamped = max_width.clamp(120, 1280);
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         let mut parsed = Url::parse(trimmed).ok()?;
         strip_same_origin_url_credentials(base_url, &mut parsed);
+        if crate::models::is_same_origin(base_url, &parsed) {
+            let existing_pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .filter(|(k, _)| {
+                    !k.eq_ignore_ascii_case("w") && !k.eq_ignore_ascii_case("maxwidth")
+                })
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            parsed
+                .query_pairs_mut()
+                .clear()
+                .extend_pairs(existing_pairs)
+                .append_pair("w", &clamped.to_string());
+        }
         return Some(parsed.to_string());
     }
     let clean_rel = trimmed.trim_start_matches('/');
@@ -503,10 +524,9 @@ pub fn fnos_build_image_url(base_url: &Url, path: Option<&str>, max_width: u32) 
     };
     let mut url = base_url.join(&rel).ok()?;
     strip_same_origin_url_credentials(base_url, &mut url);
-    let clamped = max_width.clamp(120, 1280);
     let existing_pairs: Vec<(String, String)> = url
         .query_pairs()
-        .filter(|(k, _)| k != "w")
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("w") && !k.eq_ignore_ascii_case("maxwidth"))
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
     url.query_pairs_mut()
@@ -943,6 +963,10 @@ fn map_fnos_item_to_dto(base_url: &Url, it: FnOsItemDto) -> MediaItemDto {
         _ => (None, None),
     };
 
+    let official_rating = first_non_empty(it.official_rating.as_deref())
+        .or_else(|| first_non_empty(it.content_rating.as_deref()))
+        .or_else(|| first_non_empty(it.certification.as_deref()));
+
     MediaItemDto {
         id: it.guid,
         name: it.title,
@@ -953,6 +977,7 @@ fn map_fnos_item_to_dto(base_url: &Url, it: FnOsItemDto) -> MediaItemDto {
         community_rating: resolved_rating,
         critic_rating: None,
         overview: it.overview,
+        official_rating,
         genres,
         series_name: it.tv_title.filter(|s| !s.trim().is_empty()),
         parent_id: library_ancestor,
@@ -2092,6 +2117,21 @@ impl EmbyClient {
         unwrap_fnos_data("fnOS/StreamList", env).ok()
     }
 
+    pub async fn fnos_negotiate_hls_stream(
+        &self,
+        base_url: &Url,
+        token: &str,
+        secret: &str,
+        item_guid: &str,
+        media_guid: &str,
+    ) -> Option<String> {
+        self.fnos_request_play_stream(
+            base_url, token, secret, item_guid, media_guid, None, None, None,
+        )
+        .await
+        .filter(|u| is_hls_stream_url(u))
+    }
+
     pub async fn fnos_resolve_playback(
         &self,
         base_url: &Url,
@@ -2189,6 +2229,7 @@ impl EmbyClient {
                     language: a.language.clone(),
                     title: a.title.clone(),
                     channels: a.channels,
+                    bit_rate: a.bps,
                     is_default: is_def,
                     ..Default::default()
                 });
@@ -2387,6 +2428,16 @@ impl EmbyClient {
                     (resolved, None, ok, false)
                 };
 
+                let computed_bitrate = {
+                    let sum: u64 = streams
+                        .iter()
+                        .filter(|s| {
+                            s.stream_type == "Video" || (s.stream_type == "Audio" && s.is_default)
+                        })
+                        .filter_map(|s| s.bit_rate)
+                        .fold(0u64, |acc, b| acc.saturating_add(b));
+                    (sum > 0).then_some(sum)
+                };
                 media_sources.push(MediaSourceDto {
                     id: mg,
                     name: Some(source_name),
@@ -2394,6 +2445,7 @@ impl EmbyClient {
                     container,
                     video_type: is_iso.then(|| "Iso".to_string()),
                     size: f.size,
+                    bitrate: computed_bitrate,
                     run_time_ticks: video_dur_ticks
                         .or(base_duration_ticks)
                         .or(detail.run_time_ticks),
@@ -2431,10 +2483,22 @@ impl EmbyClient {
             let is_hls = resolved_stream_url
                 .as_deref()
                 .is_some_and(is_hls_stream_url);
+            let fallback_streams = map_streams(&videos, &audios, &subtitles, None);
+            let fallback_bitrate = {
+                let sum: u64 = fallback_streams
+                    .iter()
+                    .filter(|s| {
+                        s.stream_type == "Video" || (s.stream_type == "Audio" && s.is_default)
+                    })
+                    .filter_map(|s| s.bit_rate)
+                    .fold(0u64, |acc, b| acc.saturating_add(b));
+                (sum > 0).then_some(sum)
+            };
             media_sources.push(MediaSourceDto {
                 id: media_guid,
                 name: Some("飞牛原画直连".to_string()),
                 size: None,
+                bitrate: fallback_bitrate,
                 run_time_ticks: video_dur_ticks
                     .or(base_duration_ticks)
                     .or(detail.run_time_ticks),
@@ -2448,7 +2512,7 @@ impl EmbyClient {
                 },
                 transcoding_url: if is_hls { resolved_stream_url } else { None },
                 transcoding_sub_protocol: is_hls.then(|| "hls".to_string()),
-                media_streams: map_streams(&videos, &audios, &subtitles, None),
+                media_streams: fallback_streams,
                 ..Default::default()
             });
         }

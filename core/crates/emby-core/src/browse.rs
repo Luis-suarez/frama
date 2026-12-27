@@ -1,0 +1,389 @@
+use std::collections::HashMap;
+
+use emby_api::{client::normalize_base_url, ms_to_ticks};
+use emby_store::DEFAULT_PROFILE_ID;
+
+use crate::backends;
+use crate::mappers::{
+    item_memory_scope_key, map_episode, map_item_detail, map_library_view, map_media_card,
+    map_season, now_epoch_secs, pick_remembered_media_source_summary, series_memory_scope_key,
+};
+use crate::types::{
+    CoreError, EpisodeItem, HomeData, ItemDetail, LibraryQuery, MediaCard, MediaLibraryView,
+    PagedItems, SeasonInfo, ServerKind, ServerLoginInput, ServerProfile,
+};
+use crate::EmbyCore;
+
+impl EmbyCore {
+    pub(crate) fn ensure_not_kids_readonly_borrow(&self) -> Result<(), CoreError> {
+        if self.is_kids_readonly_borrow() {
+            return Err(CoreError::InvalidInput {
+                detail: "儿童模式下已锁定媒体服务器与配置修改".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn push_server_to_lan_tv_impl(
+        &self,
+        pair_url: String,
+        input: ServerLoginInput,
+    ) -> Result<(), CoreError> {
+        self.ensure_not_kids_readonly_borrow()?;
+        let base_url = normalize_base_url(&input.server_url)?;
+        if !base_url.username().is_empty() || base_url.password().is_some() {
+            return Err(CoreError::InvalidInput {
+                detail: "请勿在服务器地址中拼接用户名或密码".to_string(),
+            });
+        }
+        let clean_server_url = base_url.as_str().trim_end_matches('/').to_string();
+        let clean_username = input.username.trim().to_string();
+        if input.server_kind != ServerKind::Plex && clean_username.is_empty() {
+            return Err(CoreError::InvalidInput {
+                detail: "推送非 Plex 服务器时登录用户名不能为空".to_string(),
+            });
+        }
+        if input.server_kind == ServerKind::Plex && input.password.trim().is_empty() {
+            return Err(CoreError::InvalidInput {
+                detail: "推送 Plex 服务器至电视端时必须提供有效 X-Plex-Token".to_string(),
+            });
+        }
+        let clean_tv_proxy =
+            crate::proxy::normalize_optional_proxy_input(input.proxy_url.as_deref())?;
+        let display_name = input
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let proxy_field = clean_tv_proxy.unwrap_or_default();
+        let fields = [
+            ("server_kind", input.server_kind.as_storage_key()),
+            ("server_url", clean_server_url.as_str()),
+            ("username", clean_username.as_str()),
+            ("password", input.password.as_str()),
+            ("display_name", display_name.as_str()),
+            ("proxy_url", proxy_field.as_str()),
+        ];
+        self.api.submit_lan_tv_pairing(&pair_url, &fields).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn add_and_login_server_impl(
+        &self,
+        input: ServerLoginInput,
+    ) -> Result<ServerProfile, CoreError> {
+        self.ensure_not_kids_readonly_borrow()?;
+        let base_url = normalize_base_url(&input.server_url)?;
+        let normalized_proxy =
+            crate::proxy::normalize_optional_proxy_input(input.proxy_url.as_deref())?;
+        let login_api = self.api.for_proxy(normalized_proxy.as_deref())?;
+        let target_profile_id = self.store.run(|db| db.get_active_profile()).await?.id;
+        let now = now_epoch_secs();
+        let mut record = backends::login_server(&login_api, &base_url, &input, now).await?;
+        record.proxy_url = normalized_proxy;
+        if target_profile_id != DEFAULT_PROFILE_ID {
+            record.id = format!("p:{target_profile_id}:{}", record.id);
+        }
+        let rec_for_store = record.clone();
+        let stored_id = record.id.clone();
+        let pid_for_read = target_profile_id.clone();
+        self.store
+            .run(move |db| {
+                db.upsert_server_and_activate_in_profile(
+                    &target_profile_id,
+                    &rec_for_store,
+                    Some("主线路"),
+                    now,
+                )
+            })
+            .await?;
+        self.media_relay.revoke_all();
+        let persisted = self
+            .store
+            .run(move |db| db.get_server_by_id_in_profile(&pid_for_read, &stored_id))
+            .await?
+            .unwrap_or(record);
+        Ok(ServerProfile::from(persisted))
+    }
+
+    pub(crate) async fn get_library_views_impl(&self) -> Result<Vec<MediaLibraryView>, CoreError> {
+        let active = self.require_active_server().await?;
+        let api = self.api_for_server(&active)?;
+        let server_kind = ServerKind::from_storage_key(&active.server_type);
+        let base_url = normalize_base_url(&active.base_url)?;
+        let items = backends::get_library_views(&api, &active, &base_url).await?;
+        Ok(items
+            .into_iter()
+            .map(|dto| map_library_view(server_kind, &base_url, dto))
+            .collect())
+    }
+
+    pub(crate) async fn get_home_data_impl(&self) -> Result<HomeData, CoreError> {
+        let active = self.require_active_server().await?;
+        let api = self.api_for_server(&active)?;
+        let base_url = normalize_base_url(&active.base_url)?;
+        let mut bundle = backends::fetch_home_bundle(&api, &active, &base_url).await?;
+
+        let no_parents = HashMap::new();
+        for section in &mut bundle.latest_sections {
+            self.cache_and_fill_card_ratings(&active.id, &mut section.items, &no_parents)
+                .await;
+        }
+        self.cache_and_fill_card_ratings(&active.id, &mut bundle.favorite_items, &no_parents)
+            .await;
+        self.cache_and_fill_card_ratings(
+            &active.id,
+            &mut bundle.resume_items,
+            &bundle.resume_parent_series,
+        )
+        .await;
+
+        self.reconcile_home_with_local_progress(
+            &active.id,
+            &mut bundle.resume_items,
+            &mut bundle.favorite_items,
+            &mut bundle.latest_sections,
+        )
+        .await;
+
+        Ok(HomeData {
+            active_server: ServerProfile::from(active),
+            libraries: bundle.libraries,
+            resume_items: bundle.resume_items,
+            favorite_items: bundle.favorite_items,
+            latest_sections: bundle.latest_sections,
+        })
+    }
+
+    pub(crate) async fn get_library_items_impl(
+        &self,
+        query: LibraryQuery,
+    ) -> Result<PagedItems, CoreError> {
+        let active = self.require_active_server().await?;
+        let api = self.api_for_server(&active)?;
+        let server_kind = ServerKind::from_storage_key(&active.server_type);
+        let base_url = normalize_base_url(&active.base_url)?;
+        let resp = backends::get_library_items(&api, &active, &base_url, &query).await?;
+        let mut cards: Vec<MediaCard> = resp
+            .items
+            .into_iter()
+            .map(|dto| map_media_card(server_kind, &base_url, dto))
+            .collect();
+        self.cache_and_fill_card_ratings(&active.id, &mut cards, &HashMap::new())
+            .await;
+        let promote_recent = query.start_index == 0
+            && query
+                .sort_by
+                .as_deref()
+                .is_some_and(|s| s.contains("DatePlayed"))
+            && !query
+                .sort_order
+                .as_deref()
+                .is_some_and(|o| o.eq_ignore_ascii_case("Ascending"));
+        self.reconcile_cards_with_local_progress(&active.id, &mut cards, promote_recent)
+            .await;
+        Ok(PagedItems {
+            items: cards,
+            total_count: resp.total_record_count,
+            start_index: query.start_index,
+        })
+    }
+
+    pub(crate) async fn get_item_detail_impl(
+        &self,
+        item_id: String,
+    ) -> Result<ItemDetail, CoreError> {
+        let active = self.require_active_server().await?;
+        let api = self.api_for_server(&active)?;
+        let server_kind = ServerKind::from_storage_key(&active.server_type);
+        let base_url = normalize_base_url(&active.base_url)?;
+        let dto = backends::get_item_detail_dto(&api, &active, &base_url, &item_id).await?;
+        self.cache_recent_item_detail(&active.id, &item_id, &dto);
+        let mut detail = map_item_detail(server_kind, &base_url, dto);
+        if let Some(dur_ms) = detail.duration_ms.filter(|&d| d > 0) {
+            self.remember_item_duration(&active.id, &detail.id, ms_to_ticks(dur_ms));
+        }
+        let srv_id = active.id.clone();
+        let det_id = detail.id.clone();
+        let det_rating = detail.rating.filter(|&r| r.is_finite() && r > 0.0);
+        let clean_sid = detail
+            .series_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let now = now_epoch_secs();
+        let (fallback_rating, item_mem, series_mem) = self
+            .store
+            .run(move |db| {
+                let mut fb_rating = None;
+                if let Some(rating) = det_rating {
+                    let _ = db.upsert_item_ratings(&srv_id, &[(det_id.clone(), rating)], now);
+                } else if let Some(sid) = clean_sid.as_deref() {
+                    if let Ok(cached) =
+                        db.load_item_ratings_map(&srv_id, &[det_id.clone(), sid.to_string()])
+                    {
+                        fb_rating = cached
+                            .get(&det_id)
+                            .copied()
+                            .or_else(|| cached.get(sid).copied());
+                    }
+                }
+                let item_m = db
+                    .get_playback_track_memory(&srv_id, &item_memory_scope_key(&det_id))
+                    .ok()
+                    .flatten();
+                let series_m = clean_sid.as_deref().and_then(|sid| {
+                    db.get_playback_track_memory(&srv_id, &series_memory_scope_key(sid))
+                        .ok()
+                        .flatten()
+                });
+                Ok((fb_rating, item_m, series_m))
+            })
+            .await?;
+        if detail.rating.is_none_or(|r| !r.is_finite() || r <= 0.0) {
+            detail.rating = fallback_rating;
+        }
+        detail.preferred_media_source_id = pick_remembered_media_source_summary(
+            &detail.media_sources,
+            item_mem.as_ref(),
+            series_mem.as_ref(),
+        )
+        .map(|s| s.id.clone());
+        self.reconcile_item_detail_with_local_progress(&active.id, &mut detail)
+            .await;
+        Ok(detail)
+    }
+
+    pub(crate) async fn get_seasons_impl(
+        &self,
+        series_id: String,
+    ) -> Result<Vec<SeasonInfo>, CoreError> {
+        let active = self.require_active_server().await?;
+        let api = self.api_for_server(&active)?;
+        let server_kind = ServerKind::from_storage_key(&active.server_type);
+        let base_url = normalize_base_url(&active.base_url)?;
+        let items = backends::get_seasons(&api, &active, &base_url, &series_id).await?;
+        Ok(items
+            .into_iter()
+            .map(|dto| map_season(server_kind, &base_url, dto))
+            .collect())
+    }
+
+    pub(crate) async fn get_episodes_impl(
+        &self,
+        series_id: String,
+        season_id: String,
+    ) -> Result<Vec<EpisodeItem>, CoreError> {
+        let active = self.require_active_server().await?;
+        let api = self.api_for_server(&active)?;
+        let server_kind = ServerKind::from_storage_key(&active.server_type);
+        let base_url = normalize_base_url(&active.base_url)?;
+        let items =
+            backends::get_episodes(&api, &active, &base_url, &series_id, &season_id).await?;
+        let mut episodes: Vec<EpisodeItem> = items
+            .into_iter()
+            .map(|dto| map_episode(server_kind, &base_url, dto))
+            .collect();
+        self.reconcile_episodes_with_local_progress(&active.id, &mut episodes)
+            .await;
+        Ok(episodes)
+    }
+
+    pub(crate) async fn search_items_impl(
+        &self,
+        keyword: String,
+        limit: u32,
+        include_item_types: Option<String>,
+    ) -> Result<Vec<MediaCard>, CoreError> {
+        let trimmed = keyword.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let active = self.require_active_server().await?;
+        let api = self.api_for_server(&active)?;
+        let server_kind = ServerKind::from_storage_key(&active.server_type);
+        let base_url = normalize_base_url(&active.base_url)?;
+        let items = backends::search_items(
+            &api,
+            &active,
+            &base_url,
+            trimmed,
+            limit,
+            include_item_types.as_deref(),
+        )
+        .await?;
+        let mut cards: Vec<MediaCard> = items
+            .into_iter()
+            .map(|dto| map_media_card(server_kind, &base_url, dto))
+            .collect();
+        self.cache_and_fill_card_ratings(&active.id, &mut cards, &HashMap::new())
+            .await;
+        Ok(cards)
+    }
+
+    pub(crate) async fn set_item_played_impl(
+        &self,
+        item_id: String,
+        played: bool,
+    ) -> Result<(), CoreError> {
+        if self.is_kids_readonly_borrow() {
+            return Ok(());
+        }
+        let active = self.require_active_server().await?;
+        let api = self.api_for_server(&active)?;
+        let base_url = normalize_base_url(&active.base_url)?;
+        backends::set_item_played(&api, &active, &base_url, &item_id, played).await?;
+        self.invalidate_recent_item_detail(&active.id, &item_id);
+        let srv_id = active.id.clone();
+        let _ = self
+            .store
+            .run(move |db| db.delete_local_playback_progress(&srv_id, &item_id))
+            .await;
+        Ok(())
+    }
+
+    pub(crate) async fn set_item_favorite_impl(
+        &self,
+        item_id: String,
+        favorite: bool,
+    ) -> Result<(), CoreError> {
+        if self.is_kids_readonly_borrow() {
+            return Ok(());
+        }
+        let active = self.require_active_server().await?;
+        let api = self.api_for_server(&active)?;
+        let base_url = normalize_base_url(&active.base_url)?;
+        backends::set_item_favorite(&api, &active, &base_url, &item_id, favorite).await?;
+        self.invalidate_recent_item_detail(&active.id, &item_id);
+        Ok(())
+    }
+
+    pub(crate) async fn get_person_items_impl(
+        &self,
+        person_id: String,
+        person_name: Option<String>,
+        limit: u32,
+    ) -> Result<Vec<MediaCard>, CoreError> {
+        let active = self.require_active_server().await?;
+        let api = self.api_for_server(&active)?;
+        let server_kind = ServerKind::from_storage_key(&active.server_type);
+        let base_url = normalize_base_url(&active.base_url)?;
+        let search_keyword = person_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(person_id.as_str());
+        let items =
+            backends::get_person_items(&api, &active, &base_url, &person_id, search_keyword, limit)
+                .await?;
+        let mut cards: Vec<MediaCard> = items
+            .into_iter()
+            .map(|dto| map_media_card(server_kind, &base_url, dto))
+            .collect();
+        self.cache_and_fill_card_ratings(&active.id, &mut cards, &HashMap::new())
+            .await;
+        Ok(cards)
+    }
+}

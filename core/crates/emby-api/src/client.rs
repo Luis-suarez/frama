@@ -22,8 +22,9 @@ const MAX_REDIRECTS: usize = 5;
 // and proxies, an invalid enum entry in `Fields` can cause trailing fields (`CommunityRating`, `CriticRating`,
 // `ProductionYear`, `PremiereDate`) to be dropped or trigger HTTP 400.
 const CARD_ITEM_FIELDS: &str =
-    "BasicSyncInfo,PrimaryImageAspectRatio,Overview,CommunityRating,CriticRating,ProductionYear,PremiereDate";
-const COMPAT_CARD_ITEM_FIELDS: &str = "PrimaryImageAspectRatio,Overview,Genres,DateCreated";
+    "BasicSyncInfo,PrimaryImageAspectRatio,Overview,CommunityRating,CriticRating,ProductionYear,PremiereDate,OfficialRating,Genres";
+const COMPAT_CARD_ITEM_FIELDS: &str =
+    "PrimaryImageAspectRatio,Overview,Genres,OfficialRating,DateCreated";
 const EPISODE_ITEM_FIELDS: &str =
     "BasicSyncInfo,Overview,MediaSources,CommunityRating,ProductionYear,PremiereDate,Chapters";
 const COMPAT_EPISODE_ITEM_FIELDS: &str = "Overview,MediaSources,Chapters";
@@ -51,10 +52,24 @@ impl DeviceHeaderInfo {
     }
 }
 
-fn sanitize_header_value(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !matches!(c, '"' | '\r' | '\n'))
-        .collect()
+pub(crate) fn sanitize_header_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '"' | '\r' | '\n' | '\u{201C}' | '\u{201D}' => {}
+            '\u{2018}' | '\u{2019}' => out.push('\''),
+            '\t' | ' '..='~' => out.push(ch),
+            c if c.is_control() => {}
+            c => {
+                let mut utf8_buf = [0u8; 4];
+                for &b in c.encode_utf8(&mut utf8_buf).as_bytes() {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut out, "%{b:02X}");
+                }
+            }
+        }
+    }
+    out
 }
 
 pub type PinnedSessionMediaClientFactory = Arc<
@@ -141,10 +156,248 @@ pub fn normalize_http_proxy_url(raw: &str) -> Result<String, ApiError> {
     Ok(format!("http://{}:{}", host.to_ascii_lowercase(), port))
 }
 
+/// Match a hostname against an Apple `CFNetworkCopySystemProxySettings` `ExceptionsList` pattern
+/// (e.g. `"*.local"`, `"localhost"`, `"127.0.0.1"`, `"192.168.*"`, `"169.254/16"`).
+#[cfg(any(target_os = "ios", test))]
+fn host_matches_apple_proxy_exception(host: &str, raw_pattern: &str) -> bool {
+    let clean_host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    let pat = raw_pattern.trim().to_ascii_lowercase();
+    if clean_host.is_empty() || pat.is_empty() {
+        return false;
+    }
+    if pat == "*" || pat == clean_host {
+        return true;
+    }
+    if let Some(suffix) = pat.strip_prefix("*.") {
+        return clean_host == suffix || clean_host.ends_with(&format!(".{suffix}"));
+    }
+    if let Some(prefix) = pat.strip_suffix(".*") {
+        return clean_host == prefix || clean_host.starts_with(&format!("{prefix}."));
+    }
+    if let Some((net_part, mask_str)) = pat.split_once('/') {
+        if let (Ok(host_v4), Ok(mask_bits)) = (
+            clean_host.parse::<std::net::Ipv4Addr>(),
+            mask_str.parse::<u32>(),
+        ) {
+            let octets: Vec<u8> = net_part
+                .split('.')
+                .filter_map(|p| p.parse::<u8>().ok())
+                .collect();
+            if !octets.is_empty() && octets.len() <= 4 && mask_bits <= 32 {
+                let mut padded = [0u8; 4];
+                for (idx, b) in octets.into_iter().enumerate() {
+                    padded[idx] = b;
+                }
+                let net_u32 = u32::from_be_bytes(padded);
+                let host_u32 = u32::from_be_bytes(host_v4.octets());
+                let mask = if mask_bits == 0 {
+                    0u32
+                } else {
+                    !0u32 << (32 - mask_bits)
+                };
+                return (host_u32 & mask) == (net_u32 & mask);
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "ios")]
+mod ios_system_proxy {
+    use super::{host_matches_apple_proxy_exception, normalize_http_proxy_url};
+    use std::ffi::{c_char, c_void, CStr, CString};
+    use url::Url;
+
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+
+    #[link(name = "CFNetwork", kind = "framework")]
+    extern "C" {
+        fn CFNetworkCopySystemProxySettings() -> *const c_void;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const c_void);
+        fn CFGetTypeID(cf: *const c_void) -> usize;
+        fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFStringGetTypeID() -> usize;
+        fn CFStringGetLength(s: *const c_void) -> isize;
+        fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
+        fn CFStringGetCString(
+            s: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> u8;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFNumberGetValue(num: *const c_void, num_type: isize, value_ptr: *mut c_void) -> u8;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFArrayGetCount(arr: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(arr: *const c_void, idx: isize) -> *const c_void;
+    }
+
+    struct CfOwned(*const c_void);
+    impl Drop for CfOwned {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    unsafe fn cf_dict_get(dict: *const c_void, key: &str) -> *const c_void {
+        let Ok(c_key) = CString::new(key) else {
+            return std::ptr::null();
+        };
+        let cf_key = CfOwned(CFStringCreateWithCString(
+            std::ptr::null(),
+            c_key.as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        ));
+        if cf_key.0.is_null() {
+            return std::ptr::null();
+        }
+        CFDictionaryGetValue(dict, cf_key.0)
+    }
+
+    unsafe fn cf_string_to_rust(val: *const c_void) -> Option<String> {
+        if val.is_null() || CFGetTypeID(val) != CFStringGetTypeID() {
+            return None;
+        }
+        let len = CFStringGetLength(val);
+        let max_size = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
+        if max_size <= 0 || max_size > 4096 {
+            return None;
+        }
+        let mut buf = vec![0i8; max_size as usize];
+        if CFStringGetCString(val, buf.as_mut_ptr(), max_size, K_CF_STRING_ENCODING_UTF8) == 0 {
+            return None;
+        }
+        CStr::from_ptr(buf.as_ptr())
+            .to_str()
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    unsafe fn cf_number_to_i32(val: *const c_void) -> Option<i32> {
+        if val.is_null() || CFGetTypeID(val) != CFNumberGetTypeID() {
+            return None;
+        }
+        let mut out: i32 = 0;
+        if CFNumberGetValue(
+            val,
+            K_CF_NUMBER_SINT32_TYPE,
+            (&mut out as *mut i32).cast::<c_void>(),
+        ) == 0
+        {
+            return None;
+        }
+        Some(out)
+    }
+
+    pub(super) fn detect(target_url: &Url) -> Option<String> {
+        let host = target_url.host_str()?.trim();
+        if host.is_empty()
+            || host.eq_ignore_ascii_case("localhost")
+            || host == "127.0.0.1"
+            || host == "::1"
+            || host == "[::1]"
+        {
+            return None;
+        }
+        unsafe {
+            let dict = CfOwned(CFNetworkCopySystemProxySettings());
+            if dict.0.is_null() {
+                return None;
+            }
+            let exceptions = cf_dict_get(dict.0, "ExceptionsList");
+            if !exceptions.is_null() && CFGetTypeID(exceptions) == CFArrayGetTypeID() {
+                let count = CFArrayGetCount(exceptions);
+                for idx in 0..count {
+                    let item = CFArrayGetValueAtIndex(exceptions, idx);
+                    if let Some(pat) = cf_string_to_rust(item) {
+                        if host_matches_apple_proxy_exception(host, &pat) {
+                            return None;
+                        }
+                    }
+                }
+            }
+
+            let is_https = target_url.scheme().eq_ignore_ascii_case("https");
+            let (enable_key, host_key, port_key) = if is_https {
+                ("HTTPSEnable", "HTTPSProxy", "HTTPSPort")
+            } else {
+                ("HTTPEnable", "HTTPProxy", "HTTPPort")
+            };
+
+            let read_entry = |ek: &str, hk: &str, pk: &str| -> Option<String> {
+                if cf_number_to_i32(cf_dict_get(dict.0, ek)).unwrap_or(0) == 0 {
+                    return None;
+                }
+                let p_host = cf_string_to_rust(cf_dict_get(dict.0, hk))?;
+                let p_port = cf_number_to_i32(cf_dict_get(dict.0, pk))
+                    .filter(|&p| (1..=65535).contains(&p))?;
+                normalize_http_proxy_url(&format!("http://{p_host}:{p_port}")).ok()
+            };
+
+            read_entry(enable_key, host_key, port_key).or_else(|| {
+                if is_https {
+                    read_entry("HTTPEnable", "HTTPProxy", "HTTPPort")
+                } else {
+                    None
+                }
+            })
+        }
+    }
+}
+
+/// Inspect active OS / environment proxy rules:
+/// - On macOS / desktop: uses `hyper_util::client::proxy::matcher::Matcher::from_system()`.
+/// - On iOS / iPadOS: queries Apple `CFNetworkCopySystemProxySettings()` (supporting Clash Mi /
+///   Shadowrocket / Surge / Stash / Wi-Fi HTTP proxy & `ExceptionsList` bypasses).
+///
+/// Returns a normalized passwordless `http://host:port` proxy URL when OS rules route `target_url` via proxy.
+pub fn detect_system_http_proxy_for_url(target_url: &Url) -> Option<String> {
+    #[cfg(target_os = "ios")]
+    {
+        if let Some(found) = ios_system_proxy::detect(target_url) {
+            return Some(found);
+        }
+    }
+    let uri: http::Uri = target_url.as_str().parse().ok()?;
+    let intercepted = hyper_util::client::proxy::matcher::Matcher::from_system().intercept(&uri)?;
+    if intercepted.basic_auth().is_some() || intercepted.raw_auth().is_some() {
+        return None;
+    }
+    let proxy_uri = intercepted.uri();
+    let scheme = proxy_uri.scheme_str().unwrap_or("http");
+    if !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let host = proxy_uri.host()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let port = proxy_uri.port_u16().unwrap_or(80);
+    normalize_http_proxy_url(&format!("http://{host}:{port}")).ok()
+}
+
 fn build_pinned_session_media_client_with_ua(
     user_agent: &str,
     dns_resolver: Arc<dyn reqwest::dns::Resolve>,
     proxy_url: Option<&str>,
+    respect_system_proxy: bool,
 ) -> Result<reqwest::Client, ApiError> {
     let mut headers = HeaderMap::new();
     if let Ok(val) = HeaderValue::from_str(user_agent) {
@@ -168,7 +421,7 @@ fn build_pinned_session_media_client_with_ua(
         let proxy = reqwest::Proxy::all(&normalized)
             .map_err(|e| ApiError::InvalidUrl(redact_sensitive_text(&e.to_string())))?;
         builder = builder.proxy(proxy);
-    } else {
+    } else if !respect_system_proxy {
         builder = builder.no_proxy();
     }
     builder
@@ -212,6 +465,7 @@ pub fn redact_url(raw_url: &str) -> String {
                     | "access_token"
                     | "x-emby-token"
                     | "x-plex-token"
+                    | "trim-mc-token"
                     | "authx"
                     | "password"
                     | "pw"
@@ -226,6 +480,7 @@ pub fn redact_url(raw_url: &str) -> String {
                     | "x-amz-signature"
                     | "x-amz-credential"
                     | "x-amz-security-token"
+                    | "u"
             ) {
                 (k.into_owned(), "REDACTED".to_string())
             } else {
@@ -257,6 +512,7 @@ const SENSITIVE_KV_KEYS: &[&str] = &[
     "access_token=",
     "x-emby-token=",
     "x-plex-token=",
+    "trim-mc-token=",
     "authx=",
     "token=",
     "password=",
@@ -272,6 +528,17 @@ const SENSITIVE_KV_KEYS: &[&str] = &[
     "x-amz-signature=",
     "x-amz-credential=",
     "x-amz-security-token=",
+    "u=",
+];
+
+const SENSITIVE_COLON_HEADER_KEYS: &[&str] = &[
+    "x-emby-token:",
+    "x-plex-token:",
+    "x-emby-authorization:",
+    "authorization:",
+    "authx:",
+    "cookie:",
+    "set-cookie:",
 ];
 
 /// Redact tokens/api_key/passwords/userinfo/signatures embedded anywhere in arbitrary error or log text.
@@ -282,10 +549,63 @@ pub fn redact_sensitive_text(raw: &str) -> String {
         out = redact_key_value_pattern(
             &out,
             key,
-            &['&', ' ', '\t', '\r', '\n', '"', '\'', ')', ']', '}', ','],
+            &[
+                '&', ' ', '\t', '\r', '\n', ';', '"', '\'', ')', ']', '}', ',',
+            ],
         );
     }
+    for hdr_key in SENSITIVE_COLON_HEADER_KEYS {
+        out = redact_colon_header_pattern(&out, hdr_key);
+    }
     out
+}
+
+fn redact_colon_header_pattern(input: &str, key_lower: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(pos) = lower.find(key_lower) else {
+            result.push_str(rest);
+            break;
+        };
+        let key_end = pos + key_lower.len();
+        result.push_str(&rest[..key_end]);
+        let after_colon = &rest[key_end..];
+        let leading_ws_len: usize = after_colon
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .map(|c| c.len_utf8())
+            .sum();
+        result.push(' ');
+        let value_part = &after_colon[leading_ws_len..];
+        if let Some(quote) = value_part
+            .chars()
+            .next()
+            .filter(|c| *c == '"' || *c == '\'')
+        {
+            result.push(quote);
+            result.push_str("REDACTED");
+            let inner = &value_part[quote.len_utf8()..];
+            match inner.find([quote, '\r', '\n']) {
+                Some(idx) if inner.as_bytes()[idx] == quote as u8 => {
+                    result.push(quote);
+                    rest = &inner[idx + quote.len_utf8()..];
+                }
+                Some(idx) => {
+                    rest = &inner[idx..];
+                }
+                None => break,
+            }
+            continue;
+        }
+        result.push_str("REDACTED");
+        let val_end = value_part
+            .find(['\r', '\n', ';', ')', ']', '}'])
+            .unwrap_or(value_part.len());
+        rest = &value_part[val_end..];
+    }
+    result
 }
 
 fn redact_userinfo_in_text(input: &str) -> String {
@@ -437,17 +757,24 @@ pub fn normalize_base_url(raw: &str) -> Result<Url, ApiError> {
 }
 
 const MAX_CACHED_PROXY_CLIENTS: usize = 16;
+const MAX_CACHED_ARTWORK_CLIENTS: usize = 24;
+const ARTWORK_CLIENT_IDLE_TTL: Duration = Duration::from_secs(60);
+type ArtworkClientCacheKey = (String, u16, Vec<std::net::SocketAddr>, Option<String>);
 
 #[derive(Debug, Clone)]
 pub struct EmbyClient {
     http: reqwest::Client,
     direct_http: reqwest::Client,
+    lan_direct_http: reqwest::Client,
     public_http: reqwest::Client,
     probe_http: reqwest::Client,
     direct_probe_http: reqwest::Client,
     proxied_clients: Arc<Mutex<HashMap<String, (reqwest::Client, reqwest::Client)>>>,
+    artwork_pinned_clients: Arc<Mutex<HashMap<ArtworkClientCacheKey, (Instant, reqwest::Client)>>>,
     device: DeviceHeaderInfo,
     plex_tv_base_override: Option<Url>,
+    configured_proxy_url: Option<String>,
+    respect_system_proxy: bool,
 }
 
 #[derive(Serialize)]
@@ -509,13 +836,26 @@ struct SubtitleProfileEntry {
     method: &'static str,
 }
 
-fn default_tv_device_profile() -> DirectPlayDeviceProfile {
+fn build_device_profile(
+    max_streaming_bitrate: u64,
+    avplayer_containers_only: bool,
+) -> DirectPlayDeviceProfile {
+    let direct_containers = if avplayer_containers_only {
+        "mp4,m4v,mov,ts,m2ts,mpegts,m4a,mp3,aac,flac"
+    } else {
+        "mkv,mp4,m4v,mov,ts,m2ts,webm,avi,flv,mpegts"
+    };
+    let profile_name = if avplayer_containers_only {
+        "Frama Apple AVFoundation"
+    } else {
+        "Frama Android TV"
+    };
     DirectPlayDeviceProfile {
-        name: "Frama Android TV",
-        max_streaming_bitrate: 140_000_000,
+        name: profile_name,
+        max_streaming_bitrate: max_streaming_bitrate.max(500_000),
         direct_play_profiles: vec![DirectPlayProfileEntry {
             profile_type: "Video",
-            container: "mkv,mp4,m4v,mov,ts,m2ts,webm,avi,flv,mpegts",
+            container: direct_containers,
         }],
         transcoding_profiles: vec![TranscodingProfileEntry {
             profile_type: "Video",
@@ -569,6 +909,7 @@ fn default_tv_device_profile() -> DirectPlayDeviceProfile {
 fn build_api_http_pair(
     device: &DeviceHeaderInfo,
     proxy_url: Option<&str>,
+    respect_system_proxy: bool,
 ) -> Result<(reqwest::Client, reqwest::Client), ApiError> {
     let mut default_headers = HeaderMap::new();
     default_headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
@@ -616,10 +957,20 @@ fn build_api_http_pair(
             .map_err(|e| ApiError::InvalidUrl(redact_sensitive_text(&e.to_string())))?;
         http_builder = http_builder.proxy(p1);
         probe_builder = probe_builder.proxy(p2);
-    } else {
-        // Explicitly disable env/system proxies so direct accounts remain strictly direct.
+    } else if !respect_system_proxy {
+        // Explicitly disable env/system proxies on TV so direct accounts remain strictly direct.
         http_builder = http_builder.no_proxy();
         probe_builder = probe_builder.no_proxy();
+    } else {
+        #[cfg(target_os = "ios")]
+        {
+            http_builder = http_builder.proxy(reqwest::Proxy::custom(|url| {
+                detect_system_http_proxy_for_url(url)
+            }));
+            probe_builder = probe_builder.proxy(reqwest::Proxy::custom(|url| {
+                detect_system_http_proxy_for_url(url)
+            }));
+        }
     }
 
     let http = http_builder
@@ -634,14 +985,25 @@ fn build_api_http_pair(
 impl EmbyClient {
     /// Unified Emby HTTP client constructor (rustls, timeouts, UA, and strict same-origin redirect policy).
     pub fn new(device: DeviceHeaderInfo) -> Result<Self, ApiError> {
+        Self::new_with_system_proxy_policy(device, false)
+    }
+
+    /// Construct an [`EmbyClient`] that optionally follows host OS network/proxy routing
+    /// (`respect_system_proxy = true` for macOS/iOS desktop & mobile clients; `false` for Android TV).
+    pub fn new_with_system_proxy_policy(
+        device: DeviceHeaderInfo,
+        respect_system_proxy: bool,
+    ) -> Result<Self, ApiError> {
         let ua = format!(
             "{}/{}",
             sanitize_header_value(&device.client_name),
             sanitize_header_value(&device.app_version)
         );
         let mut public_headers = HeaderMap::new();
+        let mut lan_headers = HeaderMap::new();
         if let Ok(val) = HeaderValue::from_str(&ua) {
-            public_headers.insert(USER_AGENT, val);
+            public_headers.insert(USER_AGENT, val.clone());
+            lan_headers.insert(USER_AGENT, val);
         }
 
         // Public unauthenticated client strictly for OTA metadata & SHA256SUMS.txt,
@@ -656,7 +1018,17 @@ impl EmbyClient {
             attempt.follow()
         });
 
-        let (direct_http, direct_probe_http) = build_api_http_pair(&device, None)?;
+        let (direct_http, direct_probe_http) =
+            build_api_http_pair(&device, None, respect_system_proxy)?;
+
+        let lan_direct_http = reqwest::Client::builder()
+            .default_headers(lan_headers)
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(10))
+            .redirect(Policy::none())
+            .build()
+            .map_err(|e| ApiError::Network(redact_sensitive_text(&e.to_string())))?;
 
         let public_http = reqwest::Client::builder()
             .default_headers(public_headers)
@@ -669,28 +1041,36 @@ impl EmbyClient {
         Ok(Self {
             http: direct_http.clone(),
             direct_http,
+            lan_direct_http,
             public_http,
             probe_http: direct_probe_http.clone(),
             direct_probe_http,
             proxied_clients: Arc::new(Mutex::new(HashMap::new())),
+            artwork_pinned_clients: Arc::new(Mutex::new(HashMap::new())),
             device,
             plex_tv_base_override: None,
+            configured_proxy_url: None,
+            respect_system_proxy,
         })
     }
 
-    /// Return a lightweight client view scoped strictly to `proxy_url` (or strictly direct when `None`),
+    /// Return a lightweight client view scoped strictly to `proxy_url` (or default routing when `None`),
     /// reusing per-proxy connection pools while guaranteeing zero fallback to direct when a proxy is set.
     pub fn for_proxy(&self, proxy_url: Option<&str>) -> Result<Self, ApiError> {
         let Some(raw) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(Self {
                 http: self.direct_http.clone(),
                 direct_http: self.direct_http.clone(),
+                lan_direct_http: self.lan_direct_http.clone(),
                 public_http: self.public_http.clone(),
                 probe_http: self.direct_probe_http.clone(),
                 direct_probe_http: self.direct_probe_http.clone(),
                 proxied_clients: Arc::clone(&self.proxied_clients),
+                artwork_pinned_clients: Arc::clone(&self.artwork_pinned_clients),
                 device: self.device.clone(),
                 plex_tv_base_override: self.plex_tv_base_override.clone(),
+                configured_proxy_url: None,
+                respect_system_proxy: self.respect_system_proxy,
             });
         };
         let normalized = normalize_http_proxy_url(raw)?;
@@ -699,32 +1079,40 @@ impl EmbyClient {
                 return Ok(Self {
                     http: http.clone(),
                     direct_http: self.direct_http.clone(),
+                    lan_direct_http: self.lan_direct_http.clone(),
                     public_http: self.public_http.clone(),
                     probe_http: probe_http.clone(),
                     direct_probe_http: self.direct_probe_http.clone(),
                     proxied_clients: Arc::clone(&self.proxied_clients),
+                    artwork_pinned_clients: Arc::clone(&self.artwork_pinned_clients),
                     device: self.device.clone(),
                     plex_tv_base_override: self.plex_tv_base_override.clone(),
+                    configured_proxy_url: Some(normalized),
+                    respect_system_proxy: self.respect_system_proxy,
                 });
             }
         }
 
-        let (http, probe_http) = build_api_http_pair(&self.device, Some(&normalized))?;
+        let (http, probe_http) = build_api_http_pair(&self.device, Some(&normalized), false)?;
         if let Ok(mut cache) = self.proxied_clients.lock() {
             if cache.len() >= MAX_CACHED_PROXY_CLIENTS {
                 cache.clear();
             }
-            cache.insert(normalized, (http.clone(), probe_http.clone()));
+            cache.insert(normalized.clone(), (http.clone(), probe_http.clone()));
         }
         Ok(Self {
             http,
             direct_http: self.direct_http.clone(),
+            lan_direct_http: self.lan_direct_http.clone(),
             public_http: self.public_http.clone(),
             probe_http,
             direct_probe_http: self.direct_probe_http.clone(),
             proxied_clients: Arc::clone(&self.proxied_clients),
+            artwork_pinned_clients: Arc::clone(&self.artwork_pinned_clients),
             device: self.device.clone(),
             plex_tv_base_override: self.plex_tv_base_override.clone(),
+            configured_proxy_url: Some(normalized),
+            respect_system_proxy: self.respect_system_proxy,
         })
     }
 
@@ -765,14 +1153,17 @@ impl EmbyClient {
         if let Ok(val) = HeaderValue::from_str(&ua) {
             headers.insert(USER_AGENT, val);
         }
-        reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .default_headers(headers)
-            .no_proxy()
             .no_gzip()
             .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
             .read_timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-            .redirect(Policy::none())
+            .redirect(Policy::none());
+        if !self.respect_system_proxy {
+            builder = builder.no_proxy();
+        }
+        builder
             .build()
             .map_err(|e| ApiError::Network(redact_sensitive_text(&e.to_string())))
     }
@@ -793,9 +1184,8 @@ impl EmbyClient {
         if let Ok(val) = HeaderValue::from_str(&ua) {
             headers.insert(USER_AGENT, val);
         }
-        reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .default_headers(headers)
-            .no_proxy()
             .no_gzip()
             // Force HTTP/1.1 + disable idle connection pooling so neither idle sockets nor active
             // HTTP/2 multiplexing can bypass the per-request pinned DNS resolver across requests.
@@ -805,7 +1195,11 @@ impl EmbyClient {
             .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
             .read_timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
             .redirect(Policy::none())
-            .dns_resolver(dns_resolver)
+            .dns_resolver(dns_resolver);
+        if !self.respect_system_proxy {
+            builder = builder.no_proxy();
+        }
+        builder
             .build()
             .map_err(|e| ApiError::Network(redact_sensitive_text(&e.to_string())))
     }
@@ -823,10 +1217,703 @@ impl EmbyClient {
             sanitize_header_value(&self.device.client_name),
             sanitize_header_value(&self.device.app_version)
         );
+        let respect_sys_proxy = self.respect_system_proxy;
         Arc::new(move |dns_resolver, proxy_url| {
-            build_pinned_session_media_client_with_ua(&ua, dns_resolver, proxy_url.as_deref())
-                .map_err(|e| e.to_string())
+            build_pinned_session_media_client_with_ua(
+                &ua,
+                dns_resolver,
+                proxy_url.as_deref(),
+                respect_sys_proxy,
+            )
+            .map_err(|e| e.to_string())
         })
+    }
+
+    /// Fetch scaled artwork bytes with strict per-hop DNS Pinning, IPv4-mapped IPv6 canonicalization,
+    /// private-LAN/loopback SSRF isolation, cross-origin credential stripping, and a hard 16 MiB cap.
+    ///
+    /// - Same-origin hops attach the caller-provided origin auth headers (including dynamic fnOS `authx`).
+    /// - Once any redirect hop leaves the server origin, `crossed_origin` latches to `true`:
+    ///   subsequent hops receive ZERO credentials and if a hop crosses onto the public internet,
+    ///   it is strictly forbidden from bouncing back into private LAN (`192.168.x.x` / `10.x.x.x` /
+    ///   `100.64.x.x`) or loopback (`127.0.0.1` / `::1` / `::ffff:127.0.0.1`).
+    /// - Even when `origin_host` itself is a private LAN NAS (`192.168.1.10`), cross-origin access to
+    ///   loopback (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.1`) or link-local (`169.254.0.0/16`, `fe80::/10`)
+    ///   is unconditionally blocked.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_origin_safe_artwork_bytes(
+        &self,
+        initial_url: &Url,
+        origin_scheme: &str,
+        origin_host: &str,
+        origin_port: u16,
+        primary_auth_header: (&str, &str),
+        secondary_auth_header: Option<(&str, &str)>,
+        fnos_signing_secret: Option<&str>,
+    ) -> Result<Vec<u8>, ApiError> {
+        const MAX_ARTWORK_BYTES: usize = 16 * 1024 * 1024;
+
+        fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+            match ip {
+                std::net::IpAddr::V4(v4) => std::net::IpAddr::V4(v4),
+                std::net::IpAddr::V6(v6) => {
+                    if let Some(mapped) = v6.to_ipv4_mapped() {
+                        std::net::IpAddr::V4(mapped)
+                    } else {
+                        let seg = v6.segments();
+                        if seg[0] == 0
+                            && seg[1] == 0
+                            && seg[2] == 0
+                            && seg[3] == 0
+                            && seg[4] == 0
+                            && seg[5] == 0
+                            && !v6.is_unspecified()
+                            && !v6.is_loopback()
+                        {
+                            return std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                                (seg[6] >> 8) as u8,
+                                (seg[6] & 0xff) as u8,
+                                (seg[7] >> 8) as u8,
+                                (seg[7] & 0xff) as u8,
+                            ));
+                        }
+                        // RFC 6052 Well-Known NAT64 prefix `64:ff9b::/96` -> extract embedded IPv4 (`[D8-P2-02]`)
+                        if seg[0] == 0x0064
+                            && seg[1] == 0xff9b
+                            && seg[2] == 0
+                            && seg[3] == 0
+                            && seg[4] == 0
+                            && seg[5] == 0
+                        {
+                            return std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                                (seg[6] >> 8) as u8,
+                                (seg[6] & 0xff) as u8,
+                                (seg[7] >> 8) as u8,
+                                (seg[7] & 0xff) as u8,
+                            ));
+                        }
+                        // RFC 8215 Local-Use NAT64 prefix `64:ff9b:1::/48` (`[D10-P2-03]`)
+                        if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
+                            let embedded_v4 = if seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+                                std::net::Ipv4Addr::new(
+                                    (seg[6] >> 8) as u8,
+                                    (seg[6] & 0xff) as u8,
+                                    (seg[7] >> 8) as u8,
+                                    (seg[7] & 0xff) as u8,
+                                )
+                            } else {
+                                std::net::Ipv4Addr::new(
+                                    (seg[3] >> 8) as u8,
+                                    (seg[3] & 0xff) as u8,
+                                    (seg[4] & 0xff) as u8,
+                                    (seg[5] >> 8) as u8,
+                                )
+                            };
+                            if embedded_v4.is_loopback()
+                                || embedded_v4.is_unspecified()
+                                || embedded_v4.is_link_local()
+                                || embedded_v4.is_broadcast()
+                                || embedded_v4.is_multicast()
+                            {
+                                return std::net::IpAddr::V4(embedded_v4);
+                            }
+                        }
+                        std::net::IpAddr::V6(v6)
+                    }
+                }
+            }
+        }
+
+        fn is_loopback_or_always_blocked(ip: std::net::IpAddr) -> bool {
+            match canonical_ip(ip) {
+                std::net::IpAddr::V4(v4) => {
+                    v4.is_unspecified()
+                        || v4.is_broadcast()
+                        || v4.is_multicast()
+                        || v4.is_loopback()
+                        || v4.is_link_local()
+                }
+                std::net::IpAddr::V6(v6) => {
+                    let seg0 = v6.segments()[0];
+                    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                    v6.is_unspecified() || v6.is_multicast() || v6.is_loopback() || is_link_local
+                }
+            }
+        }
+
+        fn is_private_lan(ip: std::net::IpAddr) -> bool {
+            match canonical_ip(ip) {
+                std::net::IpAddr::V4(v4) => {
+                    let oct = v4.octets();
+                    let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64;
+                    v4.is_private() || is_cgnat
+                }
+                std::net::IpAddr::V6(v6) => {
+                    let seg = v6.segments();
+                    (seg[0] & 0xfe00) == 0xfc00
+                        || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
+                }
+            }
+        }
+
+        let origin_clean_host = origin_host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        let origin_is_loopback = origin_clean_host == "localhost"
+            || origin_clean_host.ends_with(".localhost")
+            || origin_clean_host
+                .parse::<std::net::IpAddr>()
+                .map(canonical_ip)
+                .is_ok_and(|ip| ip.is_loopback());
+        let origin_is_private = origin_clean_host.ends_with(".local")
+            || origin_clean_host.ends_with(".lan")
+            || origin_clean_host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(is_private_lan);
+
+        let ua = format!(
+            "{}/{}",
+            sanitize_header_value(&self.device.client_name),
+            sanitize_header_value(&self.device.app_version)
+        );
+
+        let mut current = initial_url.clone();
+        let mut crossed_origin = false;
+        let mut entered_public_internet = false;
+
+        for hop in 0..=MAX_REDIRECTS {
+            if !matches!(current.scheme(), "http" | "https") {
+                return Err(ApiError::InvalidUrl("不支持的图片协议".to_string()));
+            }
+            if !current.username().is_empty() || current.password().is_some() {
+                return Err(ApiError::InvalidUrl(
+                    "拒绝携带内嵌凭据的图片链接".to_string(),
+                ));
+            }
+            let Some(raw_host) = current.host_str() else {
+                return Err(ApiError::InvalidUrl("图片链接缺少主机名".to_string()));
+            };
+            let clean_host = raw_host
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_ascii_lowercase();
+            let port = current.port_or_known_default().unwrap_or(80);
+
+            let matches_origin = !crossed_origin
+                && current.scheme().eq_ignore_ascii_case(origin_scheme)
+                && clean_host == origin_clean_host
+                && port == origin_port;
+            if !matches_origin {
+                crossed_origin = true;
+                if (clean_host == "localhost" || clean_host.ends_with(".localhost"))
+                    && !origin_is_loopback
+                {
+                    return Err(ApiError::InvalidUrl(
+                        "安全拦截：禁止跨源图片访问本机 localhost".to_string(),
+                    ));
+                }
+            }
+
+            let detected_system_proxy =
+                if self.configured_proxy_url.is_none() && self.respect_system_proxy {
+                    detect_system_http_proxy_for_url(&current)
+                } else {
+                    None
+                };
+            let effective_hop_proxy = self
+                .configured_proxy_url
+                .clone()
+                .or_else(|| detected_system_proxy.clone());
+
+            let resolved_addrs: Vec<std::net::SocketAddr> = match current.host() {
+                Some(url::Host::Ipv4(v4)) => {
+                    vec![std::net::SocketAddr::new(std::net::IpAddr::V4(v4), port)]
+                }
+                Some(url::Host::Ipv6(v6)) => {
+                    vec![std::net::SocketAddr::new(std::net::IpAddr::V6(v6), port)]
+                }
+                Some(url::Host::Domain(domain)) => {
+                    if self.configured_proxy_url.is_some() {
+                        Vec::new()
+                    } else if detected_system_proxy.is_some() {
+                        if !matches_origin {
+                            if let Ok(iter) = tokio::net::lookup_host((domain, port)).await {
+                                let raw_addrs: Vec<std::net::SocketAddr> = iter.collect();
+                                let sanitized = crate::net_guard::sanitize_tun_dns_addrs(
+                                    raw_addrs,
+                                    self.respect_system_proxy,
+                                );
+                                let hop_has_public = sanitized.iter().any(|addr| {
+                                    let ip = canonical_ip(addr.ip());
+                                    !is_loopback_or_always_blocked(ip)
+                                        && !is_private_lan(ip)
+                                        && !crate::net_guard::is_tun_fake_ip_v4(ip)
+                                });
+                                let allow_priv = !entered_public_internet
+                                    && !hop_has_public
+                                    && (origin_is_private || origin_is_loopback);
+                                for addr in &sanitized {
+                                    if crate::net_guard::is_system_proxied_dns_ip_blocked(
+                                        addr.ip(),
+                                        allow_priv,
+                                        self.respect_system_proxy,
+                                    ) {
+                                        return Err(ApiError::InvalidUrl(
+                                            "安全拦截：禁止跨源图片访问受限内网或链路地址"
+                                                .to_string(),
+                                        ));
+                                    }
+                                }
+                                if hop_has_public {
+                                    entered_public_internet = true;
+                                }
+                            }
+                        }
+                        Vec::new()
+                    } else {
+                        let raw_addrs: Vec<std::net::SocketAddr> =
+                            tokio::net::lookup_host((domain, port))
+                                .await
+                                .map_err(|e| {
+                                    ApiError::Network(redact_sensitive_text(&e.to_string()))
+                                })?
+                                .collect();
+                        let addrs = crate::net_guard::sanitize_tun_dns_addrs(
+                            raw_addrs,
+                            self.respect_system_proxy,
+                        );
+                        if addrs.is_empty() {
+                            return Err(ApiError::Network("图片主机 DNS 解析为空".to_string()));
+                        }
+                        addrs
+                    }
+                }
+                None => return Err(ApiError::InvalidUrl("无效的图片主机".to_string())),
+            };
+
+            if !matches_origin && !resolved_addrs.is_empty() {
+                let hop_has_public = resolved_addrs.iter().any(|addr| {
+                    let ip = canonical_ip(addr.ip());
+                    !is_loopback_or_always_blocked(ip) && !is_private_lan(ip)
+                });
+                let effective_entered_public = entered_public_internet || hop_has_public;
+                for addr in &resolved_addrs {
+                    let ip = canonical_ip(addr.ip());
+                    if ip.is_loopback() {
+                        if !origin_is_loopback || effective_entered_public {
+                            return Err(ApiError::InvalidUrl(
+                                "安全拦截：禁止跨源图片访问本机回环地址".to_string(),
+                            ));
+                        }
+                    } else if is_loopback_or_always_blocked(ip) {
+                        return Err(ApiError::InvalidUrl(
+                            "安全拦截：禁止跨源图片访问受限链路地址".to_string(),
+                        ));
+                    } else if is_private_lan(ip)
+                        && (effective_entered_public || (!origin_is_private && !origin_is_loopback))
+                    {
+                        let safe_tun_fake = crate::net_guard::is_known_tun_fake_ip_v6(ip)
+                            || (self.respect_system_proxy
+                                && crate::net_guard::is_active_apple_utun_vpn_ip(ip));
+                        if !safe_tun_fake {
+                            return Err(ApiError::InvalidUrl(
+                                "安全拦截：禁止公网或外部图片访问私有内网地址".to_string(),
+                            ));
+                        }
+                    }
+                }
+                if hop_has_public {
+                    entered_public_internet = true;
+                }
+            }
+            let mut sorted_addrs = resolved_addrs.clone();
+            sorted_addrs.sort_unstable();
+            let cache_key: ArtworkClientCacheKey = (
+                clean_host.clone(),
+                port,
+                sorted_addrs,
+                effective_hop_proxy.clone(),
+            );
+            let now = Instant::now();
+            let cached_client = self.artwork_pinned_clients.lock().ok().and_then(|mut map| {
+                map.retain(|_, (ts, _)| now.duration_since(*ts) < ARTWORK_CLIENT_IDLE_TTL);
+                if let Some((ts, existing)) = map.get_mut(&cache_key) {
+                    *ts = now;
+                    Some(existing.clone())
+                } else {
+                    None
+                }
+            });
+            let hop_client = if let Some(reused) = cached_client {
+                reused
+            } else {
+                let mut client_builder = reqwest::Client::builder()
+                    .user_agent(&ua)
+                    .connect_timeout(Duration::from_secs(10))
+                    .timeout(Duration::from_secs(20))
+                    .redirect(Policy::none());
+                if let Some(proxy_str) = effective_hop_proxy.as_deref() {
+                    let proxy = reqwest::Proxy::all(proxy_str)
+                        .map_err(|e| ApiError::InvalidUrl(redact_sensitive_text(&e.to_string())))?;
+                    client_builder = client_builder.proxy(proxy);
+                } else {
+                    if !self.respect_system_proxy {
+                        client_builder = client_builder.no_proxy();
+                    }
+                    if matches!(current.host(), Some(url::Host::Domain(_))) {
+                        client_builder =
+                            client_builder.resolve_to_addrs(&clean_host, &resolved_addrs);
+                    }
+                }
+                let built = client_builder
+                    .build()
+                    .map_err(|e| ApiError::Network(redact_sensitive_text(&e.to_string())))?;
+                if let Ok(mut map) = self.artwork_pinned_clients.lock() {
+                    if map.len() >= MAX_CACHED_ARTWORK_CLIENTS {
+                        if let Some(oldest) = map
+                            .iter()
+                            .min_by_key(|(_, (ts, _))| *ts)
+                            .map(|(k, _)| k.clone())
+                        {
+                            map.remove(&oldest);
+                        }
+                    }
+                    map.insert(cache_key, (now, built.clone()));
+                }
+                built
+            };
+
+            let mut req = hop_client.get(current.clone());
+            if matches_origin {
+                let (p_name, p_val) = primary_auth_header;
+                if !p_name.trim().is_empty() && !p_val.trim().is_empty() {
+                    req = req.header(p_name.trim(), sanitize_header_value(p_val));
+                }
+                if let Some((s_name, s_val)) = secondary_auth_header {
+                    if !s_name.trim().is_empty() && !s_val.trim().is_empty() {
+                        req = req.header(s_name.trim(), sanitize_header_value(s_val));
+                    }
+                }
+                if let Some(secret) = fnos_signing_secret.filter(|s| !s.trim().is_empty()) {
+                    let nonce = {
+                        use rand::RngCore as _;
+                        let mut b = [0u8; 3];
+                        rand::rngs::OsRng.fill_bytes(&mut b);
+                        format!(
+                            "{:06}",
+                            (u32::from_be_bytes([0, b[0], b[1], b[2]]) % 900_000) + 100_000
+                        )
+                    };
+                    let ts_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let q_mat = crate::fnos::fnos_sorted_query_material(&current);
+                    let authx = crate::fnos::fnos_build_authx_header(
+                        secret,
+                        current.path(),
+                        &q_mat,
+                        &nonce,
+                        ts_ms,
+                    );
+                    req = req
+                        .header("X-Trim-Client-Version", crate::fnos::FNOS_CLIENT_VERSION)
+                        .header("authx", authx);
+                }
+            }
+
+            let mut resp = req
+                .send()
+                .await
+                .map_err(|e| ApiError::Network(redact_sensitive_text(&e.to_string())))?;
+
+            let has_unrecognized_env_proxy = self.respect_system_proxy
+                && effective_hop_proxy.is_none()
+                && [
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "ALL_PROXY",
+                    "http_proxy",
+                    "https_proxy",
+                    "all_proxy",
+                ]
+                .iter()
+                .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+            if let Some(proxy_str) = effective_hop_proxy.as_deref() {
+                if self.configured_proxy_url.is_none() {
+                    if let (Some(peer), Ok(parsed_proxy)) =
+                        (resp.remote_addr(), Url::parse(proxy_str))
+                    {
+                        if let (Some(p_host), Some(p_port)) =
+                            (parsed_proxy.host_str(), parsed_proxy.port())
+                        {
+                            let clean_p_host =
+                                p_host.trim().trim_start_matches('[').trim_end_matches(']');
+                            let proxy_addrs: Vec<std::net::SocketAddr> =
+                                if let Ok(ip) = clean_p_host.parse::<std::net::IpAddr>() {
+                                    vec![std::net::SocketAddr::new(ip, p_port)]
+                                } else {
+                                    tokio::net::lookup_host((clean_p_host, p_port))
+                                        .await
+                                        .map(|it| it.collect())
+                                        .unwrap_or_default()
+                                };
+                            if !proxy_addrs.is_empty() {
+                                let peer_ip = canonical_ip(peer.ip());
+                                let allowed = proxy_addrs.iter().any(|a| {
+                                    canonical_ip(a.ip()) == peer_ip && a.port() == peer.port()
+                                });
+                                if !allowed {
+                                    return Err(ApiError::InvalidUrl(
+                                        "安全拦截：图片连接实际系统代理对端 IP 与系统设置不一致"
+                                            .to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if !has_unrecognized_env_proxy {
+                if let Some(peer) = resp.remote_addr() {
+                    let peer_ip = canonical_ip(peer.ip());
+                    let allowed = resolved_addrs
+                        .iter()
+                        .any(|a| canonical_ip(a.ip()) == peer_ip && a.port() == peer.port());
+                    if !allowed {
+                        return Err(ApiError::InvalidUrl(
+                            "安全拦截：图片连接实际对端 IP 与校验结果不一致".to_string(),
+                        ));
+                    }
+                }
+            }
+
+            let code = resp.status().as_u16();
+            if matches!(code, 301 | 302 | 303 | 307 | 308) {
+                if hop == MAX_REDIRECTS {
+                    return Err(ApiError::Network("图片重定向次数过多".to_string()));
+                }
+                let Some(loc) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err(ApiError::Network("图片重定向缺少目标地址".to_string()));
+                };
+                let next = current
+                    .join(loc)
+                    .map_err(|_| ApiError::InvalidUrl("无效的图片重定向目标".to_string()))?;
+                if current.scheme() == "https" && next.scheme() == "http" {
+                    return Err(ApiError::InvalidUrl(
+                        "安全拦截：禁止图片从 HTTPS 降级重定向至 HTTP".to_string(),
+                    ));
+                }
+                current = next;
+                continue;
+            }
+
+            if !resp.status().is_success() {
+                return Err(ApiError::HttpStatus {
+                    status: code,
+                    message: format!("Artwork HTTP {code}"),
+                });
+            }
+            if let Some(len) = resp.content_length() {
+                if len > MAX_ARTWORK_BYTES as u64 {
+                    return Err(ApiError::Network(
+                        "图片体积超过 16 MiB 安全上限".to_string(),
+                    ));
+                }
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| ApiError::Network(redact_sensitive_text(&e.to_string())))?
+            {
+                if bytes.len().saturating_add(chunk.len()) > MAX_ARTWORK_BYTES {
+                    return Err(ApiError::Network("图片流超过 16 MiB 安全上限".to_string()));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            return Ok(bytes);
+        }
+        Err(ApiError::Network("图片重定向超出上限".to_string()))
+    }
+
+    /// Submit a server configuration form directly over LAN (bypassing any system HTTP proxy and
+    /// blocking all redirects) to a living-room Android TV `lan-pairing` `/pair/<token>` endpoint.
+    pub async fn submit_lan_tv_pairing(
+        &self,
+        pair_url: &str,
+        form_fields: &[(&str, &str)],
+    ) -> Result<(), ApiError> {
+        let trimmed = pair_url.trim();
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(ApiError::InvalidUrl(
+                "请输入客厅电视屏幕上显示的配对链接（例如 http://192.168.1.20:18920/pair/...）"
+                    .to_string(),
+            ));
+        }
+        let candidate = if trimmed.contains("://") {
+            trimmed.to_string()
+        } else {
+            format!("http://{trimmed}")
+        };
+        let parsed = Url::parse(&candidate).map_err(|_| {
+            ApiError::InvalidUrl(
+                "电视配服链接格式无效，请扫描电视二维码或填写完整 HTTP 地址".to_string(),
+            )
+        })?;
+        if parsed.scheme() != "http" {
+            return Err(ApiError::InvalidUrl(
+                "客厅电视局域网配对仅支持 http:// 地址".to_string(),
+            ));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(ApiError::InvalidUrl(
+                "电视配服链接不能包含内嵌账号或密码".to_string(),
+            ));
+        }
+        if parsed.host_str().is_none() || parsed.port().is_none() {
+            return Err(ApiError::InvalidUrl(
+                "请填写包含显式端口的完整电视配服链接".to_string(),
+            ));
+        }
+        let raw_host = parsed.host_str().unwrap_or_default().to_string();
+        let port = parsed.port().unwrap_or(0);
+        let segments: Vec<&str> = parsed
+            .path_segments()
+            .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+            .unwrap_or_default();
+        if segments.len() != 2 || segments[0] != "pair" || segments[1].len() < 8 {
+            return Err(ApiError::InvalidUrl(
+                "电视配服链接缺少一次性 /pair/<token> 路径，请扫描电视配服二维码或复制完整地址"
+                    .to_string(),
+            ));
+        }
+
+        // Security redline: enforce RFC1918 / Link-Local / Loopback / Tailscale CGNAT / ULA private
+        // destination AND pin the resolved IP address so credentials can NEVER be exfiltrated to
+        // public internet hosts or via DNS rebinding over plaintext HTTP.
+        fn is_allowed_lan_pairing_ip(ip: std::net::IpAddr) -> bool {
+            match ip {
+                std::net::IpAddr::V4(v4) => {
+                    let octets = v4.octets();
+                    let is_tailscale_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+                    !v4.is_unspecified()
+                        && !v4.is_broadcast()
+                        && (v4.is_private()
+                            || v4.is_loopback()
+                            || v4.is_link_local()
+                            || is_tailscale_cgnat)
+                }
+                std::net::IpAddr::V6(v6) => {
+                    if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                        return is_allowed_lan_pairing_ip(std::net::IpAddr::V4(mapped_v4));
+                    }
+                    let seg0 = v6.segments()[0];
+                    let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                    !v6.is_unspecified() && (v6.is_loopback() || is_ula || is_link_local)
+                }
+            }
+        }
+
+        let pinned_ip = match parsed.host() {
+            Some(url::Host::Ipv4(v4)) => {
+                let ip = std::net::IpAddr::V4(v4);
+                if !is_allowed_lan_pairing_ip(ip) {
+                    return Err(ApiError::InvalidUrl(
+                        "安全拦截：客厅电视局域网配服仅允许局域网或 Tailscale 私网地址，严禁向公网地址发送账号凭据"
+                            .to_string(),
+                    ));
+                }
+                ip
+            }
+            Some(url::Host::Ipv6(v6)) => {
+                let ip = std::net::IpAddr::V6(v6);
+                if !is_allowed_lan_pairing_ip(ip) {
+                    return Err(ApiError::InvalidUrl(
+                        "安全拦截：客厅电视局域网配服仅允许局域网或私网 IPv6 地址，严禁向公网地址发送账号凭据"
+                            .to_string(),
+                    ));
+                }
+                ip
+            }
+            Some(url::Host::Domain(domain)) => {
+                let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((domain, port))
+                    .await
+                    .map_err(|_| {
+                        ApiError::Network(
+                            "无法解析客厅电视局域网主机名，请直接使用电视屏幕上显示的局域网 IP 地址"
+                                .to_string(),
+                        )
+                    })?
+                    .collect();
+                if addrs.is_empty() || !addrs.iter().all(|sa| is_allowed_lan_pairing_ip(sa.ip())) {
+                    return Err(ApiError::InvalidUrl(
+                        "安全拦截：电视配服主机名解析出非私网地址，已阻止发送账号凭据".to_string(),
+                    ));
+                }
+                addrs[0].ip()
+            }
+            None => {
+                return Err(ApiError::InvalidUrl(
+                    "电视配服链接缺少有效主机地址".to_string(),
+                ));
+            }
+        };
+
+        let mut pinned_url = parsed.clone();
+        let ip_host_str = match pinned_ip {
+            std::net::IpAddr::V4(v4) => v4.to_string(),
+            std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+        };
+        pinned_url
+            .set_host(Some(&ip_host_str))
+            .map_err(|_| ApiError::InvalidUrl("无法锁定电视局域网目标 IP 地址".to_string()))?;
+        let host_header = format!("{raw_host}:{port}");
+
+        let resp = self
+            .lan_direct_http
+            .post(pinned_url.as_str())
+            .header(reqwest::header::HOST, host_header)
+            .form(form_fields)
+            .send()
+            .await
+            .map_err(|e| {
+                ApiError::Network(format!(
+                    "无法连接客厅电视（{}），请确认与电视处于同一局域网",
+                    redact_sensitive_text(&e.to_string())
+                ))
+            })?;
+
+        let status = resp.status().as_u16();
+        match status {
+            200..=299 => Ok(()),
+            400 => Err(ApiError::InvalidUrl(
+                "客厅电视拒绝了该服务器配置参数，请检查服务器地址、账号与认证凭据".to_string(),
+            )),
+            404 => Err(ApiError::HttpStatus {
+                status,
+                message: "电视配对链接已失效或过期，请在电视端点击「刷新二维码」后重试".to_string(),
+            }),
+            409 => Err(ApiError::HttpStatus {
+                status,
+                message:
+                    "该电视配对二维码已被使用（一次性消费），如需推送下一台请在电视端刷新二维码"
+                        .to_string(),
+            }),
+            _ => Err(ApiError::HttpStatus {
+                status,
+                message: format!("电视配服服务返回异常状态码 HTTP {status}"),
+            }),
+        }
     }
 
     pub(crate) fn http(&self) -> &reqwest::Client {
@@ -1516,6 +2603,32 @@ impl EmbyClient {
         item_id: &str,
         media_source_id: Option<&str>,
     ) -> Result<PlaybackInfoResponse, ApiError> {
+        self.get_playback_info_with_options(
+            base_url,
+            user_id,
+            access_token,
+            item_id,
+            media_source_id,
+            None,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_playback_info_with_options(
+        &self,
+        base_url: &Url,
+        user_id: &str,
+        access_token: &str,
+        item_id: &str,
+        media_source_id: Option<&str>,
+        max_streaming_bitrate: Option<u64>,
+        avplayer_containers_only: bool,
+    ) -> Result<PlaybackInfoResponse, ApiError> {
+        let effective_bitrate = max_streaming_bitrate
+            .filter(|&b| b > 0)
+            .unwrap_or(140_000_000);
         let mut url = base_url
             .join(&format!("Items/{item_id}/PlaybackInfo"))
             .map_err(|e| ApiError::InvalidUrl(e.to_string()))?;
@@ -1523,6 +2636,10 @@ impl EmbyClient {
             .append_pair("UserId", user_id)
             .append_pair("IsPlayback", "true")
             .append_pair("AutoOpenLiveStream", "true");
+        if let Some(cap) = max_streaming_bitrate.filter(|&b| b > 0) {
+            url.query_pairs_mut()
+                .append_pair("MaxStreamingBitrate", &cap.to_string());
+        }
         if let Some(source_id) = media_source_id.filter(|s| !s.trim().is_empty()) {
             url.query_pairs_mut()
                 .append_pair("MediaSourceId", source_id);
@@ -1533,7 +2650,7 @@ impl EmbyClient {
             media_source_id: media_source_id.filter(|s| !s.trim().is_empty()),
             is_playback: true,
             auto_open_live_stream: true,
-            device_profile: default_tv_device_profile(),
+            device_profile: build_device_profile(effective_bitrate, avplayer_containers_only),
         };
 
         let resp = self
@@ -2649,5 +3766,77 @@ mod tests {
             qs[1].get("Years").map(String::as_str),
             Some("2020,2021,2022,2023")
         );
+    }
+
+    #[test]
+    fn device_header_with_unicode_and_smart_quotes_builds_valid_http_headers() {
+        let info = DeviceHeaderInfo {
+            client_name: "Frama macOS".to_string(),
+            device_name: "Suarez’s 书房 MacBook Pro".to_string(),
+            device_id: "mac-dev-01".to_string(),
+            app_version: "0.2.0".to_string(),
+        };
+        let auth_hdr = info.authorization_header(Some("tok_abc123"));
+        assert!(
+            HeaderValue::from_str(&auth_hdr).is_ok(),
+            "X-Emby-Authorization with Unicode/smart-quote macOS hostName must be a valid HTTP HeaderValue: {auth_hdr}"
+        );
+        let safe_dev = sanitize_header_value(&info.device_name);
+        assert!(
+            HeaderValue::from_str(&safe_dev).is_ok(),
+            "Sanitized device name for X-Plex-Device must be a valid HTTP HeaderValue: {safe_dev}"
+        );
+        assert!(safe_dev.contains("Suarez's"));
+    }
+
+    #[test]
+    fn redacts_colon_headers_and_fnos_cookie_tokens() {
+        let raw_headers = concat!(
+            "GET /Videos/1/stream HTTP/1.1\r\n",
+            "X-Emby-Token: EMBY_COLON_SECRET_111\r\n",
+            "X-Plex-Token: PLEX_COLON_SECRET_222\r\n",
+            "Authorization: Bearer BEARER_JWT_SECRET_333\r\n",
+            "X-Emby-Authorization: MediaBrowser Client=\"Frama\", Token=\"MB_SECRET_444\"\r\n",
+            "authx: nonce=123&sign=AUTHX_SECRET_555\r\n",
+            "Cookie: Trim-MC-token=FNOS_COOKIE_SECRET_666; theme=dark\r\n"
+        );
+        let cleaned = redact_sensitive_text(raw_headers);
+        for leaked in [
+            "EMBY_COLON_SECRET_111",
+            "PLEX_COLON_SECRET_222",
+            "BEARER_JWT_SECRET_333",
+            "MB_SECRET_444",
+            "AUTHX_SECRET_555",
+            "FNOS_COOKIE_SECRET_666",
+        ] {
+            assert!(
+                !cleaned.contains(leaked),
+                "sensitive header/cookie token `{leaked}` leaked in `{cleaned}`"
+            );
+        }
+        assert!(cleaned.contains("theme=dark"));
+    }
+
+    #[test]
+    fn apple_proxy_exceptions_list_matches_wildcards_and_cidr() {
+        assert!(host_matches_apple_proxy_exception("localhost", "localhost"));
+        assert!(host_matches_apple_proxy_exception("nas.local", "*.local"));
+        assert!(host_matches_apple_proxy_exception(
+            "192.168.1.50",
+            "192.168.*"
+        ));
+        assert!(host_matches_apple_proxy_exception(
+            "169.254.12.3",
+            "169.254/16"
+        ));
+        assert!(host_matches_apple_proxy_exception("10.0.0.8", "10.0.0.0/8"));
+        assert!(!host_matches_apple_proxy_exception(
+            "emby.example.com",
+            "*.local"
+        ));
+        assert!(!host_matches_apple_proxy_exception(
+            "93.184.216.34",
+            "192.168.*"
+        ));
     }
 }

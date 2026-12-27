@@ -437,6 +437,138 @@ pub(crate) fn map_stream_track(s: &MediaStreamDto) -> StreamTrackMetadata {
     }
 }
 
+pub(crate) fn extract_video_codec(source: &MediaSourceDto) -> Option<String> {
+    source
+        .media_streams
+        .iter()
+        .find(|s| s.stream_type.eq_ignore_ascii_case("Video"))
+        .and_then(|v| v.codec.as_deref())
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(|c| c.to_ascii_uppercase())
+}
+
+pub(crate) fn build_audio_summary(source: &MediaSourceDto) -> Option<String> {
+    let audio = source
+        .media_streams
+        .iter()
+        .filter(|s| s.stream_type.eq_ignore_ascii_case("Audio"))
+        .find(|s| s.is_default)
+        .or_else(|| {
+            source
+                .media_streams
+                .iter()
+                .find(|s| s.stream_type.eq_ignore_ascii_case("Audio"))
+        })?;
+    let mut parts = Vec::new();
+    if let Some(codec) = audio
+        .codec
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        parts.push(codec.to_ascii_uppercase());
+    }
+    if let Some(ch) = audio.channels.filter(|&c| c > 0) {
+        let layout = match ch {
+            8 => "7.1".to_string(),
+            6 => "5.1".to_string(),
+            2 => "2.0".to_string(),
+            1 => "1.0".to_string(),
+            other => format!("{other}ch"),
+        };
+        parts.push(layout);
+    }
+    let title_blob = format!(
+        "{} {}",
+        audio.display_title.as_deref().unwrap_or(""),
+        audio.title.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    if title_blob.contains("atmos") && !parts.iter().any(|p| p.eq_ignore_ascii_case("ATMOS")) {
+        parts.push("Atmos".to_string());
+    }
+    if parts.is_empty() {
+        audio
+            .display_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+pub(crate) fn is_avplayer_native_container(source: &MediaSourceDto) -> bool {
+    if is_disc_image_media_source(source) {
+        return false;
+    }
+    if source
+        .direct_stream_url
+        .as_deref()
+        .is_some_and(is_hls_stream_url)
+    {
+        return true;
+    }
+    if let Some(container) = source
+        .container
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        for token in container.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+            if matches!(
+                token.as_str(),
+                "mp4"
+                    | "m4v"
+                    | "mov"
+                    | "qt"
+                    | "ts"
+                    | "mpegts"
+                    | "m2ts"
+                    | "hls"
+                    | "m3u8"
+                    | "mp3"
+                    | "m4a"
+                    | "aac"
+                    | "flac"
+                    | "wav"
+                    | "alac"
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+    for candidate in [
+        source.path.as_deref(),
+        source.name.as_deref(),
+        source.direct_stream_url.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let clean = candidate
+            .trim()
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if clean.ends_with(".mkv")
+            || clean.ends_with(".webm")
+            || clean.ends_with(".avi")
+            || clean.ends_with(".wmv")
+            || clean.ends_with(".flv")
+            || clean.ends_with(".rmvb")
+            || clean.ends_with(".iso")
+        {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) fn map_media_source_summary(source: &MediaSourceDto) -> MediaSourceSummary {
     let playable_direct = can_direct_play(source);
     let playable_stream = source.supports_direct_stream || has_transcode_stream(source);
@@ -451,6 +583,8 @@ pub(crate) fn map_media_source_summary(source: &MediaSourceDto) -> MediaSourceSu
         size_bytes: source.size,
         bitrate: source.bitrate,
         video_badge: build_video_badge(source),
+        video_codec: extract_video_codec(source),
+        audio_summary: build_audio_summary(source),
         supports_direct_play: playable_direct,
         supports_direct_stream: playable_stream,
     }
@@ -598,6 +732,24 @@ pub(crate) fn map_media_card(
     let duration_ms = dto.run_time_ticks.filter(|&t| t > 0).map(ticks_to_ms);
     let year = resolve_display_year(&dto);
     let rating = resolve_display_rating(&dto);
+    let is_episode = dto.item_type.eq_ignore_ascii_case("Episode");
+    let series_id = dto
+        .series_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let season_number = if is_episode {
+        dto.parent_index_number.filter(|&n| n > 0)
+    } else {
+        None
+    };
+    let episode_number = if is_episode {
+        dto.index_number.filter(|&n| n > 0)
+    } else {
+        None
+    };
+    let video_badge = dto.media_sources.first().and_then(build_video_badge);
 
     MediaCard {
         poster_url,
@@ -611,6 +763,15 @@ pub(crate) fn map_media_card(
         played_percentage,
         resume_position_ms,
         duration_ms,
+        official_rating: dto
+            .official_rating
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        genres: dto.genres,
+        series_id,
+        season_number,
+        episode_number,
+        video_badge,
     }
 }
 
@@ -698,6 +859,10 @@ pub(crate) fn map_item_detail(
         overview: dto.overview,
         year,
         rating,
+        official_rating: dto
+            .official_rating
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         genres: dto.genres,
         duration_ms,
         resume_position_ms,

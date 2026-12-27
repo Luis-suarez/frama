@@ -38,6 +38,9 @@ impl EmbyCore {
         &self,
         event: PlaybackEventInput,
     ) -> Result<PlaybackReportResult, CoreError> {
+        if self.is_kids_readonly_borrow() {
+            return Ok(PlaybackReportResult::IgnoredDuplicate);
+        }
         let Some(client_session_id) = event
             .client_session_id
             .as_deref()
@@ -104,6 +107,11 @@ impl EmbyCore {
             self.invalidate_recent_item_detail(&target_server.id, &event.item_id);
         }
         let now_prog = now_epoch_secs();
+        let pre_enqueue_stopped = is_stopped;
+        let ms_for_prog = event.media_source_id.clone();
+        let ps_for_prog = event.play_session_id.clone();
+        let cs_for_prog = client_session_id.to_string();
+        let paused_for_prog = event.is_paused;
         let existing_dur_ticks = self
             .store
             .run(move |db| {
@@ -120,13 +128,30 @@ impl EmbyCore {
                                 >= COMPLETED_PROGRESS_THRESHOLD_PERCENT
                     });
                     let _ = db.upsert_local_playback_progress(&LocalPlaybackProgressRecord {
-                        server_id: srv_for_prog,
-                        item_id: item_for_prog,
+                        server_id: srv_for_prog.clone(),
+                        item_id: item_for_prog.clone(),
                         position_ticks,
                         duration_ticks: dur,
                         completed,
                         updated_at: now_prog,
                         last_seq: seq,
+                    });
+                }
+                if pre_enqueue_stopped {
+                    // Journal `Stopped` to SQLite BEFORE any network call so app-quit timeouts
+                    // (e.g. macOS ⌘Q 1.4s termination budget on slow links) never lose final watch position.
+                    let _ = db.enqueue_offline_playback_event(&OfflinePlaybackEventRecord {
+                        id: 0,
+                        server_id: srv_for_prog,
+                        item_id: item_for_prog,
+                        media_source_id: ms_for_prog,
+                        play_session_id: ps_for_prog,
+                        client_session_id: cs_for_prog,
+                        event_kind: "stopped".to_string(),
+                        position_ticks,
+                        is_paused: paused_for_prog,
+                        seq,
+                        recorded_at: now_prog,
                     });
                 }
                 Ok(dur)
@@ -164,30 +189,235 @@ impl EmbyCore {
                 Err(CoreError::AuthFailed { detail: message })
             }
             Err(_) => {
-                let store_kind = match event.kind {
-                    PlaybackEventKind::Start => "start",
-                    PlaybackEventKind::Stopped => "stopped",
-                    _ => "progress",
-                };
-                let rec = OfflinePlaybackEventRecord {
-                    id: 0,
-                    server_id: target_server.id,
-                    item_id: event.item_id,
-                    media_source_id: event.media_source_id,
-                    play_session_id: event.play_session_id,
-                    client_session_id: client_session_id.to_string(),
-                    event_kind: store_kind.to_string(),
-                    position_ticks,
-                    is_paused: event.is_paused,
-                    seq,
-                    recorded_at: now_epoch_secs(),
-                };
-                self.store
-                    .run(move |db| db.enqueue_offline_playback_event(&rec))
-                    .await?;
+                if !pre_enqueue_stopped {
+                    let store_kind = match event.kind {
+                        PlaybackEventKind::Start => "start",
+                        PlaybackEventKind::Stopped => "stopped",
+                        _ => "progress",
+                    };
+                    let rec = OfflinePlaybackEventRecord {
+                        id: 0,
+                        server_id: target_server.id,
+                        item_id: event.item_id,
+                        media_source_id: event.media_source_id,
+                        play_session_id: event.play_session_id,
+                        client_session_id: client_session_id.to_string(),
+                        event_kind: store_kind.to_string(),
+                        position_ticks,
+                        is_paused: event.is_paused,
+                        seq,
+                        recorded_at: now_epoch_secs(),
+                    };
+                    self.store
+                        .run(move |db| db.enqueue_offline_playback_event(&rec))
+                        .await?;
+                }
                 Ok(PlaybackReportResult::QueuedOffline)
             }
         }
+    }
+
+    /// Immediate SQLite-only `Stopped` journal write bypassing any slow/stalled HTTP calls:
+    /// used on app termination (`⌘Q`), window close, or profile switch so the 1.4s termination
+    /// budget deterministically persists final watch position + offline replay queue in <1 ms.
+    pub(crate) async fn persist_stopped_playback_immediately_impl(
+        &self,
+        event: PlaybackEventInput,
+    ) -> Result<bool, CoreError> {
+        if self.is_kids_readonly_borrow() {
+            return Ok(false);
+        }
+        let Some(client_session_id) = event
+            .client_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(false);
+        };
+        let Some(bound_server_id) = event
+            .server_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(false);
+        };
+
+        let (seq, session_profile_id, session_server_id) =
+            match self.sessions.evaluate_registered_event(
+                client_session_id,
+                bound_server_id,
+                &event.item_id,
+                &event.media_source_id,
+                &event.play_session_id,
+                true,
+                true,
+            ) {
+                SessionReportDecision::Send {
+                    seq,
+                    profile_id,
+                    server_id,
+                } => (seq, profile_id, server_id),
+                SessionReportDecision::Throttled | SessionReportDecision::IgnoredDuplicate => {
+                    return Ok(false);
+                }
+            };
+
+        let position_ticks = ms_to_ticks(event.position_ms);
+        let cached_dur = self.cached_item_duration_ticks(&session_server_id, &event.item_id);
+        self.invalidate_recent_item_detail(&session_server_id, &event.item_id);
+        let item_id = event.item_id;
+        let media_source_id = event.media_source_id;
+        let play_session_id = event.play_session_id;
+        let cs_id = client_session_id.to_string();
+        let now = now_epoch_secs();
+
+        self.store
+            .run(move |db| {
+                if db
+                    .get_server_by_id_in_profile(&session_profile_id, &session_server_id)?
+                    .is_none()
+                {
+                    return Ok(false);
+                }
+                let dur = cached_dur.or_else(|| {
+                    db.get_local_playback_progress(&session_server_id, &item_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|r| r.duration_ticks)
+                });
+                let completed = dur.is_some_and(|d| {
+                    d > 0
+                        && (position_ticks as f64 / d as f64 * 100.0)
+                            >= COMPLETED_PROGRESS_THRESHOLD_PERCENT
+                });
+                db.upsert_local_playback_progress(&LocalPlaybackProgressRecord {
+                    server_id: session_server_id.clone(),
+                    item_id: item_id.clone(),
+                    position_ticks,
+                    duration_ticks: dur,
+                    completed,
+                    updated_at: now,
+                    last_seq: seq,
+                })?;
+                db.enqueue_offline_playback_event(&OfflinePlaybackEventRecord {
+                    id: 0,
+                    server_id: session_server_id,
+                    item_id,
+                    media_source_id,
+                    play_session_id,
+                    client_session_id: cs_id,
+                    event_kind: "stopped".to_string(),
+                    position_ticks,
+                    is_paused: true,
+                    seq,
+                    recorded_at: now,
+                })?;
+                Ok(true)
+            })
+            .await
+            .map_err(CoreError::from)
+    }
+
+    /// Persist local watch progress & offline replay queue entry for a locally cached file
+    /// belonging to `server_id` in the active profile, so offline flight/train viewing seamlessly
+    /// syncs back to the media server with Compare-And-Guard once connectivity returns.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn record_offline_cached_playback_progress_impl(
+        &self,
+        server_id: String,
+        item_id: String,
+        media_source_id: String,
+        position_ms: u64,
+        duration_ms: Option<u64>,
+        is_stopped: bool,
+        client_seq: Option<u64>,
+    ) -> Result<bool, CoreError> {
+        if self.is_kids_readonly_borrow() {
+            return Ok(false);
+        }
+        let clean_srv = server_id.trim().to_string();
+        let clean_item = item_id.trim().to_string();
+        if clean_srv.is_empty() || clean_item.is_empty() {
+            return Ok(false);
+        }
+        let clean_ms = if media_source_id.trim().is_empty() {
+            clean_item.clone()
+        } else {
+            media_source_id.trim().to_string()
+        };
+        let position_ticks = ms_to_ticks(position_ms);
+        let explicit_dur_ticks = duration_ms.filter(|&d| d > 0).map(ms_to_ticks);
+        if let Some(dt) = explicit_dur_ticks {
+            self.remember_item_duration(&clean_srv, &clean_item, dt);
+        }
+        self.invalidate_recent_item_detail(&clean_srv, &clean_item);
+        let event_seq = client_seq
+            .filter(|&s| s > 0)
+            .unwrap_or_else(|| self.sessions.allocate_monotonic_seq());
+        self.sessions
+            .ensure_min_next_seq(event_seq.saturating_add(1));
+        let now = now_epoch_secs();
+        let queued = self
+            .store
+            .run(move |db| {
+                let profile = db.get_active_profile()?;
+                let Some(srv) = db.get_server_by_id_in_profile(&profile.id, &clean_srv)? else {
+                    return Ok(false);
+                };
+                let existing = db
+                    .get_local_playback_progress(&srv.id, &clean_item)
+                    .ok()
+                    .flatten();
+                // Reject out-of-order stale events whose generation-time `event_seq` is older than
+                // an already-committed stop/progress event (`[C7-P1-05]`: NEVER inflate with `existing.last_seq + 1`!).
+                if existing.as_ref().is_some_and(|r| r.last_seq > event_seq) {
+                    return Ok(false);
+                }
+                let dur_ticks =
+                    explicit_dur_ticks.or_else(|| existing.as_ref().and_then(|r| r.duration_ticks));
+                let completed = dur_ticks.is_some_and(|d| {
+                    d > 0
+                        && (position_ticks as f64 / d as f64 * 100.0)
+                            >= COMPLETED_PROGRESS_THRESHOLD_PERCENT
+                });
+                db.upsert_local_playback_progress(&LocalPlaybackProgressRecord {
+                    server_id: srv.id.clone(),
+                    item_id: clean_item.clone(),
+                    position_ticks,
+                    duration_ticks: dur_ticks,
+                    completed,
+                    updated_at: now,
+                    last_seq: event_seq,
+                })?;
+                if is_stopped {
+                    let cs_id = format!("offline-cache-{clean_item}");
+                    db.enqueue_offline_playback_event(&OfflinePlaybackEventRecord {
+                        id: 0,
+                        server_id: srv.id.clone(),
+                        item_id: clean_item.clone(),
+                        media_source_id: clean_ms.clone(),
+                        play_session_id: format!("offline-local-{clean_item}-{now}"),
+                        client_session_id: cs_id.clone(),
+                        event_kind: "stopped".to_string(),
+                        position_ticks,
+                        is_paused: false,
+                        seq: event_seq,
+                        recorded_at: now,
+                    })?;
+                    let _ = db.prune_superseded_offline_events(
+                        &srv.id,
+                        &clean_item,
+                        &clean_ms,
+                        &cs_id,
+                        event_seq.saturating_sub(1),
+                    );
+                }
+                Ok(true)
+            })
+            .await?;
+        Ok(queued)
     }
 
     /// Replay queued offline playback reports for the active profile with Compare-And-Guard protection:
@@ -198,6 +428,25 @@ impl EmbyCore {
     pub(crate) async fn flush_offline_playback_events_impl(
         &self,
     ) -> Result<FlushOfflineResult, CoreError> {
+        // Serialize concurrent flush triggers (`onNetworkBecameReachable` + `reloadLiveServersAndHome`)
+        // so two callers never snapshot & double-POST the same pending SQLite events (`[C8-P1-04]`).
+        let _flush_guard = self.offline_flush_lock.lock().await;
+
+        if self.is_kids_readonly_borrow() {
+            let remaining_count = self
+                .store
+                .run(|db| {
+                    let pid = db.get_active_profile()?.id;
+                    db.count_pending_playback_events_for_profile(&pid)
+                })
+                .await?;
+            return Ok(FlushOfflineResult {
+                sent_count: 0,
+                dropped_count: 0,
+                remaining_count,
+                auth_failed: false,
+            });
+        }
         let (flush_profile_id, pending) = self
             .store
             .run(|db| {
@@ -213,6 +462,9 @@ impl EmbyCore {
         let mut remote_states: HashMap<(String, String), RemoteProgressState> = HashMap::new();
 
         for ev in pending {
+            if self.is_kids_readonly_borrow() {
+                break;
+            }
             if blocked_servers.iter().any(|s| s == &ev.server_id) {
                 continue;
             }
@@ -335,6 +587,23 @@ impl EmbyCore {
                 {
                     dropped_count += 1;
                 }
+                continue;
+            }
+
+            // Re-verify AFTER `fetch_remote_progress(...).await` suspense window (`[C8-P1-03, C8-P1-04]`):
+            // 1) User did NOT switch into Kids read-only borrow mode while remote query was in-flight;
+            // 2) Active profile is still `flush_profile_id` and `(ev.id, ev.seq)` was NOT superseded by a newer event!
+            if self.is_kids_readonly_borrow() {
+                break;
+            }
+            let check_pid = flush_profile_id.clone();
+            let check_id = ev.id;
+            let check_seq = ev.seq;
+            let still_current = self
+                .store
+                .run(move |db| db.is_offline_event_still_current(&check_pid, check_id, check_seq))
+                .await?;
+            if !still_current {
                 continue;
             }
 

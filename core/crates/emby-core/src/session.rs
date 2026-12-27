@@ -124,6 +124,17 @@ impl PlaybackSessionCoordinator {
         self.epoch.elapsed().as_millis() as u64
     }
 
+    /// Allocate a process-wide strictly monotonic sequence number shared between online
+    /// `PlaybackSessionCoordinator` events and offline cached file progress updates (`[C6-P1-05]`).
+    pub fn allocate_monotonic_seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// Advance `next_seq` monotonically if a persisted SQLite row carries a higher `last_seq`.
+    pub fn ensure_min_next_seq(&self, min_next: u64) {
+        let _ = self.next_seq.fetch_max(min_next, Ordering::SeqCst);
+    }
+
     /// Issue a globally unique local session instance ID (cryptographic per-boot nonce + monotonic ordinal)
     /// bound to `(profile_id, server_id, item_id, media_source_id, remote_play_session_id)` so restarts
     /// can never collide with persisted offline queue entries from previous app runs.

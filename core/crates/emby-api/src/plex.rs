@@ -31,6 +31,14 @@ pub struct PlexAccountUser {
     pub username: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlexDiscoveredServerDto {
+    pub name: String,
+    pub machine_identifier: String,
+    pub preferred_uri: String,
+    pub is_local: bool,
+}
+
 /// Deterministic 12-hex-char fingerprint for differentiating offline Plex tokens without storing plaintext hashes as secrets.
 pub fn plex_token_fingerprint(token: &str) -> String {
     let digest = Sha256::digest(token.trim().as_bytes());
@@ -68,13 +76,28 @@ struct PlexUserResponse {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct PlexResourceConnectionDto {
+    #[serde(default)]
+    uri: Option<String>,
+    #[serde(default)]
+    local: Option<bool>,
+    #[serde(default)]
+    relay: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct PlexResourceDto {
+    #[serde(default)]
+    name: Option<String>,
     #[serde(default)]
     client_identifier: Option<String>,
     #[serde(default)]
     access_token: Option<String>,
     #[serde(default)]
     provides: Option<String>,
+    #[serde(default)]
+    connections: Vec<PlexResourceConnectionDto>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -233,6 +256,8 @@ struct PlexMetadata {
     #[serde(default)]
     summary: Option<String>,
     #[serde(default)]
+    content_rating: Option<String>,
+    #[serde(default)]
     year: Option<u32>,
     #[serde(default)]
     originally_available_at: Option<String>,
@@ -293,20 +318,51 @@ pub fn plex_build_image_url(
     if path.is_empty() {
         return None;
     }
-    if path.starts_with("http://") || path.starts_with("https://") {
-        let mut parsed = Url::parse(path).ok()?;
-        strip_same_origin_url_credentials(base_url, &mut parsed);
-        return Some(parsed.to_string());
-    }
-    // Preserve PMS-relative path semantics (do NOT prepend reverse-proxy subpath from base_url)
-    // while stripping single/nested/double-encoded same-origin credentials.
-    let clean_path = strip_same_origin_relative_path_credentials(base_url, path);
     let clamped_w = max_width.clamp(120, 1280);
     let clamped_h = if clamped_w <= 480 {
         (clamped_w * 3) / 2
     } else {
         (clamped_w * 9) / 16
     };
+    if path.starts_with("http://") || path.starts_with("https://") {
+        let mut parsed = Url::parse(path).ok()?;
+        strip_same_origin_url_credentials(base_url, &mut parsed);
+        if crate::models::is_same_origin(base_url, &parsed) {
+            if parsed.path().contains("/photo/:/transcode") {
+                let pairs: Vec<(String, String)> = parsed
+                    .query_pairs()
+                    .filter(|(k, _)| {
+                        !k.eq_ignore_ascii_case("width") && !k.eq_ignore_ascii_case("maxwidth")
+                    })
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                parsed
+                    .query_pairs_mut()
+                    .clear()
+                    .extend_pairs(pairs)
+                    .append_pair("width", &clamped_w.to_string());
+                return Some(parsed.to_string());
+            } else {
+                let mut inner_rel = parsed.path().to_string();
+                if let Some(q) = parsed.query().filter(|s| !s.is_empty()) {
+                    inner_rel.push('?');
+                    inner_rel.push_str(q);
+                }
+                let mut url = base_url.join("photo/:/transcode").ok()?;
+                url.query_pairs_mut()
+                    .append_pair("width", &clamped_w.to_string())
+                    .append_pair("height", &clamped_h.to_string())
+                    .append_pair("minSize", "1")
+                    .append_pair("upscale", "1")
+                    .append_pair("url", &inner_rel);
+                return Some(url.to_string());
+            }
+        }
+        return Some(parsed.to_string());
+    }
+    // Preserve PMS-relative path semantics (do NOT prepend reverse-proxy subpath from base_url)
+    // while stripping single/nested/double-encoded same-origin credentials.
+    let clean_path = strip_same_origin_relative_path_credentials(base_url, path);
     let mut url = base_url.join("photo/:/transcode").ok()?;
     url.query_pairs_mut()
         .append_pair("width", &clamped_w.to_string())
@@ -330,6 +386,73 @@ pub fn plex_build_direct_url(base_url: &Url, part_key: &str, _token: &str) -> Op
         base_url.join(trimmed.trim_start_matches('/')).ok()?
     };
     strip_same_origin_url_credentials(base_url, &mut url);
+    Some(url.to_string())
+}
+
+pub fn plex_decode_source_indices(source_id: Option<&str>) -> (usize, usize) {
+    let Some(raw) = source_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (0, 0);
+    };
+    if let Some(rest) = raw.strip_prefix("plex-m") {
+        let mut parts = rest.splitn(3, '-');
+        if let (Some(m_str), Some(p_seg)) = (parts.next(), parts.next()) {
+            if let (Ok(m_idx), Some(Ok(p_idx))) = (
+                m_str.parse::<usize>(),
+                p_seg.strip_prefix('p').map(str::parse::<usize>),
+            ) {
+                return (m_idx, p_idx);
+            }
+        }
+    }
+    if let Some(rest) = raw.strip_prefix("plex-src-") {
+        let mut parts = rest.splitn(3, '-');
+        if let (Some(m_str), Some(p_str)) = (parts.next(), parts.next()) {
+            if let (Ok(m_idx), Ok(p_idx)) = (m_str.parse::<usize>(), p_str.parse::<usize>()) {
+                return (m_idx, p_idx);
+            }
+        }
+    }
+    (0, 0)
+}
+
+/// Build a universal HLS remux/transcode URL for Plex clients without embedding `X-Plex-Token`
+/// in the query string (same-origin `frama-proxy` attaches `X-Plex-Token` via HTTP header).
+pub fn plex_build_hls_transcode_url(
+    base_url: &Url,
+    item_id: &str,
+    max_bitrate_bps: Option<u64>,
+) -> Option<String> {
+    plex_build_hls_transcode_url_for_source(base_url, item_id, None, max_bitrate_bps)
+}
+
+pub fn plex_build_hls_transcode_url_for_source(
+    base_url: &Url,
+    item_id: &str,
+    media_source_id: Option<&str>,
+    max_bitrate_bps: Option<u64>,
+) -> Option<String> {
+    let clean_id = item_id.trim();
+    if clean_id.is_empty() {
+        return None;
+    }
+    let (media_index, part_index) = plex_decode_source_indices(media_source_id);
+    let mut url = base_url
+        .join("video/:/transcode/universal/start.m3u8")
+        .ok()?;
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("path", &format!("/library/metadata/{clean_id}"))
+            .append_pair("mediaIndex", &media_index.to_string())
+            .append_pair("partIndex", &part_index.to_string())
+            .append_pair("protocol", "hls")
+            .append_pair("fastSeek", "1")
+            .append_pair("directPlay", "0")
+            .append_pair("directStream", "1");
+        if let Some(bps) = max_bitrate_bps.filter(|&b| b > 0) {
+            let kbps = (bps / 1_000).max(320);
+            q.append_pair("maxVideoBitrate", &kbps.to_string());
+        }
+    }
     Some(url.to_string())
 }
 
@@ -391,12 +514,17 @@ fn map_plex_metadata_to_dto(base_url: &Url, token: &str, m: PlexMetadata) -> Med
         let media_bitrate_bps = media.bitrate.map(|kbps| kbps.saturating_mul(1_000));
         for (part_idx, part) in media.parts.into_iter().enumerate() {
             let part_id = json_val_to_string(part.id.as_ref());
-            let source_id = if !part_id.is_empty() {
+            let base_id = if !part_id.is_empty() {
                 part_id
             } else if !media_id.is_empty() {
                 format!("{media_id}-{part_idx}")
             } else {
                 format!("plex-src-{media_idx}-{part_idx}")
+            };
+            let source_id = if media_idx == 0 && part_idx == 0 {
+                base_id
+            } else {
+                format!("plex-m{media_idx}-p{part_idx}-{base_id}")
             };
             let direct_stream_url = part
                 .key
@@ -550,6 +678,10 @@ fn map_plex_metadata_to_dto(base_url: &Url, token: &str, m: PlexMetadata) -> Med
         community_rating: rating,
         critic_rating: None,
         overview: m.summary,
+        official_rating: m
+            .content_rating
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         genres: m.genres.into_iter().map(|g| g.tag).collect(),
         series_name: m.grandparent_title,
         series_id: m.grandparent_rating_key,
@@ -581,15 +713,40 @@ impl EmbyClient {
         token: Option<&str>,
     ) -> reqwest::RequestBuilder {
         let d = self.device();
+        let lower_client = d.client_name.to_ascii_lowercase();
+        let platform = if lower_client.contains("macos") {
+            "macOS"
+        } else if lower_client.contains("ios") {
+            "iOS"
+        } else if lower_client.contains("tvos") {
+            "tvOS"
+        } else {
+            "Android TV"
+        };
         let req = req
             .header("Accept", "application/json")
-            .header("X-Plex-Product", &d.client_name)
-            .header("X-Plex-Version", &d.app_version)
-            .header("X-Plex-Client-Identifier", &d.device_id)
-            .header("X-Plex-Device", &d.device_name)
-            .header("X-Plex-Platform", "Android TV");
+            .header(
+                "X-Plex-Product",
+                crate::client::sanitize_header_value(&d.client_name),
+            )
+            .header(
+                "X-Plex-Version",
+                crate::client::sanitize_header_value(&d.app_version),
+            )
+            .header(
+                "X-Plex-Client-Identifier",
+                crate::client::sanitize_header_value(&d.device_id),
+            )
+            .header(
+                "X-Plex-Device",
+                crate::client::sanitize_header_value(&d.device_name),
+            )
+            .header("X-Plex-Platform", platform);
         if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
-            req.header("X-Plex-Token", tok.trim())
+            req.header(
+                "X-Plex-Token",
+                crate::client::sanitize_header_value(tok.trim()),
+            )
         } else {
             req
         }
@@ -725,6 +882,75 @@ impl EmbyClient {
             }
         }
         Ok(None)
+    }
+
+    pub async fn plex_discover_servers(
+        &self,
+        account_token: &str,
+    ) -> Result<Vec<PlexDiscoveredServerDto>, ApiError> {
+        let tok = account_token.trim();
+        if tok.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut url = self
+            .plex_tv_base_url()?
+            .join("resources")
+            .map_err(|e| ApiError::InvalidUrl(e.to_string()))?;
+        url.query_pairs_mut()
+            .append_pair("includeHttps", "1")
+            .append_pair("includeRelay", "1");
+        let resp = self
+            .with_plex_headers(
+                self.http().get(url).timeout(Duration::from_secs(6)),
+                Some(tok),
+            )
+            .send()
+            .await
+            .map_err(|e| ApiError::Network(redact_sensitive_text(&e.to_string())))?;
+        let resources: Vec<PlexResourceDto> = parse_json_response("Plex/Resources", resp).await?;
+        let mut discovered = Vec::new();
+        for res in resources {
+            let is_server = res
+                .provides
+                .as_deref()
+                .map(|p| p.split(',').any(|part| part.trim() == "server"))
+                .unwrap_or(false);
+            if !is_server {
+                continue;
+            }
+            let mid = res.client_identifier.unwrap_or_default().trim().to_string();
+            let name = res
+                .name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Plex Media Server".to_string());
+
+            // Prefer non-relay local connections first, then non-relay remote, then relay
+            let best_conn = res
+                .connections
+                .iter()
+                .filter(|c| {
+                    c.uri
+                        .as_deref()
+                        .is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
+                })
+                .max_by_key(|c| {
+                    let not_relay = !c.relay.unwrap_or(false);
+                    let is_local = c.local.unwrap_or(false);
+                    (not_relay, is_local)
+                });
+            if let Some(conn) = best_conn {
+                if let Some(uri) = conn.uri.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    discovered.push(PlexDiscoveredServerDto {
+                        name,
+                        machine_identifier: mid,
+                        preferred_uri: uri.to_string(),
+                        is_local: conn.local.unwrap_or(false),
+                    });
+                }
+            }
+        }
+        Ok(discovered)
     }
 
     pub async fn plex_get_identity(

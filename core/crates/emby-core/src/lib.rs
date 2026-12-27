@@ -1,10 +1,13 @@
+mod apple_playback;
 mod backends;
+mod browse;
 mod capabilities;
 mod diagnostics;
 mod mappers;
 mod playback;
 mod playback_extras;
 mod playback_sync;
+mod preferences;
 mod proxy;
 mod reconcile;
 mod routing;
@@ -20,18 +23,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use emby_api::{
-    client::normalize_base_url, ms_to_ticks, DeviceHeaderInfo, EmbyClient, MediaItemDto,
-};
-use emby_store::{EmbyStore, DEFAULT_PROFILE_ID};
-use frama_proxy::{MediaRelayServer, RelayDnsResolver};
+use emby_api::{client::normalize_base_url, DeviceHeaderInfo, EmbyClient, MediaItemDto};
+use emby_store::EmbyStore;
+use frama_proxy::{MediaRelayServer, RelayDnsResolver, SystemProxyDetector};
 use lan_pairing::PairingHandle;
 use session::PlaybackSessionCoordinator;
-
-use crate::mappers::{
-    item_memory_scope_key, map_episode, map_item_detail, map_library_view, map_media_card,
-    map_season, now_epoch_secs, pick_remembered_media_source_summary, series_memory_scope_key,
-};
 
 pub use types::*;
 
@@ -47,6 +43,41 @@ pub fn get_backend_capabilities(server_kind: ServerKind) -> BackendCapabilities 
     capabilities::capabilities_for_server_kind(server_kind)
 }
 
+#[uniffi::export]
+pub fn validate_tv_proxy_url(raw_proxy_url: String) -> Result<String, CoreError> {
+    Ok(emby_api::normalize_http_proxy_url(&raw_proxy_url)?)
+}
+
+#[uniffi::export]
+pub fn redact_diagnostic_text(raw: String) -> String {
+    emby_api::redact_sensitive_text(&raw)
+}
+
+#[uniffi::export]
+pub fn redact_diagnostic_url(raw_url: String) -> String {
+    emby_api::redact_url(&raw_url)
+}
+
+#[uniffi::export]
+pub fn build_fnos_authx_for_get_url(
+    raw_url: String,
+    signing_secret: String,
+    nonce: String,
+    timestamp_ms: u64,
+) -> Result<String, CoreError> {
+    let parsed = url::Url::parse(raw_url.trim()).map_err(|e| CoreError::InvalidInput {
+        detail: emby_api::redact_sensitive_text(&e.to_string()),
+    })?;
+    let query_material = emby_api::fnos_sorted_query_material(&parsed);
+    Ok(emby_api::fnos_build_authx_header(
+        &signing_secret,
+        parsed.path(),
+        &query_material,
+        &nonce,
+        timestamp_ms,
+    ))
+}
+
 #[derive(uniffi::Object)]
 pub struct EmbyCore {
     pub(crate) api: EmbyClient,
@@ -57,6 +88,8 @@ pub struct EmbyCore {
     pub(crate) duration_cache: Mutex<HashMap<(String, String), u64>>,
     pub(crate) last_endpoint_probe: Mutex<HashMap<String, Instant>>,
     pub(crate) recent_item_details: Mutex<HashMap<(String, String), (Instant, MediaItemDto)>>,
+    pub(crate) kids_readonly_borrow: std::sync::atomic::AtomicBool,
+    pub(crate) offline_flush_lock: tokio::sync::Mutex<()>,
 }
 
 impl EmbyCore {
@@ -66,6 +99,7 @@ impl EmbyCore {
         credential_key_hex: Option<&str>,
         allow_rotation_recovery: bool,
         expect_sealed: bool,
+        respect_system_proxy: bool,
     ) -> Result<Arc<Self>, CoreError> {
         let db_path = PathBuf::from(data_dir).join("frama.sqlite3");
         let store = EmbyStore::open_with_key_options(
@@ -75,29 +109,53 @@ impl EmbyCore {
             expect_sealed,
         )?;
         let initial_seq = store.max_playback_seq()?;
-        let api = EmbyClient::new(DeviceHeaderInfo {
-            client_name: device_info.client_name,
-            device_name: device_info.device_name,
-            device_id: device_info.device_id,
-            app_version: device_info.app_version,
-        })?;
+        let api = EmbyClient::new_with_system_proxy_policy(
+            DeviceHeaderInfo {
+                client_name: device_info.client_name,
+                device_name: device_info.device_name,
+                device_id: device_info.device_id,
+                app_version: device_info.app_version,
+            },
+            respect_system_proxy,
+        )?;
         let relay_dns = Arc::new(RelayDnsResolver::system());
         let relay_http = api.build_media_relay_http_client_with_resolver(relay_dns.clone())?;
         let relay_session_factory = api.media_relay_session_client_factory();
+        let max_grants = if respect_system_proxy {
+            frama_proxy::APPLE_MAX_ACTIVE_GRANTS
+        } else {
+            frama_proxy::DEFAULT_MAX_ACTIVE_GRANTS
+        };
+        let sys_proxy_detector: Option<SystemProxyDetector> = if respect_system_proxy {
+            Some(Arc::new(emby_api::detect_system_http_proxy_for_url))
+        } else {
+            None
+        };
         Ok(Arc::new(Self {
             api,
             store,
-            media_relay: MediaRelayServer::new_with_resolver_and_session_factory(
+            media_relay: MediaRelayServer::with_config_resolver_and_session_factory(
                 relay_http,
                 relay_dns,
-                relay_session_factory,
-            ),
+                Some(relay_session_factory),
+                max_grants,
+                frama_proxy::DEFAULT_GRANT_TTL,
+                frama_proxy::DEFAULT_REDIRECT_CACHE_TTL,
+            )
+            .with_system_proxy_detector(sys_proxy_detector),
             pairing: Mutex::new(None),
             sessions: PlaybackSessionCoordinator::new(initial_seq),
             duration_cache: Mutex::new(HashMap::new()),
             last_endpoint_probe: Mutex::new(HashMap::new()),
             recent_item_details: Mutex::new(HashMap::new()),
+            kids_readonly_borrow: std::sync::atomic::AtomicBool::new(false),
+            offline_flush_lock: tokio::sync::Mutex::new(()),
         }))
+    }
+
+    pub(crate) fn is_kids_readonly_borrow(&self) -> bool {
+        self.kids_readonly_borrow
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -129,7 +187,7 @@ impl EmbyCore {
                 Some(trimmed)
             }
         };
-        Self::build_with_store_options(data_dir, device_info, normalized_key, false, false)
+        Self::build_with_store_options(data_dir, device_info, normalized_key, false, false, false)
     }
 
     /// Construct `EmbyCore` with a mandatory 64-char hex master key, an explicit platform
@@ -156,6 +214,34 @@ impl EmbyCore {
             Some(trimmed),
             key_rotated,
             expect_sealed,
+            false,
+        )
+    }
+
+    /// Construct `EmbyCore` for Apple native platforms (`macOS` / `iOS` / `iPadOS`), securing
+    /// SQLite credentials with a Keychain-managed 32-byte master key while following the host OS
+    /// system network stack and split-tunnel proxy configuration.
+    #[uniffi::constructor]
+    pub fn new_apple_with_managed_credential_key(
+        data_dir: String,
+        device_info: DeviceInfo,
+        credential_key_hex: String,
+        key_rotated: bool,
+        expect_sealed: bool,
+    ) -> Result<Arc<Self>, CoreError> {
+        let trimmed = credential_key_hex.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidInput {
+                detail: "credential key cannot be blank".to_string(),
+            });
+        }
+        Self::build_with_store_options(
+            data_dir,
+            device_info,
+            Some(trimmed),
+            key_rotated,
+            expect_sealed,
+            true,
         )
     }
 
@@ -221,6 +307,23 @@ impl EmbyCore {
         self.import_encrypted_config_impl(payload, passphrase).await
     }
 
+    pub async fn import_encrypted_config_for_apple(
+        &self,
+        payload: String,
+        passphrase: String,
+    ) -> Result<AppleConfigImportReport, CoreError> {
+        self.import_encrypted_config_for_apple_impl(payload, passphrase)
+            .await
+    }
+
+    pub async fn push_server_to_lan_tv(
+        &self,
+        pair_url: String,
+        input: ServerLoginInput,
+    ) -> Result<(), CoreError> {
+        self.push_server_to_lan_tv_impl(pair_url, input).await
+    }
+
     pub async fn list_servers(&self) -> Result<Vec<ServerProfile>, CoreError> {
         let rows = self.store.run(|db| db.list_server_summaries()).await?;
         Ok(rows.into_iter().map(ServerProfile::from).collect())
@@ -236,43 +339,11 @@ impl EmbyCore {
         &self,
         input: ServerLoginInput,
     ) -> Result<ServerProfile, CoreError> {
-        let base_url = normalize_base_url(&input.server_url)?;
-        let normalized_proxy =
-            crate::proxy::normalize_optional_proxy_input(input.proxy_url.as_deref())?;
-        let login_api = self.api.for_proxy(normalized_proxy.as_deref())?;
-        // Capture target profile BEFORE network login so switching profiles in-flight
-        // can never write credentials into another member's space (P0-01).
-        let target_profile_id = self.store.run(|db| db.get_active_profile()).await?.id;
-        let now = now_epoch_secs();
-        let mut record = backends::login_server(&login_api, &base_url, &input, now).await?;
-        record.proxy_url = normalized_proxy;
-        if target_profile_id != DEFAULT_PROFILE_ID {
-            record.id = format!("p:{target_profile_id}:{}", record.id);
-        }
-        let rec_for_store = record.clone();
-        let stored_id = record.id.clone();
-        let pid_for_read = target_profile_id.clone();
-        self.store
-            .run(move |db| {
-                db.upsert_server_and_activate_in_profile(
-                    &target_profile_id,
-                    &rec_for_store,
-                    Some("主线路"),
-                    now,
-                )
-            })
-            .await?;
-        self.media_relay.revoke_all();
-        // Reload persisted record so re-login without specifying proxy returns the preserved proxy_url.
-        let persisted = self
-            .store
-            .run(move |db| db.get_server_by_id_in_profile(&pid_for_read, &stored_id))
-            .await?
-            .unwrap_or(record);
-        Ok(ServerProfile::from(persisted))
+        self.add_and_login_server_impl(input).await
     }
 
     pub async fn switch_active_server(&self, server_id: String) -> Result<(), CoreError> {
+        self.ensure_not_kids_readonly_borrow()?;
         self.store
             .run(move |db| db.switch_active_server(&server_id))
             .await?;
@@ -281,6 +352,7 @@ impl EmbyCore {
     }
 
     pub async fn remove_server(&self, server_id: String) -> Result<(), CoreError> {
+        self.ensure_not_kids_readonly_borrow()?;
         self.store
             .run(move |db| db.remove_server(&server_id))
             .await?;
@@ -289,159 +361,23 @@ impl EmbyCore {
     }
 
     pub async fn get_library_views(&self) -> Result<Vec<MediaLibraryView>, CoreError> {
-        let active = self.require_active_server().await?;
-        let api = self.api_for_server(&active)?;
-        let server_kind = ServerKind::from_storage_key(&active.server_type);
-        let base_url = normalize_base_url(&active.base_url)?;
-        let items = backends::get_library_views(&api, &active, &base_url).await?;
-        Ok(items
-            .into_iter()
-            .map(|dto| map_library_view(server_kind, &base_url, dto))
-            .collect())
+        self.get_library_views_impl().await
     }
 
     pub async fn get_home_data(&self) -> Result<HomeData, CoreError> {
-        let active = self.require_active_server().await?;
-        let api = self.api_for_server(&active)?;
-        let base_url = normalize_base_url(&active.base_url)?;
-        let mut bundle = backends::fetch_home_bundle(&api, &active, &base_url).await?;
-
-        // Persist fresh ratings from Latest/Favorites first so Resume episodes can inherit cached series ratings immediately.
-        let no_parents = HashMap::new();
-        for section in &mut bundle.latest_sections {
-            self.cache_and_fill_card_ratings(&active.id, &mut section.items, &no_parents)
-                .await;
-        }
-        self.cache_and_fill_card_ratings(&active.id, &mut bundle.favorite_items, &no_parents)
-            .await;
-        self.cache_and_fill_card_ratings(
-            &active.id,
-            &mut bundle.resume_items,
-            &bundle.resume_parent_series,
-        )
-        .await;
-
-        self.reconcile_home_with_local_progress(
-            &active.id,
-            &mut bundle.resume_items,
-            &mut bundle.favorite_items,
-            &mut bundle.latest_sections,
-        )
-        .await;
-
-        Ok(HomeData {
-            active_server: ServerProfile::from(active),
-            libraries: bundle.libraries,
-            resume_items: bundle.resume_items,
-            favorite_items: bundle.favorite_items,
-            latest_sections: bundle.latest_sections,
-        })
+        self.get_home_data_impl().await
     }
 
     pub async fn get_library_items(&self, query: LibraryQuery) -> Result<PagedItems, CoreError> {
-        let active = self.require_active_server().await?;
-        let api = self.api_for_server(&active)?;
-        let server_kind = ServerKind::from_storage_key(&active.server_type);
-        let base_url = normalize_base_url(&active.base_url)?;
-        let resp = backends::get_library_items(&api, &active, &base_url, &query).await?;
-        let mut cards: Vec<MediaCard> = resp
-            .items
-            .into_iter()
-            .map(|dto| map_media_card(server_kind, &base_url, dto))
-            .collect();
-        self.cache_and_fill_card_ratings(&active.id, &mut cards, &HashMap::new())
-            .await;
-        let promote_recent = query.start_index == 0
-            && query
-                .sort_by
-                .as_deref()
-                .is_some_and(|s| s.contains("DatePlayed"))
-            && !query
-                .sort_order
-                .as_deref()
-                .is_some_and(|o| o.eq_ignore_ascii_case("Ascending"));
-        self.reconcile_cards_with_local_progress(&active.id, &mut cards, promote_recent)
-            .await;
-        Ok(PagedItems {
-            items: cards,
-            total_count: resp.total_record_count,
-            start_index: query.start_index,
-        })
+        self.get_library_items_impl(query).await
     }
 
     pub async fn get_item_detail(&self, item_id: String) -> Result<ItemDetail, CoreError> {
-        let active = self.require_active_server().await?;
-        let api = self.api_for_server(&active)?;
-        let server_kind = ServerKind::from_storage_key(&active.server_type);
-        let base_url = normalize_base_url(&active.base_url)?;
-        let dto = backends::get_item_detail_dto(&api, &active, &base_url, &item_id).await?;
-        self.cache_recent_item_detail(&active.id, &item_id, &dto);
-        let mut detail = map_item_detail(server_kind, &base_url, dto);
-        if let Some(dur_ms) = detail.duration_ms.filter(|&d| d > 0) {
-            self.remember_item_duration(&active.id, &detail.id, ms_to_ticks(dur_ms));
-        }
-        let srv_id = active.id.clone();
-        let det_id = detail.id.clone();
-        let det_rating = detail.rating.filter(|&r| r.is_finite() && r > 0.0);
-        let clean_sid = detail
-            .series_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let now = now_epoch_secs();
-        let (fallback_rating, item_mem, series_mem) = self
-            .store
-            .run(move |db| {
-                let mut fb_rating = None;
-                if let Some(rating) = det_rating {
-                    let _ = db.upsert_item_ratings(&srv_id, &[(det_id.clone(), rating)], now);
-                } else if let Some(sid) = clean_sid.as_deref() {
-                    if let Ok(cached) =
-                        db.load_item_ratings_map(&srv_id, &[det_id.clone(), sid.to_string()])
-                    {
-                        fb_rating = cached
-                            .get(&det_id)
-                            .copied()
-                            .or_else(|| cached.get(sid).copied());
-                    }
-                }
-                let item_m = db
-                    .get_playback_track_memory(&srv_id, &item_memory_scope_key(&det_id))
-                    .ok()
-                    .flatten();
-                let series_m = clean_sid.as_deref().and_then(|sid| {
-                    db.get_playback_track_memory(&srv_id, &series_memory_scope_key(sid))
-                        .ok()
-                        .flatten()
-                });
-                Ok((fb_rating, item_m, series_m))
-            })
-            .await?;
-        if detail.rating.is_none_or(|r| !r.is_finite() || r <= 0.0) {
-            detail.rating = fallback_rating;
-        }
-        detail.preferred_media_source_id = pick_remembered_media_source_summary(
-            &detail.media_sources,
-            item_mem.as_ref(),
-            series_mem.as_ref(),
-        )
-        .map(|s| s.id.clone());
-        self.reconcile_item_detail_with_local_progress(&active.id, &mut detail)
-            .await;
-        Ok(detail)
+        self.get_item_detail_impl(item_id).await
     }
 
     pub async fn get_seasons(&self, series_id: String) -> Result<Vec<SeasonInfo>, CoreError> {
-        let active = self.require_active_server().await?;
-        let api = self.api_for_server(&active)?;
-        let server_kind = ServerKind::from_storage_key(&active.server_type);
-        let base_url = normalize_base_url(&active.base_url)?;
-        let items = backends::get_seasons(&api, &active, &base_url, &series_id).await?;
-        Ok(items
-            .into_iter()
-            .map(|dto| map_season(server_kind, &base_url, dto))
-            .collect())
+        self.get_seasons_impl(series_id).await
     }
 
     pub async fn get_episodes(
@@ -449,19 +385,7 @@ impl EmbyCore {
         series_id: String,
         season_id: String,
     ) -> Result<Vec<EpisodeItem>, CoreError> {
-        let active = self.require_active_server().await?;
-        let api = self.api_for_server(&active)?;
-        let server_kind = ServerKind::from_storage_key(&active.server_type);
-        let base_url = normalize_base_url(&active.base_url)?;
-        let items =
-            backends::get_episodes(&api, &active, &base_url, &series_id, &season_id).await?;
-        let mut episodes: Vec<EpisodeItem> = items
-            .into_iter()
-            .map(|dto| map_episode(server_kind, &base_url, dto))
-            .collect();
-        self.reconcile_episodes_with_local_progress(&active.id, &mut episodes)
-            .await;
-        Ok(episodes)
+        self.get_episodes_impl(series_id, season_id).await
     }
 
     pub async fn search_items(
@@ -470,30 +394,8 @@ impl EmbyCore {
         limit: u32,
         include_item_types: Option<String>,
     ) -> Result<Vec<MediaCard>, CoreError> {
-        let trimmed = keyword.trim();
-        if trimmed.is_empty() {
-            return Ok(Vec::new());
-        }
-        let active = self.require_active_server().await?;
-        let api = self.api_for_server(&active)?;
-        let server_kind = ServerKind::from_storage_key(&active.server_type);
-        let base_url = normalize_base_url(&active.base_url)?;
-        let items = backends::search_items(
-            &api,
-            &active,
-            &base_url,
-            trimmed,
-            limit,
-            include_item_types.as_deref(),
-        )
-        .await?;
-        let mut cards: Vec<MediaCard> = items
-            .into_iter()
-            .map(|dto| map_media_card(server_kind, &base_url, dto))
-            .collect();
-        self.cache_and_fill_card_ratings(&active.id, &mut cards, &HashMap::new())
-            .await;
-        Ok(cards)
+        self.search_items_impl(keyword, limit, include_item_types)
+            .await
     }
 
     pub async fn get_app_preferences(&self) -> Result<AppPreferences, CoreError> {
@@ -508,17 +410,7 @@ impl EmbyCore {
     }
 
     pub async fn set_item_played(&self, item_id: String, played: bool) -> Result<(), CoreError> {
-        let active = self.require_active_server().await?;
-        let api = self.api_for_server(&active)?;
-        let base_url = normalize_base_url(&active.base_url)?;
-        backends::set_item_played(&api, &active, &base_url, &item_id, played).await?;
-        self.invalidate_recent_item_detail(&active.id, &item_id);
-        let srv_id = active.id.clone();
-        let _ = self
-            .store
-            .run(move |db| db.delete_local_playback_progress(&srv_id, &item_id))
-            .await;
-        Ok(())
+        self.set_item_played_impl(item_id, played).await
     }
 
     pub async fn set_item_favorite(
@@ -526,12 +418,7 @@ impl EmbyCore {
         item_id: String,
         favorite: bool,
     ) -> Result<(), CoreError> {
-        let active = self.require_active_server().await?;
-        let api = self.api_for_server(&active)?;
-        let base_url = normalize_base_url(&active.base_url)?;
-        backends::set_item_favorite(&api, &active, &base_url, &item_id, favorite).await?;
-        self.invalidate_recent_item_detail(&active.id, &item_id);
-        Ok(())
+        self.set_item_favorite_impl(item_id, favorite).await
     }
 
     pub async fn get_person_items(
@@ -540,25 +427,8 @@ impl EmbyCore {
         person_name: Option<String>,
         limit: u32,
     ) -> Result<Vec<MediaCard>, CoreError> {
-        let active = self.require_active_server().await?;
-        let api = self.api_for_server(&active)?;
-        let server_kind = ServerKind::from_storage_key(&active.server_type);
-        let base_url = normalize_base_url(&active.base_url)?;
-        let search_keyword = person_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(person_id.as_str());
-        let items =
-            backends::get_person_items(&api, &active, &base_url, &person_id, search_keyword, limit)
-                .await?;
-        let mut cards: Vec<MediaCard> = items
-            .into_iter()
-            .map(|dto| map_media_card(server_kind, &base_url, dto))
-            .collect();
-        self.cache_and_fill_card_ratings(&active.id, &mut cards, &HashMap::new())
-            .await;
-        Ok(cards)
+        self.get_person_items_impl(person_id, person_name, limit)
+            .await
     }
 
     pub async fn list_server_endpoints(
@@ -695,6 +565,103 @@ impl EmbyCore {
         media_source_id: Option<String>,
     ) -> Result<PlaybackPlan, CoreError> {
         self.resolve_playback_impl(item_id, media_source_id).await
+    }
+
+    pub async fn resolve_apple_playback(
+        &self,
+        item_id: String,
+        media_source_id: Option<String>,
+        max_bitrate_bps: Option<u64>,
+        require_avplayer_compatible: bool,
+    ) -> Result<PlaybackPlan, CoreError> {
+        self.resolve_apple_playback_impl(
+            item_id,
+            media_source_id,
+            max_bitrate_bps,
+            require_avplayer_compatible,
+        )
+        .await
+    }
+
+    pub async fn resolve_apple_offline_download(
+        &self,
+        item_id: String,
+        media_source_id: Option<String>,
+        require_avplayer_compatible: bool,
+        expected_server_id: Option<String>,
+    ) -> Result<PlaybackPlan, CoreError> {
+        self.resolve_apple_offline_download_impl(
+            item_id,
+            media_source_id,
+            require_avplayer_compatible,
+            expected_server_id,
+        )
+        .await
+    }
+
+    pub async fn fetch_artwork_bytes(
+        &self,
+        raw_url: String,
+        max_width: u32,
+        expected_server_id: Option<String>,
+    ) -> Result<Vec<u8>, CoreError> {
+        self.fetch_artwork_bytes_impl(raw_url, max_width, expected_server_id)
+            .await
+    }
+
+    pub async fn persist_stopped_playback_immediately(
+        &self,
+        event: PlaybackEventInput,
+    ) -> Result<bool, CoreError> {
+        self.persist_stopped_playback_immediately_impl(event).await
+    }
+
+    pub fn set_kids_readonly_borrow_mode(&self, enabled: bool) {
+        self.kids_readonly_borrow
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn allocate_client_playback_seq(&self) -> u64 {
+        self.sessions.allocate_monotonic_seq()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_offline_cached_playback_progress(
+        &self,
+        server_id: String,
+        item_id: String,
+        media_source_id: String,
+        position_ms: u64,
+        duration_ms: Option<u64>,
+        is_stopped: bool,
+        client_seq: Option<u64>,
+    ) -> Result<bool, CoreError> {
+        self.record_offline_cached_playback_progress_impl(
+            server_id,
+            item_id,
+            media_source_id,
+            position_ms,
+            duration_ms,
+            is_stopped,
+            client_seq,
+        )
+        .await
+    }
+
+    pub async fn discover_plex_servers(
+        &self,
+        plex_token: String,
+    ) -> Result<Vec<PlexDiscoveredServer>, CoreError> {
+        let found = self.api.plex_discover_servers(&plex_token).await?;
+        Ok(found
+            .into_iter()
+            .map(|item| PlexDiscoveredServer {
+                name: item.name,
+                machine_identifier: item.machine_identifier,
+                preferred_uri: item.preferred_uri,
+                is_local: item.is_local,
+            })
+            .collect())
     }
 
     pub async fn revoke_playback_relay(&self, client_session_id: String) {
