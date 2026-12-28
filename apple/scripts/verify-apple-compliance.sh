@@ -10,6 +10,29 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 APPLE_DIR="${ROOT_DIR}/apple"
 APP_DIR="${APPLE_DIR}/dist/Frama.app"
+MACOS_ONLY=0
+IOS_APP_DIR=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --macos-only)
+      MACOS_ONLY=1
+      shift
+      ;;
+    --ios-app)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "FAIL: --ios-app requires a path to built iOS .app bundle" >&2
+        exit 1
+      fi
+      IOS_APP_DIR="$2"
+      shift 2
+      ;;
+    *)
+      echo "FAIL: Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+done
 
 echo "==> [Compliance 1/6] Linting Info.plist, PrivacyInfo.xcprivacy, Entitlements, UTIs & App Store keys"
 for plist_file in \
@@ -242,6 +265,9 @@ if checked == 0:
 print(f"    Verified {checked} Mach-O binaries inside Frama.app: ZERO GPL flags found.")
 PY
 
+if [[ "${MACOS_ONLY}" -eq 1 ]]; then
+  echo "==> [Compliance 5/6] Skipping iOS FramaFFmpegDynamic.xcframework audit (--macos-only)"
+else
 echo "==> [Compliance 5/6] Auditing iOS App Store FramaFFmpegDynamic.xcframework (Pure LGPL-2.1, ZERO GPL / LGPL-3.0 / External TLS)"
 IOS_FFMPEG_XCFW="${APPLE_DIR}/Artifacts/FramaFFmpegDynamic.xcframework"
 if [[ ! -d "${IOS_FFMPEG_XCFW}" ]]; then
@@ -291,6 +317,7 @@ for rel in [
         raise SystemExit(f"FAIL: Missing explicit --disable-gpl / --disable-version3 markers inside {p}")
 print("    Verified 2 iOS FramaFFmpegDynamic MH_DYLIB slices: Pure LGPL-2.1 (0 GPL, 0 LGPL-3.0, 0 external TLS).")
 PY
+fi
 
 echo "==> [Compliance 6/6] Verifying PrivacyInfo Required-Reason APIs, code signature & DMG SHA-256 checksum"
 for pinfo in "${APPLE_DIR}/Resources/iOS/PrivacyInfo.xcprivacy" "${APPLE_DIR}/Resources/macOS/PrivacyInfo.xcprivacy"; do
@@ -304,8 +331,11 @@ if grep -q -- '--preserve-metadata=identifier,entitlements --timestamp=none' "${
   echo "FAIL: project.yml strips signing timestamp on non-adhoc Apple Distribution iOS frameworks" >&2
   exit 1
 fi
-if [[ "${1:-}" == "--ios-app" && -n "${2:-}" && -d "${2}" ]]; then
-  IOS_APP_DIR="${2}"
+if [[ -n "${IOS_APP_DIR}" ]]; then
+  if [[ ! -d "${IOS_APP_DIR}" ]]; then
+    echo "FAIL: --ios-app bundle directory not found: ${IOS_APP_DIR}" >&2
+    exit 1
+  fi
   echo "==> [Compliance iOS App Audit] Inspecting ${IOS_APP_DIR}"
   IOS_BIN="${IOS_APP_DIR}/FramaiOS"
   if [[ ! -f "${IOS_BIN}" ]]; then

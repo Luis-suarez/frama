@@ -764,7 +764,13 @@ build_ffmpeg_arch() {
   local ldflags="-arch ${arch} ${min_flag} -isysroot ${sdk_path}"
   local asm_flags=()
   if [[ "${arch}" == "x86_64" ]]; then
-    asm_flags+=(--x86asmexe="$(command -v nasm)")
+    local x86_asm=""
+    if x86_asm="$(command -v nasm 2>/dev/null || command -v yasm 2>/dev/null)"; then
+      asm_flags+=(--x86asmexe="${x86_asm}")
+    else
+      echo "    NOTE: nasm/yasm not found for ${tag}; using --disable-x86asm (simulator-only x86_64 slice)"
+      asm_flags+=(--disable-x86asm)
+    fi
   fi
 
   rm -rf "${obj_dir}" "${prefix}"

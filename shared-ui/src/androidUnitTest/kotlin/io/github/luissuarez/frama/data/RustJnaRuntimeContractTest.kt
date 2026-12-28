@@ -58,9 +58,12 @@ class RustJnaRuntimeContractTest {
     fun realJnaHostLibraryExecutesCoreVersionCapabilitiesProfilesCryptoAndTransfer() = runBlocking {
         if (!requireNativeLibOrSkip()) return@runBlocking
 
-        // 1. Top-level UniFFI functions over real JNA
+        // 1. Top-level UniFFI functions over real JNA (allow SemVer pre-release suffixes like 0.2.0-rc.1)
         val ver = coreVersion()
-        assertTrue(ver.matches(Regex("""\d+\.\d+\.\d+""")), "Unexpected coreVersion over JNA: $ver")
+        assertTrue(
+            ver.matches(Regex("""\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?""")),
+            "Unexpected coreVersion over JNA: $ver",
+        )
 
         val embyCaps = getBackendCapabilities(ServerKind.EMBY)
         assertTrue(embyCaps.supportsFavoriteToggle)

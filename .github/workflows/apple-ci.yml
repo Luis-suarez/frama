@@ -75,7 +75,18 @@ jobs:
           cd apple && xcodegen generate
           xcodebuild -project FramaApple.xcodeproj -scheme FramaMac -configuration Release CODE_SIGNING_ALLOWED=NO build
           xcodebuild -project FramaApple.xcodeproj -scheme FramaiOS -configuration Release -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO -derivedDataPath .build/ios-release build
-          IOS_SIM_ID="$(xcrun simctl list devices available iPhone | awk -F '[()]' '/iPhone/ {print $2; exit}')"
+          IOS_SIM_ID="$(python3 - <<'PY'
+          import json, subprocess
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          for runtime, devs in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devs:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      raise SystemExit(0)
+          PY
+          )"
           if [[ -z "$IOS_SIM_ID" ]]; then
             IOS_RUNTIME="$(xcrun simctl list runtimes available iOS | awk '{print $NF; exit}')"
             IOS_DEVICE_TYPE="$(xcrun simctl list devicetypes | awk -F '[()]' '/iPhone/ {print $(NF-1); exit}')"
