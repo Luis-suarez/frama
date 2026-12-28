@@ -1,4 +1,4 @@
-name: Frama Android TV Release
+name: Frama Multi-Platform Release (Android TV + macOS)
 
 on:
   push:
@@ -205,38 +205,136 @@ jobs:
             release-dist/SHA256SUMS.txt
           retention-days: 1
 
+  build-macos-release:
+    name: Build & Audit macOS Release DMGs (arm64 + x86_64 + Universal)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve release tag & verify Apple marketing version prefix
+        id: mac_meta
+        run: |
+          set -euo pipefail
+          RUST_VER="$(sed -nE 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' core/Cargo.toml | head -n 1)"
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            TAG_VER="${TAG#v}"
+            if [[ "${TAG_VER}" != "${RUST_VER}" ]]; then
+              echo "::error::Tag '${TAG_VER}' does not match core/Cargo.toml '${RUST_VER}'"
+              exit 1
+            fi
+          else
+            TAG="v${RUST_VER}"
+          fi
+          BASE_VER="${TAG#v}"
+          BASE_VER="${BASE_VER%%-*}"
+          APPLE_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' apple/Resources/macOS/Info.plist)"
+          if [[ "${APPLE_VER}" != "${BASE_VER}" ]]; then
+            echo "::error::macOS Info.plist CFBundleShortVersionString '${APPLE_VER}' must match tag base '${BASE_VER}'"
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup Rust + macOS arm64 & x86_64 targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+
+      - name: Build Universal EmbyCoreFFI.xcframework (macOS arm64 + x86_64)
+        run: ./core/scripts/build-apple.sh --release --macos-only
+
+      - name: Build replaceable Universal MH_DYLIB FramaMpvDynamic.xcframework (LGPL)
+        run: ./apple/scripts/build-mpv-dynamic-xcframework.sh
+
+      - name: Run Architecture Guards & Apple Swift Tests
+        run: |
+          python3 scripts/check-arch-guards.py
+          swift test --package-path apple
+
+      - name: Package & verify macOS arm64, x86_64, and Universal DMGs
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.mac_meta.outputs.tag }}"
+          ./apple/scripts/package-macos-app.sh --release --skip-rust --all-archs --tag "${TAG}"
+          ./apple/scripts/verify-apple-compliance.sh
+          test "$(ls -1 "apple/dist/frama-${TAG}-macos-"*.dmg | wc -l)" -eq 3
+          (cd apple/dist && shasum -a 256 -c SHA256SUMS-macOS.txt)
+
+      - name: Upload macOS release DMGs & SHA256SUMS-macOS.txt
+        uses: actions/upload-artifact@v4
+        with:
+          name: frama-macos-release-dist
+          path: |
+            apple/dist/frama-*-macos-*.dmg
+            apple/dist/SHA256SUMS-macOS.txt
+          retention-days: 1
+
   publish-release:
     name: Create Draft GitHub Release
-    needs: sign-and-verify
+    needs: [sign-and-verify, build-macos-release]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download signed release bundle
+      - name: Detect prerelease tag semantics (prevents accidental Android TV OTA push)
+        id: release_meta
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${TAG}" == *-* ]]; then
+            echo "prerelease=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "prerelease=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Download signed Android TV APKs & macOS DMGs
         uses: actions/download-artifact@v4
         with:
           name: frama-signed-release-dist
           path: release-dist
 
-      - name: Verify SHA256SUMS before publishing
+      - name: Download macOS release DMGs
+        uses: actions/download-artifact@v4
+        with:
+          name: frama-macos-release-dist
+          path: release-dist
+
+      - name: Verify Android TV & macOS SHA256SUMS before publishing
         run: |
           set -euo pipefail
           cd release-dist
           sha256sum -c SHA256SUMS.txt
+          sha256sum -c SHA256SUMS-macOS.txt
           test "$(ls -1 frama-*.apk | wc -l)" -eq 4
+          test "$(ls -1 frama-*-macos-*.dmg | wc -l)" -eq 3
           ls -lh
 
-      - name: Create Draft GitHub Release (publish manually after final TV spot-check)
+      - name: Create Draft GitHub Release (publish manually after final spot-check)
         uses: softprops/action-gh-release@v2
         with:
           draft: true
+          prerelease: ${{ steps.release_meta.outputs.prerelease == 'true' }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           body: |
-            > **License Notice**: Frama source code is licensed under **[MPL-2.0](https://github.com/Luis-suarez/frama/blob/${{ github.ref_name }}/LICENSE)**. Prebuilt Android TV APKs bundle `org.jellyfin.media3:media3-ffmpeg-decoder` (**GPL-3.0**) and `ass-media` / `libass-android` (statically linking **FriBidi LGPL-2.1**), and are therefore distributed under **MPL-2.0 §3.3 / GPL-3.0**. See **[THIRD_PARTY_NOTICES.md](https://github.com/Luis-suarez/frama/blob/${{ github.ref_name }}/THIRD_PARTY_NOTICES.md)** for pinned upstream source repositories and rebuild/relink instructions.
+            > **License Notice**: Frama source code is licensed under **[MPL-2.0](https://github.com/Luis-suarez/frama/blob/${{ github.ref_name }}/LICENSE)**.
+            > - **macOS DMGs** dynamically link replaceable LGPL-2.1+ / LGPL-3.0 `FramaMpvDynamic.framework` (**ZERO `--enable-gpl`**).
+            > - **Android TV APKs** bundle `org.jellyfin.media3:media3-ffmpeg-decoder` (**GPL-3.0**) and `ass-media` / `libass-android`, and are therefore distributed under **MPL-2.0 §3.3 / GPL-3.0**.
+            > See **[THIRD_PARTY_NOTICES.md](https://github.com/Luis-suarez/frama/blob/${{ github.ref_name }}/THIRD_PARTY_NOTICES.md)** for full upstream attributions and rebuild/relink instructions.
             >
-            > **APK Selection Tip**: Most 64-bit Android TV SoCs run a 32-bit Android userland (`armeabi-v7a`). If unsure, install `universal` or check your TV ABI first.
+            > **Package Selection Guide**:
+            > - **macOS**: Apple Silicon (M1–M4) → `macos-arm64.dmg`; Intel Mac → `macos-x86_64.dmg`; All Macs → `macos-universal.dmg`. Checksums in `SHA256SUMS-macOS.txt`.
+            > - **Android TV**: Most 64-bit TV SoCs run 32-bit userland (`armeabi-v7a`). If unsure, install `universal` or verify your TV ABI first. Checksums in `SHA256SUMS.txt`.
           files: |
             release-dist/frama-*.apk
             release-dist/SHA256SUMS.txt
+            release-dist/frama-*-macos-*.dmg
+            release-dist/SHA256SUMS-macOS.txt

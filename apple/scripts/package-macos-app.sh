@@ -5,15 +5,18 @@ set -euo pipefail
 # and create a notarization-ready compressed DMG image (apple/dist/Frama-<version>-macOS.dmg).
 #
 # Usage:
-#   ./apple/scripts/package-macos-app.sh             # release build + signed Frama.app + DMG
-#   ./apple/scripts/package-macos-app.sh --debug     # fast debug build + signed Frama.app + DMG
+#   ./apple/scripts/package-macos-app.sh                                     # release Universal Frama.app + DMG
+#   ./apple/scripts/package-macos-app.sh --release --all-archs --tag v0.2.0-rc.1  # also emit arm64/x86_64/universal release DMGs + SHA256SUMS-macOS.txt
+#   ./apple/scripts/package-macos-app.sh --debug                             # fast debug build + signed Frama.app + DMG
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 APPLE_DIR="${ROOT_DIR}/apple"
 DIST_DIR="${APPLE_DIR}/dist"
 VERSION="0.2.0"
+RELEASE_TAG=""
 CONFIG="release"
 SKIP_RUST=0
+ALL_ARCHS=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -29,12 +32,32 @@ while [[ $# -gt 0 ]]; do
       SKIP_RUST=1
       shift
       ;;
+    --all-archs)
+      ALL_ARCHS=1
+      shift
+      ;;
+    --tag)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "ERROR: --tag requires a non-empty release tag (e.g. v0.2.0-rc.1)" >&2
+        exit 1
+      fi
+      RELEASE_TAG="$2"
+      shift 2
+      ;;
     *)
       echo "ERROR: Unknown option: $1" >&2
       exit 1
       ;;
   esac
 done
+
+if [[ -z "${RELEASE_TAG}" ]]; then
+  RELEASE_TAG="v${VERSION}"
+fi
+if [[ "${ALL_ARCHS}" -eq 1 && "${CONFIG}" != "release" ]]; then
+  echo "ERROR: --all-archs requires --release build mode" >&2
+  exit 1
+fi
 
 echo "==> [1/6] Ensuring EmbyCoreFFI & FramaMpvDynamic (MH_DYLIB) XCFrameworks are up to date (${CONFIG})"
 if [[ "${SKIP_RUST}" -eq 1 && -d "${APPLE_DIR}/Artifacts/EmbyCoreFFI.xcframework" ]]; then
@@ -275,44 +298,126 @@ sign_sparkle_helper() {
   fi
 }
 
-if [[ -d "${FRAMEWORKS_DIR}/Sparkle.framework" ]]; then
-  SPARKLE_VER="${FRAMEWORKS_DIR}/Sparkle.framework/Versions/B"
-  [[ -d "${SPARKLE_VER}/XPCServices/Installer.xpc" ]] && sign_sparkle_helper "${SPARKLE_VER}/XPCServices/Installer.xpc"
-  [[ -f "${SPARKLE_VER}/Autoupdate" ]] && sign_sparkle_helper "${SPARKLE_VER}/Autoupdate"
-  [[ -d "${SPARKLE_VER}/Updater.app" ]] && sign_sparkle_helper "${SPARKLE_VER}/Updater.app"
-  sign_component "${FRAMEWORKS_DIR}/Sparkle.framework"
-fi
+sign_app_bundle() {
+  local bundle_path="$1"
+  local frameworks_path="${bundle_path}/Contents/Frameworks"
+  local exec_bin="${bundle_path}/Contents/MacOS/FramaMac"
 
-for fw in "${FRAMEWORKS_DIR}"/*.framework; do
-  [[ -d "${fw}" && "$(basename "${fw}")" != "Sparkle.framework" ]] && sign_component "${fw}"
-done
+  if [[ -d "${frameworks_path}/Sparkle.framework" ]]; then
+    local sparkle_ver="${frameworks_path}/Sparkle.framework/Versions/B"
+    [[ -d "${sparkle_ver}/XPCServices/Installer.xpc" ]] && sign_sparkle_helper "${sparkle_ver}/XPCServices/Installer.xpc"
+    [[ -f "${sparkle_ver}/Autoupdate" ]] && sign_sparkle_helper "${sparkle_ver}/Autoupdate"
+    [[ -d "${sparkle_ver}/Updater.app" ]] && sign_sparkle_helper "${sparkle_ver}/Updater.app"
+    sign_component "${frameworks_path}/Sparkle.framework"
+  fi
 
-sign_component "${MACOS_DIR}/FramaMac" "${ENTITLEMENTS}"
-sign_component "${APP_DIR}" "${ENTITLEMENTS}"
+  for fw in "${frameworks_path}"/*.framework; do
+    [[ -d "${fw}" && "$(basename "${fw}")" != "Sparkle.framework" ]] && sign_component "${fw}"
+  done
+
+  sign_component "${exec_bin}" "${ENTITLEMENTS}"
+  sign_component "${bundle_path}" "${ENTITLEMENTS}"
+}
+
+create_signed_dmg() {
+  local src_app="$1"
+  local dmg_path="$2"
+  local vol_name="$3"
+  local stage_dir
+  stage_dir="$(mktemp -d "${ICON_WORK}/dmg_stage.XXXXXX")"
+  cp -R "${src_app}" "${stage_dir}/Frama.app"
+  ln -s /Applications "${stage_dir}/Applications"
+
+  rm -f "${dmg_path}"
+  hdiutil create \
+    -volname "${vol_name}" \
+    -srcfolder "${stage_dir}" \
+    -ov \
+    -format UDZO \
+    "${dmg_path}" >/dev/null
+  rm -rf "${stage_dir}"
+
+  if [[ "${SIGN_IDENTITY}" != "-" ]]; then
+    codesign --force --timestamp --sign "${SIGN_IDENTITY}" "${dmg_path}"
+  fi
+}
+
+thin_and_package_arch_dmg() {
+  local src_universal_app="$1"
+  local target_arch="$2"
+  local out_dmg="$3"
+  local vol_name="$4"
+  local thin_app="${ICON_WORK}/Frama-${target_arch}.app"
+
+  rm -rf "${thin_app}"
+  cp -R "${src_universal_app}" "${thin_app}"
+
+  while IFS= read -r -d '' bin_file; do
+    if file -b "${bin_file}" | grep -q "Mach-O universal binary"; then
+      if lipo -archs "${bin_file}" | tr ' ' '\n' | grep -Fxq "${target_arch}"; then
+        local orig_mode
+        orig_mode="$(stat -f '%Lp' "${bin_file}")"
+        lipo "${bin_file}" -thin "${target_arch}" -output "${bin_file}.thin"
+        mv "${bin_file}.thin" "${bin_file}"
+        chmod "${orig_mode}" "${bin_file}"
+      fi
+    fi
+  done < <(find "${thin_app}" -type f -print0)
+
+  local actual_exec_archs actual_mpv_archs
+  actual_exec_archs="$(lipo -archs "${thin_app}/Contents/MacOS/FramaMac" | xargs)"
+  actual_mpv_archs="$(lipo -archs "${thin_app}/Contents/Frameworks/FramaMpvDynamic.framework/Versions/A/FramaMpvDynamic" | xargs)"
+  if [[ "${actual_exec_archs}" != "${target_arch}" || "${actual_mpv_archs}" != "${target_arch}" ]]; then
+    echo "ERROR: Expected ${target_arch} thin slice, got FramaMac='${actual_exec_archs}' FramaMpvDynamic='${actual_mpv_archs}'" >&2
+    exit 1
+  fi
+
+  sign_app_bundle "${thin_app}"
+  codesign --verify --deep --strict "${thin_app}"
+  create_signed_dmg "${thin_app}" "${out_dmg}" "${vol_name}"
+  rm -rf "${thin_app}"
+}
+
+sign_app_bundle "${APP_DIR}"
 
 echo "==> [6/6] Packaging notarization-ready DMG image"
-DMG_STAGING="${ICON_WORK}/dmg_root"
-mkdir -p "${DMG_STAGING}"
-cp -R "${APP_DIR}" "${DMG_STAGING}/Frama.app"
-ln -s /Applications "${DMG_STAGING}/Applications"
-
 DMG_OUT="${DIST_DIR}/Frama-${VERSION}-macOS.dmg"
-rm -f "${DMG_OUT}"
-hdiutil create \
-  -volname "Frama 帧影 ${VERSION}" \
-  -srcfolder "${DMG_STAGING}" \
-  -ov \
-  -format UDZO \
-  "${DMG_OUT}" >/dev/null
-
-if [[ "${SIGN_IDENTITY}" != "-" ]]; then
-  codesign --force --timestamp --sign "${SIGN_IDENTITY}" "${DMG_OUT}"
-fi
+create_signed_dmg "${APP_DIR}" "${DMG_OUT}" "Frama 帧影 ${VERSION}"
 
 SHA256_SUM="$(shasum -a 256 "${DMG_OUT}" | awk '{print $1}')"
 echo "${SHA256_SUM}  $(basename "${DMG_OUT}")" > "${DIST_DIR}/SHA256SUMS.txt"
+
+if [[ "${ALL_ARCHS}" -eq 1 ]]; then
+  echo "==> [6b/6] Packaging per-architecture & Universal release DMGs (${RELEASE_TAG}: arm64, x86_64, universal)"
+  UNIV_ARCHS="$(lipo -archs "${MACOS_DIR}/FramaMac" | tr ' ' '\n' | sort | xargs)"
+  if [[ "${UNIV_ARCHS}" != "arm64 x86_64" ]]; then
+    echo "ERROR: Expected universal arm64+x86_64 FramaMac before slicing, got: ${UNIV_ARCHS}" >&2
+    exit 1
+  fi
+
+  DMG_UNIV_REL="${DIST_DIR}/frama-${RELEASE_TAG}-macos-universal.dmg"
+  DMG_ARM64_REL="${DIST_DIR}/frama-${RELEASE_TAG}-macos-arm64.dmg"
+  DMG_X86_REL="${DIST_DIR}/frama-${RELEASE_TAG}-macos-x86_64.dmg"
+
+  cp "${DMG_OUT}" "${DMG_UNIV_REL}"
+  thin_and_package_arch_dmg "${APP_DIR}" "arm64" "${DMG_ARM64_REL}" "Frama 帧影 ${RELEASE_TAG} (Apple Silicon)"
+  thin_and_package_arch_dmg "${APP_DIR}" "x86_64" "${DMG_X86_REL}" "Frama 帧影 ${RELEASE_TAG} (Intel)"
+
+  (
+    cd "${DIST_DIR}"
+    shasum -a 256 \
+      "$(basename "${DMG_ARM64_REL}")" \
+      "$(basename "${DMG_X86_REL}")" \
+      "$(basename "${DMG_UNIV_REL}")" > SHA256SUMS-macOS.txt
+    shasum -a 256 -c SHA256SUMS-macOS.txt
+  )
+fi
 
 echo "==> Packaging complete:"
 echo "    App Bundle : ${APP_DIR}"
 echo "    DMG Image  : ${DMG_OUT}"
 echo "    SHA-256    : ${SHA256_SUM}"
+if [[ "${ALL_ARCHS}" -eq 1 ]]; then
+  echo "    Release DMGs (arm64 / x86_64 / universal):"
+  ls -lh "${DIST_DIR}/frama-${RELEASE_TAG}-macos-"*.dmg
+fi

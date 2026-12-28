@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "emby-api"
-version = "0.1.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "axum",
  "http",
@@ -479,7 +479,7 @@ dependencies = [
 
 [[package]]
 name = "emby-core"
-version = "0.1.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -501,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "emby-store"
-version = "0.1.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "frama-proxy"
-version = "0.1.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1046,7 +1046,7 @@ dependencies = [
 
 [[package]]
 name = "lan-pairing"
-version = "0.1.1"
+version = "0.2.0-rc.1"
 dependencies = [
  "axum",
  "rand 0.8.8",

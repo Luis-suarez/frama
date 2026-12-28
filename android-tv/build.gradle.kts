@@ -75,8 +75,8 @@ android {
         applicationId = "io.github.luissuarez.frama"
         minSdk = 28
         targetSdk = 35
-        versionCode = 101
-        versionName = "0.1.1"
+        versionCode = 200
+        versionName = "0.2.0-rc.1"
 
         if (!enableSplitAbis) {
             ndk {
