@@ -2400,6 +2400,11 @@ public struct CinemaPlayerContainerView: View {
 
                 if coordinator.nowPlayingItem?.kind == .series {
                     let mEpsOpen = coordinator.isPlayerInspectorVisible && inspectorTab == .episodes
+                    let epsLabelColor: Color = mEpsOpen ? ObsidianPalette.accentGold : ObsidianPalette.textPrimary
+                    let epsTintOpacity: Double = mEpsOpen ? 0.66 : 0.50
+                    let epsStrokeColor: Color = mEpsOpen ? ObsidianPalette.accentGold.opacity(0.85) : Color.white.opacity(0.18)
+                    let epsStrokeWidth: CGFloat = mEpsOpen ? 1.15 : 0.7
+                    let epsTraits: AccessibilityTraits = mEpsOpen ? [.isButton, .isSelected] : .isButton
                     Button {
                         openInspector(on: .episodes)
                     } label: {
@@ -2407,23 +2412,20 @@ public struct CinemaPlayerContainerView: View {
                             .font(.system(size: 12, weight: .semibold))
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
-                            .foregroundStyle(mEpsOpen ? ObsidianPalette.accentGold : ObsidianPalette.textPrimary)
+                            .foregroundStyle(epsLabelColor)
                             .padding(.horizontal, 12)
                             .frame(minHeight: 36)
                             .background(
-                                LiquidGlassCapsuleBackground(cornerRadius: 999, tintOpacity: mEpsOpen ? 0.66 : 0.50)
+                                LiquidGlassCapsuleBackground(cornerRadius: 999, tintOpacity: epsTintOpacity)
                                     .clipShape(Capsule())
                             )
                             .overlay(
-                                Capsule().strokeBorder(
-                                    mEpsOpen ? ObsidianPalette.accentGold.opacity(0.85) : Color.white.opacity(0.18),
-                                    lineWidth: mEpsOpen ? 1.15 : 0.7
-                                )
+                                Capsule().strokeBorder(epsStrokeColor, lineWidth: epsStrokeWidth)
                             )
                             .higTouchTarget(minWidth: 62, minHeight: ObsidianMetrics.minTouchTarget)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityAddTraits(mEpsOpen ? [.isButton, .isSelected] : .isButton)
+                    .accessibilityAddTraits(epsTraits)
                 }
 
                 // On iPhone Landscape fullscreen, top-left already has explicit `⌄ 退出全屏`, so convert bottom-right
@@ -2713,6 +2715,37 @@ public struct CinemaPlayerContainerView: View {
 
     // MARK: - Compact Rounded Liquid-Glass Floating Inspector (324pt Mobile / 344pt Desktop, 100% >= 44pt Targets)
 
+    private func floatingInspectorTabButton(_ tab: PlayerInspectorTab) -> some View {
+        let selected = inspectorTab == tab
+        let fontWeight: Font.Weight = selected ? .bold : .medium
+        let textColor: Color = selected ? ObsidianPalette.textPrimary : ObsidianPalette.textPrimary.opacity(0.76)
+        let fillColor: Color = selected ? Color.white.opacity(0.20) : Color.clear
+        let borderColor: Color = selected ? Color.white.opacity(0.32) : Color.clear
+        let traits: AccessibilityTraits = selected ? [.isButton, .isSelected] : .isButton
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+
+        return Button {
+            inspectorTab = tab
+        } label: {
+            Text(tab.rawValue)
+                .font(.system(size: 12, weight: fontWeight))
+                .foregroundStyle(textColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.80)
+                .padding(.horizontal, 6)
+                .frame(maxWidth: .infinity)
+                .frame(height: 30)
+                .background(fillColor, in: shape)
+                .overlay(shape.strokeBorder(borderColor, lineWidth: 0.75))
+                .padding(.vertical, -7)
+                .frame(minHeight: ObsidianMetrics.minTouchTarget)
+                .contentShape(Rectangle())
+                .padding(.vertical, -4)
+        }
+        .obsidianGlassButton(cornerRadius: 8)
+        .accessibilityAddTraits(traits)
+    }
+
     private var floatingInspectorDrawer: some View {
         LiquidGlassPanel(cornerRadius: 18, padding: 13, tintOpacity: 0.18) {
             VStack(alignment: .leading, spacing: 10) {
@@ -2721,35 +2754,7 @@ public struct CinemaPlayerContainerView: View {
                     // while preserving a full 44pt transparent hit envelope (`[R13-B-P1-04]`)!
                     HStack(spacing: 3) {
                         ForEach(availableTabs) { tab in
-                            let selected = inspectorTab == tab
-                            Button {
-                                inspectorTab = tab
-                            } label: {
-                                Text(tab.rawValue)
-                                    .font(.system(size: 12, weight: selected ? .bold : .medium))
-                                    .foregroundStyle(selected ? ObsidianPalette.textPrimary : ObsidianPalette.textPrimary.opacity(0.76))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.80)
-                                    .padding(.horizontal, 6)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 30)
-                                    .background(
-                                        selected ? Color.white.opacity(0.20) : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(
-                                            selected ? Color.white.opacity(0.32) : Color.clear,
-                                            lineWidth: 0.75
-                                        )
-                                    )
-                                    .padding(.vertical, -7)
-                                    .frame(minHeight: ObsidianMetrics.minTouchTarget)
-                                    .contentShape(Rectangle())
-                                    .padding(.vertical, -4)
-                            }
-                            .obsidianGlassButton(cornerRadius: 8)
-                            .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+                            floatingInspectorTabButton(tab)
                         }
                     }
                     .padding(3)
@@ -2815,6 +2820,125 @@ public struct CinemaPlayerContainerView: View {
         return [.tracks, .qualityAndDiagnostics]
     }
 
+    private func episodesDrawerSeasonChip(item: CinemaCatalogItem, seasonNumber sNum: Int) -> some View {
+        let active = coordinator.selectedDetailSeason == sNum
+        let sTitle = item.seasonDisplayTitle(for: sNum)
+        let fontWeight: Font.Weight = active ? .bold : .medium
+        let fillColor: Color = Color.white.opacity(active ? 0.22 : 0.09)
+        let strokeColor: Color = active ? Color.white.opacity(0.46) : Color.white.opacity(0.12)
+        let strokeWidth: CGFloat = active ? 1.0 : 0.6
+        let traits: AccessibilityTraits = active ? [.isButton, .isSelected] : [.isButton]
+        let shape = Capsule(style: .circular)
+
+        return Button {
+            coordinator.selectSeason(sNum)
+        } label: {
+            Text(sTitle)
+                .font(.system(size: 12, weight: fontWeight))
+                .foregroundStyle(ObsidianPalette.textPrimary)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 34)
+                .background(fillColor, in: shape)
+                .overlay(shape.strokeBorder(strokeColor, lineWidth: strokeWidth))
+                .higTouchTarget(minWidth: 58, minHeight: ObsidianMetrics.minTouchTarget)
+        }
+        .obsidianGlassButton()
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityAddTraits(traits)
+    }
+
+    private func episodesDrawerRow(item: CinemaCatalogItem, episode ep: CinemaEpisodeDescriptor) -> some View {
+        let isCurrent = coordinator.nowPlayingEpisode?.id == ep.id
+        let epCached = coordinator.offlineManager.isDownloaded(
+            serverId: item.serverId,
+            itemId: item.id,
+            episodeId: ep.id,
+            profileId: coordinator.activeProfileID,
+            isKidsMode: coordinator.isKidsModeActive
+        )
+        let codeColor: Color = isCurrent ? ObsidianPalette.accentGold : ObsidianPalette.textSecondary
+        let titleWeight: Font.Weight = isCurrent ? .bold : .medium
+        let rowFill: Color = isCurrent ? Color.white.opacity(0.14) : Color.white.opacity(0.06)
+        let rowStroke: Color = isCurrent ? Color.white.opacity(0.36) : Color.white.opacity(0.06)
+        let rowStrokeWidth: CGFloat = isCurrent ? 1.0 : 0.6
+        let rowShape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+
+        return Button {
+            Task { await coordinator.startPlayback(item: item, episode: ep) }
+        } label: {
+            HStack(spacing: 10) {
+                // 16:9 Mini Still Thumbnail with golden progress bar (`[A-P1-04]`)!
+                ZStack(alignment: .bottomLeading) {
+                    FramaArtworkView(
+                        artworkSource: ep.stillArtwork ?? item.backdropArtwork,
+                        role: .backdrop,
+                        authContext: coordinator.activeAuthContext,
+                        expectedServerID: item.serverId,
+                        fallbackTitle: ep.codeLabel
+                    )
+                    .frame(width: 64, height: 36)
+
+                    if ep.progressFraction > 0.01 && !ep.isPlayed {
+                        GeometryReader { g in
+                            ZStack(alignment: .leading) {
+                                Rectangle().fill(Color.black.opacity(0.75))
+                                Rectangle().fill(ObsidianPalette.accentGold).frame(width: g.size.width * ep.progressFraction)
+                            }
+                        }
+                        .frame(height: 3)
+                        .frame(maxHeight: .infinity, alignment: .bottom)
+                    }
+                }
+                .frame(width: 64, height: 36)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7)
+                )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(ep.codeLabel)
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundStyle(codeColor)
+                        if ep.isPlayed {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(ObsidianPalette.watchedMint)
+                        }
+                        if epCached {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(ObsidianPalette.watchedMint)
+                        }
+                        Spacer(minLength: 2)
+                        if ep.durationSec >= 60 {
+                            Text("\(Int((ep.durationSec / 60).rounded())) 分钟")
+                                .obsidianFont(size: 10.5, maxScale: 1.15)
+                                .monospacedDigit()
+                                .foregroundStyle(ObsidianPalette.textMuted)
+                        }
+                    }
+                    Text(ep.title)
+                        .obsidianFont(size: 12.5, weight: titleWeight, maxScale: 1.18)
+                        .foregroundStyle(ObsidianPalette.textPrimary)
+                        .lineLimit(1)
+                }
+                if isCurrent {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(ObsidianPalette.accentGold)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .frame(minHeight: 48)
+            .background(rowFill, in: rowShape)
+            .overlay(rowShape.strokeBorder(rowStroke, lineWidth: rowStrokeWidth))
+        }
+        .obsidianRowButton(cornerRadius: 11)
+    }
+
     private var episodesDrawerTab: some View {
         VStack(alignment: .leading, spacing: 10) {
             if let item = coordinator.nowPlayingItem {
@@ -2822,28 +2946,7 @@ public struct CinemaPlayerContainerView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(item.sortedSeasonNumbers, id: \.self) { sNum in
-                            let active = coordinator.selectedDetailSeason == sNum
-                            let sTitle = item.seasonDisplayTitle(for: sNum)
-                            Button {
-                                coordinator.selectSeason(sNum)
-                            } label: {
-                                Text(sTitle)
-                                    .font(.system(size: 12, weight: active ? .bold : .medium))
-                                    .foregroundStyle(ObsidianPalette.textPrimary)
-                                    .padding(.horizontal, 12)
-                                    .frame(minHeight: 34)
-                                    .background(Color.white.opacity(active ? 0.22 : 0.09), in: Capsule(style: .circular))
-                                    .overlay(
-                                        Capsule(style: .circular).strokeBorder(
-                                            active ? Color.white.opacity(0.46) : Color.white.opacity(0.12),
-                                            lineWidth: active ? 1.0 : 0.6
-                                        )
-                                    )
-                                    .higTouchTarget(minWidth: 58, minHeight: ObsidianMetrics.minTouchTarget)
-                            }
-                            .obsidianGlassButton()
-                            .fixedSize(horizontal: true, vertical: false)
-                            .accessibilityAddTraits(active ? [.isButton, .isSelected] : [.isButton])
+                            episodesDrawerSeasonChip(item: item, seasonNumber: sNum)
                         }
                     }
                     .padding(.horizontal, 2)
@@ -2882,96 +2985,9 @@ public struct CinemaPlayerContainerView: View {
                     .padding(.vertical, 14)
                 }
                 LazyVStack(alignment: .leading, spacing: 8) {
-                ForEach(eps) { ep in
-                    let isCurrent = coordinator.nowPlayingEpisode?.id == ep.id
-                    let epCached = coordinator.offlineManager.isDownloaded(
-                        serverId: item.serverId,
-                        itemId: item.id,
-                        episodeId: ep.id,
-                        profileId: coordinator.activeProfileID,
-                        isKidsMode: coordinator.isKidsModeActive
-                    )
-                    Button {
-                        Task { await coordinator.startPlayback(item: item, episode: ep) }
-                    } label: {
-                        HStack(spacing: 10) {
-                            // 16:9 Mini Still Thumbnail with golden progress bar (`[A-P1-04]`)!
-                            ZStack(alignment: .bottomLeading) {
-                                FramaArtworkView(
-                                    artworkSource: ep.stillArtwork ?? item.backdropArtwork,
-                                    role: .backdrop,
-                                    authContext: coordinator.activeAuthContext,
-                                    expectedServerID: item.serverId,
-                                    fallbackTitle: ep.codeLabel
-                                )
-                                .frame(width: 64, height: 36)
-
-                                if ep.progressFraction > 0.01 && !ep.isPlayed {
-                                    GeometryReader { g in
-                                        ZStack(alignment: .leading) {
-                                            Rectangle().fill(Color.black.opacity(0.75))
-                                            Rectangle().fill(ObsidianPalette.accentGold).frame(width: g.size.width * ep.progressFraction)
-                                        }
-                                    }
-                                    .frame(height: 3)
-                                    .frame(maxHeight: .infinity, alignment: .bottom)
-                                }
-                            }
-                            .frame(width: 64, height: 36)
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7)
-                            )
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 5) {
-                                    Text(ep.codeLabel)
-                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(isCurrent ? ObsidianPalette.accentGold : ObsidianPalette.textSecondary)
-                                    if ep.isPlayed {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .font(.system(size: 10))
-                                            .foregroundStyle(ObsidianPalette.watchedMint)
-                                    }
-                                    if epCached {
-                                        Image(systemName: "arrow.down.circle.fill")
-                                            .font(.system(size: 10))
-                                            .foregroundStyle(ObsidianPalette.watchedMint)
-                                    }
-                                    Spacer(minLength: 2)
-                                    if ep.durationSec >= 60 {
-                                        Text("\(Int((ep.durationSec / 60).rounded())) 分钟")
-                                            .obsidianFont(size: 10.5, maxScale: 1.15)
-                                            .monospacedDigit()
-                                            .foregroundStyle(ObsidianPalette.textMuted)
-                                    }
-                                }
-                                Text(ep.title)
-                                    .obsidianFont(size: 12.5, weight: isCurrent ? .bold : .medium, maxScale: 1.18)
-                                    .foregroundStyle(ObsidianPalette.textPrimary)
-                                    .lineLimit(1)
-                            }
-                            if isCurrent {
-                                Image(systemName: "waveform")
-                                    .font(.system(size: 11.5, weight: .bold))
-                                    .foregroundStyle(ObsidianPalette.accentGold)
-                            }
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .frame(minHeight: 48)
-                        .background(
-                            isCurrent ? Color.white.opacity(0.14) : Color.white.opacity(0.06),
-                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                .strokeBorder(isCurrent ? Color.white.opacity(0.36) : Color.white.opacity(0.06), lineWidth: isCurrent ? 1.0 : 0.6)
-                        )
+                    ForEach(eps) { ep in
+                        episodesDrawerRow(item: item, episode: ep)
                     }
-                    .obsidianRowButton(cornerRadius: 11)
-                }
                 }
             }
         }

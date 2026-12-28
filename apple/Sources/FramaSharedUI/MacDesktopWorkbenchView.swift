@@ -76,28 +76,7 @@ public struct MacDesktopWorkbenchView: View {
 
             // Drag & Drop Hover Indicator (Hidden in Kids Mode; compact label in Mini Float `[MAC-P2-04, R13-B-P2-03]`)
             if isDropTargeted && !coordinator.isKidsModeActive && !coordinator.isSwitchingProfile {
-                RoundedRectangle(cornerRadius: isEffectiveMiniFloat ? 10 : 16, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.65), style: StrokeStyle(lineWidth: 1.8, dash: [8, 6]))
-                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: isEffectiveMiniFloat ? 10 : 16, style: .continuous))
-                    .overlay(
-                        Label(
-                            isEffectiveMiniFloat
-                                ? "松开挂载字幕 / 播放"
-                                : (coordinator.isPresentingPlayer
-                                    ? "松开以即时挂载 .ass / .srt 外挂字幕或切换播放本地影片"
-                                    : "松开以播放本地影片、挂载字幕或导入 .frama 加密备份包"),
-                            systemImage: "tray.and.arrow.down.fill"
-                        )
-                        .obsidianFont(size: isEffectiveMiniFloat ? 12 : 15, weight: .bold, maxScale: 1.15)
-                        .foregroundStyle(ObsidianPalette.textPrimary)
-                        .lineLimit(1)
-                        .padding(.horizontal, isEffectiveMiniFloat ? 12 : 22)
-                        .padding(.vertical, isEffectiveMiniFloat ? 8 : 12)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(Capsule().strokeBorder(ObsidianPalette.borderGlassHighlight, lineWidth: 0.8))
-                    )
-                    .padding(isEffectiveMiniFloat ? 10 : 18)
-                    .allowsHitTesting(false)
+                macDropTargetOverlay(isEffectiveMiniFloat: isEffectiveMiniFloat)
             }
 
             if let banner = coordinator.toastBanner {
@@ -241,6 +220,337 @@ public struct MacDesktopWorkbenchView: View {
 
     // MARK: - macOS Translucent Vibrancy Sidebar (True 52pt Unified Traffic-Light Title Row Aligned 0pt With Right Toolbar `[B-P1-01]`!)
 
+    private func macDropTargetOverlay(isEffectiveMiniFloat: Bool) -> some View {
+        let cornerRadius: CGFloat = isEffectiveMiniFloat ? 10 : 16
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let title: String
+        if isEffectiveMiniFloat {
+            title = "松开挂载字幕 / 播放"
+        } else if coordinator.isPresentingPlayer {
+            title = "松开以即时挂载 .ass / .srt 外挂字幕或切换播放本地影片"
+        } else {
+            title = "松开以播放本地影片、挂载字幕或导入 .frama 加密备份包"
+        }
+        let fontSize: CGFloat = isEffectiveMiniFloat ? 12 : 15
+        let padH: CGFloat = isEffectiveMiniFloat ? 12 : 22
+        let padV: CGFloat = isEffectiveMiniFloat ? 8 : 12
+        let outerPad: CGFloat = isEffectiveMiniFloat ? 10 : 18
+
+        return shape
+            .strokeBorder(Color.white.opacity(0.65), style: StrokeStyle(lineWidth: 1.8, dash: [8, 6]))
+            .background(Color.white.opacity(0.06), in: shape)
+            .overlay(
+                Label(title, systemImage: "tray.and.arrow.down.fill")
+                    .obsidianFont(size: fontSize, weight: .bold, maxScale: 1.15)
+                    .foregroundStyle(ObsidianPalette.textPrimary)
+                    .lineLimit(1)
+                    .padding(.horizontal, padH)
+                    .padding(.vertical, padV)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(Capsule().strokeBorder(ObsidianPalette.borderGlassHighlight, lineWidth: 0.8))
+            )
+            .padding(outerPad)
+            .allowsHitTesting(false)
+    }
+
+    private func macSidebarNavigationRow(_ sec: FramaNavigationSection) -> some View {
+        let active = coordinator.selectedSection == sec && coordinator.activeDetailItem == nil
+        let iconName = (sec == .favorites && active) ? "heart.fill" : sec.systemImage
+        let iconWeight: Font.Weight = active ? .bold : .medium
+        let iconColor: Color = (sec == .favorites && active)
+            ? ObsidianPalette.favoriteRose
+            : (active ? ObsidianPalette.textPrimary : ObsidianPalette.textSecondary)
+        let textWeight: Font.Weight = active ? .semibold : .regular
+        let textColor: Color = active ? ObsidianPalette.textPrimary : ObsidianPalette.textSecondary
+        let fillColor: Color = active ? Color.white.opacity(0.12) : Color.clear
+        let traits: AccessibilityTraits = active ? [.isButton, .isSelected] : [.isButton]
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+
+        return Button {
+            coordinator.activeDetailItemID = nil
+            coordinator.selectedSection = sec
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: iconName)
+                    .font(.system(size: 13.5, weight: iconWeight))
+                    .foregroundStyle(iconColor)
+                    .frame(width: 20)
+                Text(sec.title)
+                    .font(.system(size: 13.5, weight: textWeight))
+                    .foregroundStyle(textColor)
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .frame(minHeight: 34)
+            .background(fillColor, in: shape)
+            .contentShape(Rectangle())
+        }
+        .obsidianRowButton(cornerRadius: 8)
+        .accessibilityAddTraits(traits)
+    }
+
+    private func macSidebarServerRow(_ srv: CinemaServerDescriptor) -> some View {
+        let isCurrent = coordinator.activeServer?.id == srv.id
+        let indicatorColor: Color = isCurrent ? ObsidianPalette.watchedMint : Color.clear
+        let nameWeight: Font.Weight = isCurrent ? .semibold : .regular
+        let nameColor: Color = isCurrent ? ObsidianPalette.textPrimary : ObsidianPalette.textSecondary
+        let rowFill: Color = isCurrent ? Color.white.opacity(0.10) : Color.clear
+        let rowStroke: Color = isCurrent ? Color.white.opacity(0.14) : Color.clear
+        let traits: AccessibilityTraits = isCurrent ? [.isButton, .isSelected] : [.isButton]
+        let msSuffix = srv.latencyMs.map { " · \($0) ms" } ?? ""
+        let kindName = ObsidianPalette.serverKindDisplayName(srv.serverKind)
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+
+        return Button {
+            Task { await coordinator.switchServer(to: srv.id) }
+        } label: {
+            HStack(spacing: 8) {
+                // Subtle active indicator bar instead of wide "当前" text pill so 12-char server names never truncate (`[B-P2-05]`)!
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(indicatorColor)
+                    .frame(width: 2.5, height: 18)
+                Circle()
+                    .fill(ObsidianPalette.serverDotColor(for: srv.serverKind))
+                    .frame(width: 7.5, height: 7.5)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(srv.name)
+                        .font(.system(size: 12.5, weight: nameWeight))
+                        .foregroundStyle(nameColor)
+                        .lineLimit(1)
+                    Text("\(kindName)\(msSuffix)")
+                        .font(.system(size: 10.5))
+                        .monospacedDigit()
+                        .foregroundStyle(ObsidianPalette.textMuted)
+                }
+                Spacer(minLength: 4)
+                if let ms = srv.latencyMs {
+                    LatencySignalBarsView(latencyMs: ms)
+                } else if !srv.isLiveCoreAccount {
+                    Text("体验库")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(ObsidianPalette.textMuted)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.06), in: Capsule())
+                } else {
+                    LatencySignalBarsView(latencyMs: nil)
+                }
+            }
+            .padding(.leading, 6)
+            .padding(.trailing, 10)
+            .padding(.vertical, 6)
+            .frame(minHeight: 38)
+            .background(rowFill, in: shape)
+            .overlay(shape.strokeBorder(rowStroke, lineWidth: 0.7))
+        }
+        .obsidianRowButton(cornerRadius: 9)
+        .accessibilityLabel("\(srv.name)，\(kindName)\(isCurrent ? "，当前使用" : "")")
+        .accessibilityAddTraits(traits)
+        .contextMenu {
+            Button("线路管理与延迟测速…") {
+                coordinator.openRouteManagement(for: srv.id)
+            }
+            Button("推送该服务器至客厅电视…") {
+                coordinator.openTvPushWizard(for: srv.id)
+            }
+            Divider()
+            Button(role: .destructive) {
+                Task { await coordinator.removeConnectedServer(serverID: srv.id) }
+            } label: {
+                Text("移除该服务器")
+            }
+        }
+    }
+
+    private var macSidebarServersSection: some View {
+        Group {
+            if !coordinator.isKidsModeActive {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("媒体服务器")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(ObsidianPalette.textMuted)
+                            .padding(.leading, 8)
+                        Spacer()
+                        Button {
+                            coordinator.isPresentingAddServer = true
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(ObsidianPalette.textPrimary)
+                                .frame(width: 28, height: 28)
+                                .background(Color.white.opacity(0.08), in: Circle())
+                                .contentShape(Circle())
+                        }
+                        .obsidianGlassButton()
+                        .help("连接新的媒体服务器 (⌘N)")
+                        .accessibilityLabel("连接媒体服务器")
+                    }
+
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(spacing: 4) {
+                            if coordinator.servers.isEmpty {
+                                Button {
+                                    coordinator.isPresentingAddServer = true
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "plus.circle")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(ObsidianPalette.textSecondary)
+                                        Text("添加媒体服务器…")
+                                            .font(.system(size: 12.5, weight: .medium))
+                                            .foregroundStyle(ObsidianPalette.textSecondary)
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                    .frame(minHeight: ObsidianMetrics.minTouchTarget)
+                                    .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                }
+                                .obsidianRowButton(cornerRadius: 9)
+                            }
+                            ForEach(coordinator.servers) { srv in
+                                macSidebarServerRow(srv)
+                            }
+                        }
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("家长保护已锁定媒体源", systemImage: "lock.shield")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(ObsidianPalette.watchedMint)
+                    Text("儿童模式下仅展示当前片库中的合家欢内容，已锁定服务器切换与配置修改。")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(ObsidianPalette.textMuted)
+                        .lineSpacing(2)
+                }
+                .padding(10)
+                .background(ObsidianPalette.bgCard, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+    }
+
+    private var macSidebarSpaceFooter: some View {
+        let isKids = coordinator.isKidsModeActive
+        let spaceIcon = isKids ? "figure.and.child.holdinghands" : "person.crop.circle"
+        let spaceIconColor: Color = isKids ? ObsidianPalette.watchedMint : ObsidianPalette.textSecondary
+        let spaceLabel = isKids ? "儿童模式" : "个人空间"
+        let personalWeight: Font.Weight = !isKids ? .semibold : .regular
+        let personalFill: Color = !isKids ? Color.white.opacity(0.10) : Color.clear
+        let personalTraits: AccessibilityTraits = !isKids ? [.isButton, .isSelected] : [.isButton]
+        let kidsWeight: Font.Weight = isKids ? .semibold : .regular
+        let kidsFill: Color = isKids ? Color.white.opacity(0.10) : Color.clear
+        let kidsTraits: AccessibilityTraits = isKids ? [.isButton, .isSelected] : [.isButton]
+        let pillShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+
+        return HStack(spacing: 8) {
+            Button {
+                isSpaceSwitcherOpen.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: spaceIcon)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(spaceIconColor)
+                    Text(spaceLabel)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(ObsidianPalette.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(ObsidianPalette.textMuted)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 38)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(ObsidianPalette.bgCard, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(ObsidianPalette.borderHairline, lineWidth: 0.7))
+                .higTouchTarget(minHeight: ObsidianMetrics.minTouchTarget)
+            }
+            .obsidianGlassButton(cornerRadius: 9)
+            .help("切换个人空间或儿童模式")
+            .popover(isPresented: $isSpaceSwitcherOpen, arrowEdge: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Button {
+                        isSpaceSwitcherOpen = false
+                        if coordinator.isKidsModeActive {
+                            coordinator.requestExitKidsModeWithParentalGate()
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "person.crop.circle")
+                                .frame(width: 18)
+                            Text("个人空间")
+                                .font(.system(size: 13, weight: personalWeight))
+                            Spacer()
+                            if !isKids {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(ObsidianPalette.watchedMint)
+                            }
+                        }
+                        .foregroundStyle(ObsidianPalette.textPrimary)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: ObsidianMetrics.minTouchTarget)
+                        .background(personalFill, in: pillShape)
+                    }
+                    .obsidianRowButton()
+                    .accessibilityAddTraits(personalTraits)
+
+                    Button {
+                        isSpaceSwitcherOpen = false
+                        if !coordinator.isKidsModeActive {
+                            Task { await coordinator.requestEnterKidsMode() }
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "figure.and.child.holdinghands")
+                                .frame(width: 18)
+                                .foregroundStyle(ObsidianPalette.watchedMint)
+                            Text("儿童模式（合家欢保护）")
+                                .font(.system(size: 13, weight: kidsWeight))
+                            Spacer()
+                            if isKids {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(ObsidianPalette.watchedMint)
+                            }
+                        }
+                        .foregroundStyle(ObsidianPalette.textPrimary)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: ObsidianMetrics.minTouchTarget)
+                        .background(kidsFill, in: pillShape)
+                    }
+                    .obsidianRowButton()
+                    .accessibilityAddTraits(kidsTraits)
+                }
+                .padding(8)
+                .frame(width: 214)
+                .presentationBackground(.ultraThinMaterial)
+            }
+
+            Button {
+                if Bundle.main.bundleURL.pathExtension == "app" {
+                    openSettings()
+                } else {
+                    coordinator.openMacSettingsWindow()
+                }
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(ObsidianPalette.textSecondary)
+                    .frame(width: 38, height: 38)
+                    .background(ObsidianPalette.bgCard, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(ObsidianPalette.borderHairline, lineWidth: 0.7))
+                    .contentShape(Rectangle())
+            }
+            .obsidianGlassButton(cornerRadius: 9)
+            .help("设置 (⌘,)")
+            .accessibilityLabel("设置")
+        }
+    }
+
     private var macSidebar: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Native macOS Sequoia 52pt Top Title Row:
@@ -307,282 +617,21 @@ public struct MacDesktopWorkbenchView: View {
                     .downloads,
                     .search,
                 ]) { sec in
-                    let active = coordinator.selectedSection == sec && coordinator.activeDetailItem == nil
-                    Button {
-                        coordinator.activeDetailItemID = nil
-                        coordinator.selectedSection = sec
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: sec == .favorites && active ? "heart.fill" : sec.systemImage)
-                                .font(.system(size: 13.5, weight: active ? .bold : .medium))
-                                .foregroundStyle(
-                                    sec == .favorites && active
-                                        ? ObsidianPalette.favoriteRose
-                                        : (active ? ObsidianPalette.textPrimary : ObsidianPalette.textSecondary)
-                                )
-                                .frame(width: 20)
-                            Text(sec.title)
-                                .font(.system(size: 13.5, weight: active ? .semibold : .regular))
-                                .foregroundStyle(active ? ObsidianPalette.textPrimary : ObsidianPalette.textSecondary)
-                            Spacer()
-                        }
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 34)
-                        .background(
-                            active ? Color.white.opacity(0.12) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        )
-                        .contentShape(Rectangle())
-                    }
-                    .obsidianRowButton(cornerRadius: 8)
-                    .accessibilityAddTraits(active ? [.isButton, .isSelected] : [.isButton])
+                    macSidebarNavigationRow(sec)
                 }
             }
 
             Divider().overlay(ObsidianPalette.borderHairline)
 
             // Connected Servers List (Locked & Protected when Kids Mode is active!)
-            if !coordinator.isKidsModeActive {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("媒体服务器")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(ObsidianPalette.textMuted)
-                            .padding(.leading, 8)
-                        Spacer()
-                        Button {
-                            coordinator.isPresentingAddServer = true
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(ObsidianPalette.textPrimary)
-                                .frame(width: 28, height: 28)
-                                .background(Color.white.opacity(0.08), in: Circle())
-                                .contentShape(Circle())
-                        }
-                        .obsidianGlassButton()
-                        .help("连接新的媒体服务器 (⌘N)")
-                        .accessibilityLabel("连接媒体服务器")
-                    }
-
-                    ScrollView(.vertical, showsIndicators: false) {
-                        VStack(spacing: 4) {
-                            if coordinator.servers.isEmpty {
-                                Button {
-                                    coordinator.isPresentingAddServer = true
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        Image(systemName: "plus.circle")
-                                            .font(.system(size: 13, weight: .semibold))
-                                            .foregroundStyle(ObsidianPalette.textSecondary)
-                                        Text("添加媒体服务器…")
-                                            .font(.system(size: 12.5, weight: .medium))
-                                            .foregroundStyle(ObsidianPalette.textSecondary)
-                                        Spacer()
-                                    }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 8)
-                                    .frame(minHeight: ObsidianMetrics.minTouchTarget)
-                                    .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                }
-                                .obsidianRowButton(cornerRadius: 9)
-                            }
-                            ForEach(coordinator.servers) { srv in
-                                let isCurrent = coordinator.activeServer?.id == srv.id
-                                Button {
-                                    Task { await coordinator.switchServer(to: srv.id) }
-                                } label: {
-                                    HStack(spacing: 8) {
-                                        // Subtle active indicator bar instead of wide "当前" text pill so 12-char server names never truncate (`[B-P2-05]`)!
-                                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                                            .fill(isCurrent ? ObsidianPalette.watchedMint : Color.clear)
-                                            .frame(width: 2.5, height: 18)
-                                        Circle()
-                                            .fill(ObsidianPalette.serverDotColor(for: srv.serverKind))
-                                            .frame(width: 7.5, height: 7.5)
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(srv.name)
-                                                .font(.system(size: 12.5, weight: isCurrent ? .semibold : .regular))
-                                                .foregroundStyle(isCurrent ? ObsidianPalette.textPrimary : ObsidianPalette.textSecondary)
-                                                .lineLimit(1)
-                                            let msSuffix = srv.latencyMs.map { " · \($0) ms" } ?? ""
-                                            Text("\(ObsidianPalette.serverKindDisplayName(srv.serverKind))\(msSuffix)")
-                                                .font(.system(size: 10.5))
-                                                .monospacedDigit()
-                                                .foregroundStyle(ObsidianPalette.textMuted)
-                                        }
-                                        Spacer(minLength: 4)
-                                        if let ms = srv.latencyMs {
-                                            LatencySignalBarsView(latencyMs: ms)
-                                        } else if !srv.isLiveCoreAccount {
-                                            Text("体验库")
-                                                .font(.system(size: 10, weight: .medium))
-                                                .foregroundStyle(ObsidianPalette.textMuted)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(Color.white.opacity(0.06), in: Capsule())
-                                        } else {
-                                            LatencySignalBarsView(latencyMs: nil)
-                                        }
-                                    }
-                                    .padding(.leading, 6)
-                                    .padding(.trailing, 10)
-                                    .padding(.vertical, 6)
-                                    .frame(minHeight: 38)
-                                    .background(
-                                        isCurrent ? Color.white.opacity(0.10) : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                            .strokeBorder(isCurrent ? Color.white.opacity(0.14) : Color.clear, lineWidth: 0.7)
-                                    )
-                                }
-                                .obsidianRowButton(cornerRadius: 9)
-                                .accessibilityLabel("\(srv.name)，\(ObsidianPalette.serverKindDisplayName(srv.serverKind))\(isCurrent ? "，当前使用" : "")")
-                                .accessibilityAddTraits(isCurrent ? [.isButton, .isSelected] : [.isButton])
-                                .contextMenu {
-                                    Button("线路管理与延迟测速…") {
-                                        coordinator.openRouteManagement(for: srv.id)
-                                    }
-                                    Button("推送该服务器至客厅电视…") {
-                                        coordinator.openTvPushWizard(for: srv.id)
-                                    }
-                                    Divider()
-                                    Button(role: .destructive) {
-                                        Task { await coordinator.removeConnectedServer(serverID: srv.id) }
-                                    } label: {
-                                        Text("移除该服务器")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("家长保护已锁定媒体源", systemImage: "lock.shield")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(ObsidianPalette.watchedMint)
-                    Text("儿童模式下仅展示当前片库中的合家欢内容，已锁定服务器切换与配置修改。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(ObsidianPalette.textMuted)
-                        .lineSpacing(2)
-                }
-                .padding(10)
-                .background(ObsidianPalette.bgCard, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
+            macSidebarServersSection
 
             Spacer(minLength: 8)
 
             Divider().overlay(ObsidianPalette.borderHairline)
 
             // Bottom Space Switcher (Custom SwiftUI Button + Popover so AppKit NSPopUpButton never strips bgCard or leaves gear floating!)
-            HStack(spacing: 8) {
-                Button {
-                    isSpaceSwitcherOpen.toggle()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: coordinator.isKidsModeActive ? "figure.and.child.holdinghands" : "person.crop.circle")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(coordinator.isKidsModeActive ? ObsidianPalette.watchedMint : ObsidianPalette.textSecondary)
-                        Text(coordinator.isKidsModeActive ? "儿童模式" : "个人空间")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(ObsidianPalette.textPrimary)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(ObsidianPalette.textMuted)
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(height: 38)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(ObsidianPalette.bgCard, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(ObsidianPalette.borderHairline, lineWidth: 0.7))
-                    .higTouchTarget(minHeight: ObsidianMetrics.minTouchTarget)
-                }
-                .obsidianGlassButton(cornerRadius: 9)
-                .help("切换个人空间或儿童模式")
-                .popover(isPresented: $isSpaceSwitcherOpen, arrowEdge: .top) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Button {
-                            isSpaceSwitcherOpen = false
-                            if coordinator.isKidsModeActive {
-                                coordinator.requestExitKidsModeWithParentalGate()
-                            }
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "person.crop.circle")
-                                    .frame(width: 18)
-                                Text("个人空间")
-                                    .font(.system(size: 13, weight: !coordinator.isKidsModeActive ? .semibold : .regular))
-                                Spacer()
-                                if !coordinator.isKidsModeActive {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundStyle(ObsidianPalette.watchedMint)
-                                }
-                            }
-                            .foregroundStyle(ObsidianPalette.textPrimary)
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: ObsidianMetrics.minTouchTarget)
-                            .background(!coordinator.isKidsModeActive ? Color.white.opacity(0.10) : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        }
-                        .obsidianRowButton()
-                        .accessibilityAddTraits(!coordinator.isKidsModeActive ? [.isButton, .isSelected] : [.isButton])
-
-                        Button {
-                            isSpaceSwitcherOpen = false
-                            if !coordinator.isKidsModeActive {
-                                Task { await coordinator.requestEnterKidsMode() }
-                            }
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "figure.and.child.holdinghands")
-                                    .frame(width: 18)
-                                    .foregroundStyle(ObsidianPalette.watchedMint)
-                                Text("儿童模式（合家欢保护）")
-                                    .font(.system(size: 13, weight: coordinator.isKidsModeActive ? .semibold : .regular))
-                                Spacer()
-                                if coordinator.isKidsModeActive {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundStyle(ObsidianPalette.watchedMint)
-                                }
-                            }
-                            .foregroundStyle(ObsidianPalette.textPrimary)
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: ObsidianMetrics.minTouchTarget)
-                            .background(coordinator.isKidsModeActive ? Color.white.opacity(0.10) : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        }
-                        .obsidianRowButton()
-                        .accessibilityAddTraits(coordinator.isKidsModeActive ? [.isButton, .isSelected] : [.isButton])
-                    }
-                    .padding(8)
-                    .frame(width: 214)
-                    .presentationBackground(.ultraThinMaterial)
-                }
-
-                Button {
-                    if Bundle.main.bundleURL.pathExtension == "app" {
-                        openSettings()
-                    } else {
-                        coordinator.openMacSettingsWindow()
-                    }
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(ObsidianPalette.textSecondary)
-                        .frame(width: 38, height: 38)
-                        .background(ObsidianPalette.bgCard, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(ObsidianPalette.borderHairline, lineWidth: 0.7))
-                        .contentShape(Rectangle())
-                }
-                .obsidianGlassButton(cornerRadius: 9)
-                .help("设置 (⌘,)")
-                .accessibilityLabel("设置")
-            }
+            macSidebarSpaceFooter
         }
         .padding(.horizontal, 14)
         .padding(.top, 0)

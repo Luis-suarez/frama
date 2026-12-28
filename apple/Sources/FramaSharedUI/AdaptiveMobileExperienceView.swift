@@ -904,35 +904,7 @@ public struct AdaptiveMobileExperienceView: View {
 
                         HStack(spacing: 3) {
                             ForEach(availableTabs) { tab in
-                                let selected = activeTab == tab
-                                let tabLabel = (tab == .synopsis)
-                                    ? (item.sources.count > 1 ? "简介与片源" : "简介")
-                                    : tab.rawValue
-                                Button {
-                                    portraitCompanionTab = tab
-                                } label: {
-                                    Text(tabLabel)
-                                        .obsidianFont(size: 12.5, weight: selected ? .bold : .medium, maxScale: 1.25)
-                                        .foregroundStyle(selected ? ObsidianPalette.textPrimary : ObsidianPalette.textSecondary)
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.80)
-                                        .frame(maxWidth: .infinity)
-                                        .frame(minHeight: 34)
-                                        .background(
-                                            selected ? Color.white.opacity(0.18) : Color.clear,
-                                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        )
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                .strokeBorder(
-                                                    selected ? Color.white.opacity(0.28) : Color.clear,
-                                                    lineWidth: 0.7
-                                                )
-                                        )
-                                        .higTouchTarget(minWidth: 68, minHeight: ObsidianMetrics.minTouchTarget)
-                                }
-                                .obsidianGlassButton(cornerRadius: 8)
-                                .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+                                portraitCompanionTabButton(tab: tab, item: item, selected: activeTab == tab)
                             }
                         }
                         .padding(3.5)
@@ -964,29 +936,181 @@ public struct AdaptiveMobileExperienceView: View {
             .background(ObsidianPalette.bgDeep)
     }
 
+    private func portraitCompanionTabButton(
+        tab: PortraitCompanionTab,
+        item: CinemaCatalogItem,
+        selected: Bool
+    ) -> some View {
+        let tabLabel: String = (tab == .synopsis)
+            ? (item.sources.count > 1 ? "简介与片源" : "简介")
+            : tab.rawValue
+        let fontWeight: Font.Weight = selected ? .bold : .medium
+        let textColor: Color = selected ? ObsidianPalette.textPrimary : ObsidianPalette.textSecondary
+        let fillColor: Color = selected ? Color.white.opacity(0.18) : Color.clear
+        let borderColor: Color = selected ? Color.white.opacity(0.28) : Color.clear
+        let traits: AccessibilityTraits = selected ? [.isButton, .isSelected] : .isButton
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+
+        return Button {
+            portraitCompanionTab = tab
+        } label: {
+            Text(tabLabel)
+                .obsidianFont(size: 12.5, weight: fontWeight, maxScale: 1.25)
+                .foregroundStyle(textColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.80)
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: 34)
+                .background(fillColor, in: shape)
+                .overlay(shape.strokeBorder(borderColor, lineWidth: 0.7))
+                .higTouchTarget(minWidth: 68, minHeight: ObsidianMetrics.minTouchTarget)
+        }
+        .obsidianGlassButton(cornerRadius: 8)
+        .accessibilityAddTraits(traits)
+    }
+
+    private func portraitSeasonChipButton(item: CinemaCatalogItem, seasonNumber sNum: Int) -> some View {
+        let active = coordinator.selectedDetailSeason == sNum
+        let fontWeight: Font.Weight = active ? .bold : .medium
+        let textColor: Color = active ? ObsidianPalette.textPrimary : ObsidianPalette.textSecondary
+        let fillColor: Color = active ? Color.white.opacity(0.16) : ObsidianPalette.bgElevated
+        let strokeColor: Color = active ? Color.white.opacity(0.38) : ObsidianPalette.borderHairline
+        let strokeWidth: CGFloat = active ? 0.9 : 0.7
+        let traits: AccessibilityTraits = active ? [.isButton, .isSelected] : [.isButton]
+        let shape = Capsule(style: .circular)
+
+        return Button {
+            coordinator.selectSeason(sNum)
+        } label: {
+            Text(item.seasonDisplayTitle(for: sNum))
+                .font(.system(size: 12.5, weight: fontWeight))
+                .foregroundStyle(textColor)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 36)
+                .background(fillColor, in: shape)
+                .overlay(shape.strokeBorder(strokeColor, lineWidth: strokeWidth))
+                .higTouchTarget(minWidth: 58, minHeight: ObsidianMetrics.minTouchTarget)
+        }
+        .obsidianGlassButton()
+        .accessibilityAddTraits(traits)
+    }
+
+    private func portraitEpisodeRow(item: CinemaCatalogItem, episode ep: CinemaEpisodeDescriptor) -> some View {
+        let current = coordinator.nowPlayingEpisode?.id == ep.id
+        let epCached = coordinator.offlineManager.isDownloaded(
+            serverId: item.serverId,
+            itemId: item.id,
+            episodeId: ep.id,
+            profileId: coordinator.activeProfileID,
+            isKidsMode: coordinator.isKidsModeActive
+        )
+        let rowFill: Color = current ? Color.white.opacity(0.14) : ObsidianPalette.bgElevated
+        let rowStroke: Color = current ? Color.white.opacity(0.36) : ObsidianPalette.borderHairline
+        let rowStrokeWidth: CGFloat = current ? 0.9 : 0.7
+        let codeColor: Color = current ? ObsidianPalette.accentGold : ObsidianPalette.textSecondary
+        let titleWeight: Font.Weight = current ? .bold : .medium
+        let dlIcon = epCached ? "arrow.down.circle.fill" : "arrow.down.circle"
+        let dlColor: Color = epCached ? ObsidianPalette.watchedMint : ObsidianPalette.textSecondary
+        let rowShape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+
+        return HStack(spacing: 8) {
+            Button {
+                Task { await coordinator.startPlayback(item: item, episode: ep) }
+            } label: {
+                HStack(spacing: 10) {
+                    ZStack(alignment: .bottomLeading) {
+                        FramaArtworkView(
+                            artworkSource: ep.stillArtwork ?? item.backdropArtwork,
+                            role: .backdrop,
+                            authContext: coordinator.activeAuthContext,
+                            expectedServerID: item.serverId,
+                            fallbackTitle: ep.codeLabel
+                        )
+                        .frame(width: 84, height: 48)
+
+                        if ep.progressFraction > 0.01 && !ep.isPlayed {
+                            LinearGradient(
+                                colors: [Color.clear, Color.black.opacity(0.68)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .frame(height: 14)
+                            .frame(maxHeight: .infinity, alignment: .bottom)
+
+                            GeometryReader { g in
+                                ZStack(alignment: .leading) {
+                                    Rectangle().fill(Color.black.opacity(0.75))
+                                    Rectangle().fill(ObsidianPalette.accentGold).frame(width: g.size.width * ep.progressFraction)
+                                }
+                            }
+                            .frame(height: 3.5)
+                            .frame(maxHeight: .infinity, alignment: .bottom)
+                        }
+                    }
+                    .frame(width: 84, height: 48)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7)
+                    )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(ep.codeLabel)
+                                .obsidianFont(size: 11.5, weight: .bold, design: .monospaced, maxScale: 1.15)
+                                .foregroundStyle(codeColor)
+                            if ep.isPlayed {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(ObsidianPalette.watchedMint)
+                            }
+                            if ep.durationSec >= 60 {
+                                Text("· \(Int((ep.durationSec / 60).rounded())) 分钟")
+                                    .obsidianFont(size: 11, maxScale: 1.15)
+                                    .monospacedDigit()
+                                    .foregroundStyle(ObsidianPalette.textMuted)
+                            }
+                        }
+                        Text(ep.title)
+                            .obsidianFont(size: 13.5, weight: titleWeight, maxScale: 1.2)
+                            .foregroundStyle(ObsidianPalette.textPrimary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if current {
+                        Image(systemName: "waveform")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(ObsidianPalette.accentGold)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                coordinator.downloadToOfflineCache(item: item, episode: ep)
+            } label: {
+                Image(systemName: dlIcon)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(dlColor)
+                    .frame(width: ObsidianMetrics.minTouchTarget, height: ObsidianMetrics.minTouchTarget)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(epCached ? "\(ep.codeLabel) 已缓存" : "缓存 \(ep.codeLabel)")
+        }
+        .padding(.leading, 8)
+        .padding(.trailing, 4)
+        .padding(.vertical, 6)
+        .background(rowFill, in: rowShape)
+        .overlay(rowShape.strokeBorder(rowStroke, lineWidth: rowStrokeWidth))
+    }
+
     private func portraitEpisodesCompanion(item: CinemaCatalogItem) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(item.sortedSeasonNumbers, id: \.self) { sNum in
-                        let active = coordinator.selectedDetailSeason == sNum
-                        Button {
-                            coordinator.selectSeason(sNum)
-                        } label: {
-                            Text(item.seasonDisplayTitle(for: sNum))
-                                .font(.system(size: 12.5, weight: active ? .bold : .medium))
-                                .foregroundStyle(active ? ObsidianPalette.textPrimary : ObsidianPalette.textSecondary)
-                                .padding(.horizontal, 12)
-                                .frame(minHeight: 36)
-                                .background(active ? Color.white.opacity(0.16) : ObsidianPalette.bgElevated, in: Capsule(style: .circular))
-                                .overlay(
-                                    Capsule(style: .circular)
-                                        .strokeBorder(active ? Color.white.opacity(0.38) : ObsidianPalette.borderHairline, lineWidth: active ? 0.9 : 0.7)
-                                )
-                                .higTouchTarget(minWidth: 58, minHeight: ObsidianMetrics.minTouchTarget)
-                        }
-                        .obsidianGlassButton()
-                        .accessibilityAddTraits(active ? [.isButton, .isSelected] : [.isButton])
+                        portraitSeasonChipButton(item: item, seasonNumber: sNum)
                     }
                 }
             }
@@ -1024,112 +1148,9 @@ public struct AdaptiveMobileExperienceView: View {
                 .padding(.vertical, 14)
             }
             LazyVStack(alignment: .leading, spacing: 8) {
-            ForEach(eps) { ep in
-                let current = coordinator.nowPlayingEpisode?.id == ep.id
-                let epCached = coordinator.offlineManager.isDownloaded(
-                    serverId: item.serverId,
-                    itemId: item.id,
-                    episodeId: ep.id,
-                    profileId: coordinator.activeProfileID,
-                    isKidsMode: coordinator.isKidsModeActive
-                )
-                HStack(spacing: 8) {
-                    Button {
-                        Task { await coordinator.startPlayback(item: item, episode: ep) }
-                    } label: {
-                        HStack(spacing: 10) {
-                            ZStack(alignment: .bottomLeading) {
-                                FramaArtworkView(
-                                    artworkSource: ep.stillArtwork ?? item.backdropArtwork,
-                                    role: .backdrop,
-                                    authContext: coordinator.activeAuthContext,
-                                    expectedServerID: item.serverId,
-                                    fallbackTitle: ep.codeLabel
-                                )
-                                .frame(width: 84, height: 48)
-
-                                if ep.progressFraction > 0.01 && !ep.isPlayed {
-                                    LinearGradient(
-                                        colors: [Color.clear, Color.black.opacity(0.68)],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    )
-                                    .frame(height: 14)
-                                    .frame(maxHeight: .infinity, alignment: .bottom)
-
-                                    GeometryReader { g in
-                                        ZStack(alignment: .leading) {
-                                            Rectangle().fill(Color.black.opacity(0.75))
-                                            Rectangle().fill(ObsidianPalette.accentGold).frame(width: g.size.width * ep.progressFraction)
-                                        }
-                                    }
-                                    .frame(height: 3.5)
-                                    .frame(maxHeight: .infinity, alignment: .bottom)
-                                }
-                            }
-                            .frame(width: 84, height: 48)
-                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7)
-                            )
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 5) {
-                                    Text(ep.codeLabel)
-                                        .obsidianFont(size: 11.5, weight: .bold, design: .monospaced, maxScale: 1.15)
-                                        .foregroundStyle(current ? ObsidianPalette.accentGold : ObsidianPalette.textSecondary)
-                                    if ep.isPlayed {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .font(.system(size: 10.5))
-                                            .foregroundStyle(ObsidianPalette.watchedMint)
-                                    }
-                                    if ep.durationSec >= 60 {
-                                        Text("· \(Int((ep.durationSec / 60).rounded())) 分钟")
-                                            .obsidianFont(size: 11, maxScale: 1.15)
-                                            .monospacedDigit()
-                                            .foregroundStyle(ObsidianPalette.textMuted)
-                                    }
-                                }
-                                Text(ep.title)
-                                    .obsidianFont(size: 13.5, weight: current ? .bold : .medium, maxScale: 1.2)
-                                    .foregroundStyle(ObsidianPalette.textPrimary)
-                                    .lineLimit(1)
-                            }
-                            Spacer(minLength: 4)
-                            if current {
-                                Image(systemName: "waveform")
-                                    .font(.system(size: 12, weight: .bold))
-                                    .foregroundStyle(ObsidianPalette.accentGold)
-                            }
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        coordinator.downloadToOfflineCache(item: item, episode: ep)
-                    } label: {
-                        Image(systemName: epCached ? "arrow.down.circle.fill" : "arrow.down.circle")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(epCached ? ObsidianPalette.watchedMint : ObsidianPalette.textSecondary)
-                            .frame(width: ObsidianMetrics.minTouchTarget, height: ObsidianMetrics.minTouchTarget)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(epCached ? "\(ep.codeLabel) 已缓存" : "缓存 \(ep.codeLabel)")
+                ForEach(eps) { ep in
+                    portraitEpisodeRow(item: item, episode: ep)
                 }
-                .padding(.leading, 8)
-                .padding(.trailing, 4)
-                .padding(.vertical, 6)
-                .background(
-                    current ? Color.white.opacity(0.14) : ObsidianPalette.bgElevated,
-                    in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(current ? Color.white.opacity(0.36) : ObsidianPalette.borderHairline, lineWidth: current ? 0.9 : 0.7)
-                )
-            }
             }
         }
     }
@@ -2390,6 +2411,10 @@ public struct AdaptiveMobileExperienceView: View {
 
                                 // Keep visual Search reachable in BOTH Personal & Kids collapsed modes (`[R11-A-P2-05, R13-A-P2-03]`)!
                                 let searchActive = coordinator.selectedSection == .search
+                                let searchFillColor: Color = searchActive ? Color.white.opacity(0.24) : Color.black.opacity(0.40)
+                                let searchBorderColor: Color = searchActive ? Color.white.opacity(0.38) : ObsidianPalette.borderGlassHighlight
+                                let searchBorderWidth: CGFloat = searchActive ? 0.95 : 0.7
+                                let searchTraits: AccessibilityTraits = searchActive ? [.isButton, .isSelected] : .isButton
                                 Button {
                                     coordinator.requestFocusSearchField()
                                 } label: {
@@ -2400,14 +2425,14 @@ public struct AdaptiveMobileExperienceView: View {
                                         .background(
                                             Circle()
                                                 .fill(.ultraThinMaterial)
-                                                .overlay(Circle().fill(searchActive ? Color.white.opacity(0.24) : Color.black.opacity(0.40)))
+                                                .overlay(Circle().fill(searchFillColor))
                                         )
-                                        .overlay(Circle().strokeBorder(searchActive ? Color.white.opacity(0.38) : ObsidianPalette.borderGlassHighlight, lineWidth: searchActive ? 0.95 : 0.7))
+                                        .overlay(Circle().strokeBorder(searchBorderColor, lineWidth: searchBorderWidth))
                                         .higTouchTarget()
                                 }
                                 .obsidianGlassButton()
                                 .accessibilityLabel("搜索影片")
-                                .accessibilityAddTraits(searchActive ? [.isButton, .isSelected] : .isButton)
+                                .accessibilityAddTraits(searchTraits)
                             }
                         }
                     }
