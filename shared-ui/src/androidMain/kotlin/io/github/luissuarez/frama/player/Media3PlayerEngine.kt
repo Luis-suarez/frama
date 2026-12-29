@@ -1171,8 +1171,10 @@ class Media3PlayerEngine(
 
     private fun applyAssVerticalLiftInternal(container: FrameLayout, liftFraction: Float) {
         val h = container.height
-        container.translationY = if (liftFraction > 0.005f && h > 0) {
-            -(h * liftFraction * 0.42f)
+        // When controls are hidden (lift <= 0.06f), keep native ASS coordinates untouched;
+        // when bottom controls are visible, lift cleanly above the bottom action dock.
+        container.translationY = if (liftFraction > 0.06f && h > 0) {
+            -(h * liftFraction * 0.72f)
         } else {
             0f
         }

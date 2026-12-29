@@ -251,13 +251,14 @@ class MobileEndToEndInstrumentedTest {
         val holder = requireNotNull(composeRule.activity.inspectStateHolderForTest())
         val engine = requireNotNull(composeRule.activity.inspectPlayerEngineForTest())
 
-        // 1. Home screen + >=48dp touch target audit on bottom navigation tabs
+        // 1. Home screen + >=48dp touch target audit on bottom navigation tabs (wait for transient toast to dismiss)
         composeRule.onNodeWithTag("screen_home").assertIsDisplayed()
+        waitUntil(6_000L) { holder.uiState.value.toastMessage == null }
         assertMinTouchTarget48dp("nav_tab_home")
         assertMinTouchTarget48dp("nav_tab_library")
         assertMinTouchTarget48dp("nav_tab_search")
         assertMinTouchTarget48dp("nav_tab_settings")
-        captureStage("phone_01_home", settleMs = 3_000L)
+        captureStage("phone_01_home", settleMs = 1_200L)
 
         // 2. Library tab + filter
         composeRule.onNodeWithTag("nav_tab_library").performClick()

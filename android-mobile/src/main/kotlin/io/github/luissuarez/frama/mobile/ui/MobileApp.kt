@@ -30,6 +30,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.windowsizeclass.WindowHeightSizeClass
 import androidx.compose.material3.windowsizeclass.WindowSizeClass
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
@@ -67,7 +68,8 @@ fun FramaMobileApp(
     val updateInstallState by stateHolder.appUpdater.state.collectAsState()
     val config = LocalConfiguration.current
 
-    val isTablet = windowSizeClass.widthSizeClass == WindowWidthSizeClass.Expanded
+    val isTablet = windowSizeClass.widthSizeClass == WindowWidthSizeClass.Expanded &&
+        windowSizeClass.heightSizeClass != WindowHeightSizeClass.Compact
     val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
     val isPlayerRoute = uiState.route is MobileRoute.Player
     val profileOfflineList = allOffline.values

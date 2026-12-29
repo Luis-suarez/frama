@@ -26,6 +26,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
+import androidx.compose.material3.windowsizeclass.WindowHeightSizeClass
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.LaunchedEffect
@@ -275,7 +276,8 @@ class MobileMainActivity : ComponentActivity() {
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     }
                     if (uiState.route is MobileRoute.Player) {
-                        val isTabletExpanded = windowSizeClass.widthSizeClass == WindowWidthSizeClass.Expanded
+                        val isTabletExpanded = windowSizeClass.widthSizeClass == WindowWidthSizeClass.Expanded &&
+                            windowSizeClass.heightSizeClass != WindowHeightSizeClass.Compact
                         val isLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
                         setImmersiveSystemBars(isTabletExpanded || isLand)
                     } else {

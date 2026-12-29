@@ -215,9 +215,13 @@ fun MobilePlayerScreen(
         }
     }
 
-    // Dynamic subtitle vertical lift when bottom controls are visible
+    // Dynamic subtitle vertical lift when bottom controls are visible (both portrait 16:9 & full cinema)
     LaunchedEffect(controlsVisible, activeSideSheet, isFullCinemaStage) {
-        val lift = if (controlsVisible && activeSideSheet == null && isFullCinemaStage) 0.16f else 0.05f
+        val lift = when {
+            controlsVisible && activeSideSheet == null && isFullCinemaStage -> 0.22f
+            controlsVisible && activeSideSheet == null && !isFullCinemaStage -> 0.36f
+            else -> 0.05f
+        }
         stateHolder.playerEngine.setSubtitleOverlayLift(lift)
     }
 
