@@ -601,11 +601,27 @@ pub(crate) fn top_level_apk_matches_flavor(raw_apk_url: &str, preferred_abi: &st
         .trim()
         .to_ascii_lowercase()
         .starts_with("mobile:");
-    let lower = raw_apk_url.to_ascii_lowercase();
+    let basename = Url::parse(raw_apk_url)
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut s| s.next_back().map(str::to_string))
+        })
+        .unwrap_or_else(|| {
+            raw_apk_url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(raw_apk_url)
+                .rsplit('/')
+                .next()
+                .unwrap_or(raw_apk_url)
+                .to_string()
+        })
+        .to_ascii_lowercase();
     if prefers_mobile {
-        lower.contains("mobile")
+        basename.contains("mobile")
     } else {
-        !lower.contains("mobile")
+        !basename.contains("mobile")
     }
 }
 
@@ -628,11 +644,11 @@ mod tests {
             "mobile:arm64-v8a"
         ));
         assert!(!top_level_apk_matches_flavor(
-            "https://example.invalid/frama-tv-v1.0.0-arm64-v8a.apk",
+            "https://mobile-mirror.example.invalid/releases/frama-tv-v1.0.0-arm64-v8a.apk",
             "mobile:arm64-v8a"
         ));
         assert!(top_level_apk_matches_flavor(
-            "https://example.invalid/frama-tv-v1.0.0-arm64-v8a.apk",
+            "https://mobile-mirror.example.invalid/releases/frama-tv-v1.0.0-arm64-v8a.apk",
             "arm64-v8a"
         ));
         assert!(!top_level_apk_matches_flavor(

@@ -209,7 +209,10 @@ class LocalSubtitleStore(context: Context) {
             }
             val tmp = File(subDir, "index.json.tmp")
             tmp.writeText(arr.toString(), Charsets.UTF_8)
-            tmp.renameTo(indexFile)
+            if (!tmp.renameTo(indexFile)) {
+                tmp.copyTo(indexFile, overwrite = true)
+                tmp.delete()
+            }
         }
     }
 

@@ -6,6 +6,7 @@ import io.github.luissuarez.frama.domain.ServerKind
 import io.github.luissuarez.frama.domain.offlineIsolationKey
 import io.github.luissuarez.frama.mobile.platform.LanServerDiscoveryManager
 import io.github.luissuarez.frama.mobile.platform.LocalSubtitleStore
+import io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager
 import io.github.luissuarez.frama.mobile.ui.MobileTokens
 import io.github.luissuarez.frama.mobile.ui.ParentalGateAction
 import io.github.luissuarez.frama.mobile.ui.ParentalGateState
@@ -124,5 +125,15 @@ class MobileUnitTests {
         assertEquals("01:31:48", formatMobileTimeMs(5_508_000L))
         assertEquals("2 小时 28 分", formatDurationBadge(8_880_000L))
         assertEquals("52 分钟", formatDurationBadge(3_120_000L))
+    }
+
+    @Test
+    fun parseContentRangeStartValidatesHttp206ResumeOffsets() {
+        assertEquals(1024L, MobileOfflineDownloadManager.parseContentRangeStart("bytes 1024-2047/4096"))
+        assertEquals(0L, MobileOfflineDownloadManager.parseContentRangeStart("bytes 0-99/100"))
+        assertEquals(512L, MobileOfflineDownloadManager.parseContentRangeStart("BYTES 512-1023/*"))
+        assertNull(MobileOfflineDownloadManager.parseContentRangeStart("bytes */4096"))
+        assertNull(MobileOfflineDownloadManager.parseContentRangeStart("invalid-header"))
+        assertNull(MobileOfflineDownloadManager.parseContentRangeStart(null))
     }
 }

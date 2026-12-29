@@ -142,6 +142,18 @@ class AndroidAppUpdaterTest {
         )
         assertNotNull(mobileOverTv)
 
+        // Mobile app receiving legacy APK without flavor metadata MUST be rejected (prevents legacy TV overwrite).
+        val legacyOverMobile = verifyApkArchiveIdentity(
+            archivePackageName = "io.github.luissuarez.frama",
+            expectedPackageName = "io.github.luissuarez.frama",
+            archiveSigning = ApkSigningSet(currentSigners = setOf(certA)),
+            installedSigning = ApkSigningSet(currentSigners = setOf(certA)),
+            archiveFlavor = null,
+            installedFlavor = "mobile",
+        )
+        assertNotNull(legacyOverMobile)
+        assertTrue(legacyOverMobile.contains("形态不匹配"))
+
         // Same flavor passes cleanly.
         assertNull(
             verifyApkArchiveIdentity(
@@ -165,6 +177,8 @@ class AndroidAppUpdaterTest {
 
             val okMovie = java.io.File(offlineDir, "clip.mkv").apply { writeText("ok") }
             val okSub = java.io.File(subDir, "sub.ass").apply { writeText("ok") }
+            val indexJson = java.io.File(offlineDir, "index.json").apply { writeText("{}") }
+            val tempPart = java.io.File(subDir, "index.json.tmp").apply { writeText("{}") }
             val secretDb = java.io.File(dbDir, "emby.db").apply { writeText("secret") }
             val escapeTraversal = java.io.File(offlineDir, "../databases/emby.db")
 
@@ -180,6 +194,20 @@ class AndroidAppUpdaterTest {
                 io.github.luissuarez.frama.player.isAllowedWhitelistedLocalFilePath(
                     scheme = "file",
                     rawPath = okSub.absolutePath,
+                    allowedRoots = allowedRoots,
+                ),
+            )
+            kotlin.test.assertFalse(
+                io.github.luissuarez.frama.player.isAllowedWhitelistedLocalFilePath(
+                    scheme = "file",
+                    rawPath = indexJson.absolutePath,
+                    allowedRoots = allowedRoots,
+                ),
+            )
+            kotlin.test.assertFalse(
+                io.github.luissuarez.frama.player.isAllowedWhitelistedLocalFilePath(
+                    scheme = "file",
+                    rawPath = tempPart.absolutePath,
                     allowedRoots = allowedRoots,
                 ),
             )

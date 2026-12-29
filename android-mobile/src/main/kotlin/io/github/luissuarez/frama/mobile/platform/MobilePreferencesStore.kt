@@ -32,7 +32,9 @@ class MobilePreferencesStore(context: Context) {
     val settings: StateFlow<MobileUserSettings> = _settings.asStateFlow()
 
     private fun loadSettings(): MobileUserSettings = MobileUserSettings(
-        cellularQuality = CellularQualityTier.fromStorageKey(prefs.getString(KEY_CELLULAR_QUALITY, null)),
+        cellularQuality = CellularQualityTier.fromStorageKey(
+            prefs.getString(KEY_CELLULAR_QUALITY, CellularQualityTier.P1080_8M.storageKey),
+        ),
         wifiOnlyDownload = prefs.getBoolean(KEY_WIFI_ONLY_DOWNLOAD, true),
         autoPipOnBackground = prefs.getBoolean(KEY_AUTO_PIP, true),
         preferChineseSubtitle = prefs.getBoolean(KEY_PREFER_ZH_SUB, true),

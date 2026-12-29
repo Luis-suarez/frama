@@ -1,5 +1,6 @@
 package io.github.luissuarez.frama.mobile
 
+import android.Manifest
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
@@ -9,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.Icon
@@ -21,6 +23,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -45,13 +48,9 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.util.UnstableApi
 import io.github.luissuarez.frama.data.RustEmbyRepository
-import io.github.luissuarez.frama.domain.DeviceMetadata
 import io.github.luissuarez.frama.domain.redactSensitiveText
 import io.github.luissuarez.frama.mobile.platform.LanServerDiscoveryManager
-import io.github.luissuarez.frama.mobile.platform.LocalSubtitleStore
-import io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager
 import io.github.luissuarez.frama.mobile.platform.MobilePlaybackServiceBridge
-import io.github.luissuarez.frama.mobile.platform.MobilePreferencesStore
 import io.github.luissuarez.frama.mobile.ui.FramaBrandLogoMark
 import io.github.luissuarez.frama.mobile.ui.FramaMobileApp
 import io.github.luissuarez.frama.mobile.ui.MobileAppStateHolder
@@ -71,9 +70,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.UUID
 
 @OptIn(UnstableApi::class)
 class MobileMainActivity : ComponentActivity() {
@@ -91,6 +88,33 @@ class MobileMainActivity : ComponentActivity() {
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val appIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (!granted) {
+            stateHolder?.showToast("未开启通知权限，后台听剧与锁屏播控将无法显示通知栏控制条")
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            runCatching { notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+        }
+    }
+
+    private fun resetWindowBrightnessToSystem() {
+        val lp = window.attributes
+        if (lp.screenBrightness != WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE) {
+            lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            window.attributes = lp
+        }
+    }
 
     private val pipActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -163,8 +187,9 @@ class MobileMainActivity : ComponentActivity() {
             isMobileDevice = true,
         ).also { appUpdater = it }
 
-        val prefsStore = MobilePreferencesStore(applicationContext)
-        val localSubStore = LocalSubtitleStore(applicationContext)
+        val app = application as FramaMobileApplication
+        val prefsStore = app.prefsStore
+        val localSubStore = app.localSubtitleStore
         val discovery = LanServerDiscoveryManager(applicationContext, appScope).also { lanDiscovery = it }
 
         setContent {
@@ -176,23 +201,11 @@ class MobileMainActivity : ComponentActivity() {
             LaunchedEffect(bootstrapAttempt) {
                 bootstrapError = null
                 runCatching {
-                    val deviceId = withContext(Dispatchers.IO) { getOrCreateDeviceId() }
-                    val repo = withContext(Dispatchers.IO) {
-                        RustEmbyRepository(
-                            dataDir = filesDir.absolutePath,
-                            device = DeviceMetadata(
-                                clientName = "Frama",
-                                deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
-                                deviceId = deviceId,
-                                appVersion = BuildConfig.VERSION_NAME,
-                            ),
-                            followSystemProxy = true,
-                        )
-                    }
+                    val (repo, offlineManager) = app.getOrCreateCoreServices()
                     repository = repo
                     networkMonitor?.stop()
                     AndroidNetworkMonitor(applicationContext) {
-                        appIoScope.launch {
+                        app.applicationIoScope.launch {
                             runCatching { repo.flushOfflinePlaybackEvents() }
                         }
                         appScope.launch {
@@ -205,14 +218,8 @@ class MobileMainActivity : ComponentActivity() {
                     val controller = PlaybackSessionController(
                         repository = repo,
                         engine = engine,
-                        appScope = appIoScope,
+                        appScope = app.applicationIoScope,
                     ).also { sessionController = it }
-                    val offlineManager = MobileOfflineDownloadManager(
-                        context = applicationContext,
-                        repository = repo,
-                        prefsStore = prefsStore,
-                        scope = appIoScope,
-                    )
                     MobileAppStateHolder(
                         appContext = applicationContext,
                         repository = repo,
@@ -225,7 +232,7 @@ class MobileMainActivity : ComponentActivity() {
                         appVersion = BuildConfig.VERSION_NAME,
                         scope = appScope,
                         onActiveServerChanged = {
-                            appIoScope.launch {
+                            app.applicationIoScope.launch {
                                 val auth = runCatching { repo.getActiveServerAuthContext() }.getOrNull()
                                 FramaImageLoader.updateActiveAuthContext(auth)
                                 if (auth != null) {
@@ -234,11 +241,15 @@ class MobileMainActivity : ComponentActivity() {
                             }
                         },
                         onPlaybackExitSync = {
-                            // Synchronously disable auto-PiP before exitPlayer() finishes so leaving
-                            // the app right after closing the player NEVER drags Detail/Home into PiP.
+                            // Synchronously disable auto-PiP and restore system screen brightness
+                            // before exitPlayer() finishes so Home/Detail never inherit player overrides.
                             updatePipParams(forceDisable = true)
+                            resetWindowBrightnessToSystem()
                             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                             setImmersiveSystemBars(false)
+                        },
+                        onRequestNotificationPermission = {
+                            requestNotificationPermissionIfNeeded()
                         },
                     ).also { holder ->
                         stateHolder = holder
@@ -392,10 +403,12 @@ class MobileMainActivity : ComponentActivity() {
         playerEngine?.release()
         playerEngine = null
         sessionController = null
+        resetWindowBrightnessToSystem()
         stateHolder = null
         appScope.cancel()
         appIoScope.cancel()
-        repository?.close()
+        // Repository & offline download manager remain alive in FramaMobileApplication so background
+        // offline downloads continue uninterrupted across Activity recreation / dismissal.
         repository = null
         super.onDestroy()
     }
@@ -455,15 +468,6 @@ class MobileMainActivity : ComponentActivity() {
         } else {
             controller.show(WindowInsetsCompat.Type.systemBars())
         }
-    }
-
-    private fun getOrCreateDeviceId(): String {
-        val prefs = getSharedPreferences("frama_device", Context.MODE_PRIVATE)
-        val existing = prefs.getString("device_id", null)
-        if (!existing.isNullOrBlank()) return existing
-        val created = UUID.randomUUID().toString()
-        prefs.edit().putString("device_id", created).apply()
-        return created
     }
 
     companion object {

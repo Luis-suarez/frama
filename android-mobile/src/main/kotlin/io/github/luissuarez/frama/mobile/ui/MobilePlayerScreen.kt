@@ -3,6 +3,7 @@ package io.github.luissuarez.frama.mobile.ui
 import android.app.Activity
 import android.content.Context
 import android.media.AudioManager
+import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -58,6 +59,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,7 +74,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -215,11 +219,24 @@ fun MobilePlayerScreen(
         }
     }
 
+    // Restore window brightness override when leaving player so system auto-brightness resumes cleanly
+    DisposableEffect(activity) {
+        onDispose {
+            activity?.window?.let { win ->
+                val lp = win.attributes
+                if (lp.screenBrightness >= 0f) {
+                    lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                    win.attributes = lp
+                }
+            }
+        }
+    }
+
     // Dynamic subtitle vertical lift when bottom controls are visible (both portrait 16:9 & full cinema)
     LaunchedEffect(controlsVisible, activeSideSheet, isFullCinemaStage) {
         val lift = when {
             controlsVisible && activeSideSheet == null && isFullCinemaStage -> 0.24f
-            controlsVisible && activeSideSheet == null && !isFullCinemaStage -> 0.42f
+            controlsVisible && activeSideSheet == null && !isFullCinemaStage -> 0.50f
             else -> 0.05f
         }
         stateHolder.playerEngine.setSubtitleOverlayLift(lift)
@@ -227,6 +244,9 @@ fun MobilePlayerScreen(
 
     val plan = uiState.activePlan
     val effectiveDurationMs = progress.durationMs.takeIf { it > 0L } ?: plan?.durationMs ?: 0L
+    val latestDurationMs by rememberUpdatedState(effectiveDurationMs)
+    val latestPlayWhenReady by rememberUpdatedState(playerState.playWhenReady)
+    val latestPlaybackSpeed by rememberUpdatedState(playerState.playbackSpeed)
     val skipCue = computeSkipCueState(
         positionMs = progress.positionMs,
         durationMs = effectiveDurationMs,
@@ -268,10 +288,10 @@ fun MobilePlayerScreen(
     }
 
     fun seekByDelta(deltaMs: Long) {
-        val dur = effectiveDurationMs.coerceAtLeast(1L)
+        val dur = latestDurationMs.coerceAtLeast(1L)
         val target = (stateHolder.playerEngine.currentPositionMs() + deltaMs).coerceIn(0L, dur)
         stateHolder.playerEngine.seekTo(target)
-        stateHolder.sessionController.reportSeeked(target, isPaused = !playerState.playWhenReady)
+        stateHolder.sessionController.reportSeeked(target, isPaused = !latestPlayWhenReady)
         doubleTapSide = if (deltaMs < 0) -1 else 1
         doubleTapSeq += 1
     }
@@ -311,6 +331,18 @@ fun MobilePlayerScreen(
                 .onSizeChanged { stageSize = it }
                 .testTag("player_video_stage"),
         ) {
+            // Background video + gesture + chrome container (hidden from TalkBack while side floating card is open)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (activeSideSheet != null) {
+                            Modifier.clearAndSetSemantics { hideFromAccessibility() }
+                        } else {
+                            Modifier
+                        },
+                    ),
+            ) {
             Media3VideoViewport(
                 engine = stateHolder.playerEngine,
                 keepScreenOn = keepScreenOn,
@@ -392,7 +424,7 @@ fun MobilePlayerScreen(
                                         offset.x < w * 0.35f -> seekByDelta(-10_000L)
                                         offset.x > w * 0.65f -> seekByDelta(10_000L)
                                         else -> {
-                                            if (playerState.playWhenReady) {
+                                            if (latestPlayWhenReady) {
                                                 stateHolder.playerEngine.pause()
                                                 stateHolder.sessionController.reportPaused(true)
                                             } else {
@@ -412,7 +444,7 @@ fun MobilePlayerScreen(
                                     val holdJob = gestureScope.launch {
                                         delay(380L)
                                         if (!holdFast2x && !activeGestureDragging && !uiState.screenLocked) {
-                                            speedBeforeHold = playerState.playbackSpeed
+                                            speedBeforeHold = latestPlaybackSpeed
                                             holdFast2x = true
                                             engaged2x = true
                                             stateHolder.playerEngine.setSpeed(2.0f)
@@ -437,11 +469,10 @@ fun MobilePlayerScreen(
                             leftEdgeGuardPx,
                             rightEdgeGuardPx,
                             bottomEdgeGuardPx,
-                            effectiveDurationMs,
                         ) {
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)
-                                if (uiState.screenLocked || activeSideSheet != null || stageSize.width <= 0 || stageSize.height <= 0) {
+                                if (uiState.screenLocked || activeSideSheet != null || holdFast2x || stageSize.width <= 0 || stageSize.height <= 0) {
                                     return@awaitEachGesture
                                 }
                                 val startX = down.position.x
@@ -469,19 +500,20 @@ fun MobilePlayerScreen(
                                                 stateHolder.playerEngine.seekTo(commitMs)
                                                 stateHolder.sessionController.reportSeeked(
                                                     commitMs,
-                                                    isPaused = !playerState.playWhenReady,
+                                                    isPaused = !latestPlayWhenReady,
                                                 )
                                             }
+                                            break
+                                        }
+                                        // Once long-press 2.0x engages, yield pointer exclusively to 2.0x hold
+                                        // so subtle finger jitter never cancels 2.0x or triggers brightness/seek.
+                                        if (axis == PlayerDragAxis.NONE && holdFast2x) {
                                             break
                                         }
                                         val dx = change.position.x - startX
                                         val dy = change.position.y - startY
                                         if (axis == PlayerDragAxis.NONE) {
                                             if (kotlin.math.abs(dx) > touchSlop || kotlin.math.abs(dy) > touchSlop) {
-                                                if (holdFast2x) {
-                                                    holdFast2x = false
-                                                    stateHolder.playerEngine.setSpeed(speedBeforeHold)
-                                                }
                                                 activeGestureDragging = true
                                                 axis = if (kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.15f) {
                                                     baseSeekPosMs = stateHolder.playerEngine.currentPositionMs().coerceAtLeast(0L)
@@ -497,10 +529,11 @@ fun MobilePlayerScreen(
                                         when (axis) {
                                             PlayerDragAxis.HORIZONTAL_SEEK -> {
                                                 change.consume()
-                                                if (effectiveDurationMs > 0L) {
-                                                    val spanMs = (effectiveDurationMs / 2L).coerceIn(45_000L, 180_000L)
+                                                val durMs = latestDurationMs
+                                                if (durMs > 0L) {
+                                                    val spanMs = (durMs / 2L).coerceIn(45_000L, 180_000L)
                                                     val deltaMs = ((dx / stageSize.width.toFloat()) * spanMs).toLong()
-                                                    val targetMs = (baseSeekPosMs + deltaMs).coerceIn(0L, effectiveDurationMs)
+                                                    val targetMs = (baseSeekPosMs + deltaMs).coerceIn(0L, durMs)
                                                     pendingSeekMs = targetMs
                                                     gestureSeekPreviewMs = targetMs
                                                     gestureSeekDeltaMs = targetMs - baseSeekPosMs
@@ -575,6 +608,7 @@ fun MobilePlayerScreen(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .padding(top = 18.dp)
+                        .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
                         .clip(RoundedCornerShape(999.dp))
                         .background(Color(0xEB101016))
                         .border(1.dp, Color(0xA6F5C542), RoundedCornerShape(999.dp))
@@ -582,7 +616,7 @@ fun MobilePlayerScreen(
                             holdFast2x = false
                             stateHolder.playerEngine.setSpeed(speedBeforeHold)
                         }
-                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -780,7 +814,14 @@ fun MobilePlayerScreen(
                                 onClick = {
                                     val route = uiState.route as? MobileRoute.Player
                                     if (route != null) {
-                                        stateHolder.playItem(route.itemId, route.mediaSourceId)
+                                        val offlineRec = route.offlineRecordKey?.let {
+                                            stateHolder.offlineManager.records.value[it]
+                                        }
+                                        if (offlineRec != null) {
+                                            stateHolder.playOfflineRecord(offlineRec)
+                                        } else {
+                                            stateHolder.playItem(route.itemId, route.mediaSourceId)
+                                        }
                                     }
                                 },
                                 modifier = Modifier.weight(1f),
@@ -797,7 +838,7 @@ fun MobilePlayerScreen(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
-                        .height(if (isFullCinemaStage) 96.dp else 70.dp)
+                        .height(if (isTablet) 136.dp else if (isFullCinemaStage) 96.dp else 70.dp)
                         .background(
                             Brush.verticalGradient(
                                 0.0f to Color(0x7A050508), // 0.48 alpha
@@ -807,15 +848,17 @@ fun MobilePlayerScreen(
                         ),
                 )
 
-                // Top bar
+                // Top bar (on 16:10 tablets, inset top bar cleanly inside the 16:9 frame below the top letterbox seam)
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
                         .then(if (isFullCinemaStage) Modifier.displayCutoutPadding().statusBarsPadding() else Modifier)
                         .padding(
-                            horizontal = if (isTablet) 26.dp else 14.dp,
-                            vertical = if (isTablet) 14.dp else if (isFullCinemaStage) 10.dp else 6.dp,
+                            start = if (isTablet) 26.dp else 14.dp,
+                            end = if (isTablet) 26.dp else 14.dp,
+                            top = if (isTablet) 44.dp else if (isFullCinemaStage) 10.dp else 6.dp,
+                            bottom = if (isTablet) 10.dp else if (isFullCinemaStage) 10.dp else 6.dp,
                         ),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -930,7 +973,7 @@ fun MobilePlayerScreen(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(if (isTablet) 142.dp else if (isFullCinemaStage) 128.dp else 96.dp)
+                        .height(if (isTablet) 172.dp else if (isFullCinemaStage) 128.dp else 96.dp)
                         .background(
                             Brush.verticalGradient(
                                 0.0f to Color.Transparent,
@@ -940,7 +983,7 @@ fun MobilePlayerScreen(
                         ),
                 )
 
-                // Bottom progress & control dock
+                // Bottom progress & control dock (on 16:10 tablets, inset cleanly above bottom letterbox seam)
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -950,7 +993,7 @@ fun MobilePlayerScreen(
                         .padding(
                             start = if (isTablet) 26.dp else 14.dp,
                             end = if (isTablet) 26.dp else 14.dp,
-                            bottom = if (isTablet) 18.dp else if (isFullCinemaStage) 10.dp else 4.dp,
+                            bottom = if (isTablet) 42.dp else if (isFullCinemaStage) 10.dp else 4.dp,
                         ),
                 ) {
                     var scrubbing by remember { mutableStateOf(false) }
@@ -1082,11 +1125,18 @@ fun MobilePlayerScreen(
                                     testTagName = "btn_player_tracks",
                                 )
                                 PlayerDockButton(
-                                    icon = MobileIcon.INFO,
-                                    label = "诊断",
-                                    contentDesc = "实时解码诊断",
-                                    onClick = { stateHolder.openSheet(MobileSheet.PLAYER_DIAGNOSTICS) },
-                                    testTagName = "btn_player_diag",
+                                    icon = MobileIcon.ASPECT,
+                                    label = uiState.aspectMode.label,
+                                    contentDesc = "切换画面比例，当前${uiState.aspectMode.label}",
+                                    highlighted = uiState.aspectMode != VideoAspectMode.FIT,
+                                    onClick = {
+                                        val entries = VideoAspectMode.entries
+                                        val next = entries[(entries.indexOf(uiState.aspectMode) + 1) % entries.size]
+                                        stateHolder.setAspectMode(next)
+                                        stateHolder.showToast("画面比例：${next.label}")
+                                        bumpControls()
+                                    },
+                                    testTagName = "btn_player_aspect",
                                 )
                                 if (!isTablet && isLandscape) {
                                     PlayerDockButton(
@@ -1098,18 +1148,8 @@ fun MobilePlayerScreen(
                                     )
                                 }
                             } else {
-                                PlayerDockButton(
-                                    icon = MobileIcon.SPEED,
-                                    label = "${String.format(Locale.US, "%.2gx", playerState.playbackSpeed)}",
-                                    contentDesc = "倍速",
-                                    onClick = { stateHolder.openSheet(MobileSheet.PLAYER_SPEED_SLEEP) },
-                                )
-                                PlayerDockButton(
-                                    icon = MobileIcon.SUBTITLE,
-                                    label = "轨·字",
-                                    contentDesc = "音轨与字幕",
-                                    onClick = { stateHolder.openSheet(MobileSheet.PLAYER_TRACKS) },
-                                )
+                                // Portrait compact dock keeps only essential Play/Pause + Seek + Fullscreen;
+                                // audio/subtitle/speed live in the spacious companion panel right below.
                                 PlayerDockButton(
                                     icon = MobileIcon.FULLSCREEN,
                                     label = null,
@@ -1122,6 +1162,7 @@ fun MobilePlayerScreen(
                     }
                 }
             }
+            } // end background video + chrome container
 
             // Landscape / Tablet Right Floating Glass Card (`300dp` width, `10dp` air gap, `18dp` radius, <=0.18 backdrop)
             // Uses a SIBLING scrim layer so clickable scrim never merges card descendants or TalkBack semantics.
@@ -1194,7 +1235,14 @@ fun MobilePlayerScreen(
                     onPickLocalSubtitle = { subtitlePickerLauncher.launch(arrayOf("*/*")) },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f),
+                        .weight(1f)
+                        .then(
+                            if (activeSideSheet != null) {
+                                Modifier.clearAndSetSemantics { hideFromAccessibility() }
+                            } else {
+                                Modifier
+                            },
+                        ),
                 )
             }
         }
@@ -1766,9 +1814,9 @@ private fun PlayerSideFloatingCard(
                 MobileSheet.PLAYER_TRACKS -> {
                     when (trackTab) {
                         TrackSideTab.AUDIO -> {
-                            Text("音轨（FFmpeg + 硬件直通）", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextMuted)
+                            Text("音频轨道", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextMuted)
                             if (tracks.audioTracks.isEmpty()) {
-                                Text("等待音轨元数据…", fontSize = 12.sp, color = MobileTokens.TextMuted)
+                                Text("等待音轨信息…", fontSize = 12.sp, color = MobileTokens.TextMuted)
                             } else {
                                 tracks.audioTracks.forEach { t ->
                                     SideOptionTile(
@@ -1803,7 +1851,7 @@ private fun PlayerSideFloatingCard(
                             val subDisabled = tracks.subtitleTracks.none { it.isSelected }
                             SideOptionTile(
                                 title = "关闭字幕",
-                                subtitle = "不渲染任何文本或图形字幕",
+                                subtitle = "不显示字幕",
                                 selected = subDisabled,
                                 onClick = {
                                     stateHolder.playerEngine.selectSubtitleTrack(null)
@@ -1814,7 +1862,7 @@ private fun PlayerSideFloatingCard(
                                 SideOptionTile(
                                     title = t.label,
                                     subtitle = listOfNotNull(
-                                        if (t.isAssSubtitle) "ASS 特效 (libass)" else t.codec,
+                                        if (t.isAssSubtitle) "ASS 特效字幕" else t.codec,
                                         t.language,
                                     ).joinToString(" · "),
                                     selected = t.isSelected,
@@ -1825,6 +1873,51 @@ private fun PlayerSideFloatingCard(
                                 )
                             }
 
+                            if (uiState.playerLocalSubtitles.isNotEmpty()) {
+                                Text("已导入本地字幕", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextMuted)
+                                uiState.playerLocalSubtitles.forEach { att ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                                            .clip(RoundedCornerShape(11.dp))
+                                            .background(Color(0x0DFFFFFF))
+                                            .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(11.dp))
+                                            .padding(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = att.label,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = MobileTokens.TextPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = att.format.uppercase(Locale.ROOT),
+                                                fontSize = 10.5.sp,
+                                                color = MobileTokens.TextMuted,
+                                            )
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .size(48.dp)
+                                                .clip(CircleShape)
+                                                .clickable {
+                                                    stateHolder.removeLocalSubtitleForActivePlayback(att.id)
+                                                }
+                                                .semantics { contentDescription = "移除本地字幕 ${att.label}" },
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            MobileVectorIcon(MobileIcon.TRASH, MobileTokens.Error, size = 16.dp)
+                                        }
+                                    }
+                                }
+                            }
+
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1833,6 +1926,8 @@ private fun PlayerSideFloatingCard(
                                     text = "导入本地字幕",
                                     icon = MobileIcon.FOLDER_OPEN,
                                     onClick = onPickLocalSubtitle,
+                                    horizontalPadding = 8.dp,
+                                    iconSpacing = 5.dp,
                                     modifier = Modifier.weight(1f),
                                 )
                                 if (uiState.capabilities.supportsRemoteSubtitleSearch && uiState.playingOfflineRecord == null) {
@@ -1840,6 +1935,8 @@ private fun PlayerSideFloatingCard(
                                         text = if (uiState.remoteSubtitleSearching) "搜索中…" else "在线搜字幕",
                                         icon = MobileIcon.SEARCH,
                                         onClick = { stateHolder.searchRemoteSubtitles() },
+                                        horizontalPadding = 8.dp,
+                                        iconSpacing = 5.dp,
                                         modifier = Modifier.weight(1f),
                                     )
                                 }
@@ -1882,13 +1979,13 @@ private fun PlayerSideFloatingCard(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                Text("libass ASS 特效渲染", fontSize = 12.5.sp, color = MobileTokens.TextPrimary)
+                                Text("特效字幕原生渲染", fontSize = 12.5.sp, color = MobileTokens.TextPrimary)
                                 MobileToggleSwitch(
                                     checked = playerState.assLibassEnabled,
                                     onCheckedChange = { enabled ->
                                         stateHolder.updateCorePreferences { it.copy(enableAssLibass = enabled) }
                                     },
-                                    label = "libass 特效字幕开关",
+                                    label = "特效字幕原生渲染开关",
                                 )
                             }
                             Text("标准字幕外观与字号", fontSize = 11.sp, color = MobileTokens.TextMuted)
@@ -1927,7 +2024,7 @@ private fun PlayerSideFloatingCard(
                 }
 
                 MobileSheet.PLAYER_SPEED_SLEEP -> {
-                    Text("播放倍速（0.5x ~ 3.0x Sonic 不变调）", fontSize = 11.sp, color = MobileTokens.TextMuted)
+                    Text("播放倍速（0.5x ~ 3.0x）", fontSize = 11.sp, color = MobileTokens.TextMuted)
                     val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 2.5f, 3.0f)
                     speeds.chunked(4).forEach { row ->
                         Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
@@ -1969,6 +2066,15 @@ private fun PlayerSideFloatingCard(
                             )
                         }
                     }
+
+                    MobileTonalButton(
+                        text = "查看解码与缓冲详情",
+                        icon = MobileIcon.INFO,
+                        onClick = { stateHolder.openSheet(MobileSheet.PLAYER_DIAGNOSTICS) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("btn_player_diag"),
+                    )
                 }
 
                 MobileSheet.PLAYER_DIAGNOSTICS -> {
@@ -1990,7 +2096,7 @@ private fun PlayerSideFloatingCard(
                             .padding(10.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        DiagLine("播放模式", if (uiState.audioOnlyMode) "仅音频省电模式" else "原生硬解 + ASS 特效字幕")
+                        DiagLine("播放模式", if (uiState.audioOnlyMode) "仅音频省电模式" else "硬件直解 + 特效字幕")
                         DiagLine("视频分辨率", playerState.videoResolution ?: "探测中")
                         DiagLine("视频解码器", playerState.activeVideoDecoder ?: "探测中")
                         DiagLine("音频解码器", playerState.activeAudioDecoder ?: "探测中")
@@ -1999,9 +2105,10 @@ private fun PlayerSideFloatingCard(
                     }
                     Text("缓冲策略预设", fontSize = 11.sp, color = MobileTokens.TextMuted)
                     BufferPreset.entries.forEach { preset ->
+                        val (presetTitle, presetDesc) = mobileBufferPresetLabels(preset)
                         SideOptionTile(
-                            title = preset.label.substringBefore("（"),
-                            subtitle = preset.label,
+                            title = presetTitle,
+                            subtitle = presetDesc,
                             selected = playerState.bufferPreset == preset,
                             onClick = {
                                 stateHolder.updateCorePreferences { it.copy(defaultBufferPreset = preset) }
@@ -2246,4 +2353,10 @@ private fun DiagLine(key: String, value: String) {
             overflow = TextOverflow.Ellipsis,
         )
     }
+}
+
+private fun mobileBufferPresetLabels(preset: BufferPreset): Pair<String, String> = when (preset) {
+    BufferPreset.FAST_START -> "极速起播" to "0.75 秒快速出画 · 省流秒开"
+    BufferPreset.STANDARD_LOW_RAM -> "标准均衡（推荐）" to "兼顾流畅缓冲与低内存占用"
+    BufferPreset.HIGH_BITRATE -> "4K 高码率防抖" to "大缓冲池 · 弱网与高码率原盘推荐"
 }

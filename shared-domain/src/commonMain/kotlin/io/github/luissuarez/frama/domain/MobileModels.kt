@@ -47,9 +47,9 @@ enum class CellularQualityTier(
 
     companion object {
         fun fromStorageKey(raw: String?): CellularQualityTier = when (raw?.trim()?.lowercase()) {
-            P1080_8M.storageKey -> P1080_8M
+            ORIGINAL.storageKey -> ORIGINAL
             P720_3M.storageKey -> P720_3M
-            else -> ORIGINAL
+            else -> P1080_8M // Safe 5G data-saver default on fresh install
         }
     }
 }

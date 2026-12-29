@@ -551,7 +551,7 @@ private fun HomeHeroStage(
                     Row(
                         modifier = Modifier
                             .height(36.dp)
-                            .widthIn(max = if (isTablet) 240.dp else 172.dp)
+                            .widthIn(max = if (isTablet) 240.dp else 196.dp)
                             .clip(RoundedCornerShape(999.dp))
                             .background(Color(0xD10E0E14))
                             .border(1.dp, MobileTokens.Hairline, RoundedCornerShape(999.dp))
@@ -660,7 +660,10 @@ private fun HomeHeroStage(
                             val selected = idx == pagerState.currentPage
                             Box(
                                 modifier = Modifier
-                                    .defaultMinSize(minWidth = 28.dp, minHeight = MobileTokens.MinTouchTarget)
+                                    .defaultMinSize(
+                                        minWidth = MobileTokens.MinTouchTarget,
+                                        minHeight = MobileTokens.MinTouchTarget,
+                                    )
                                     .clickable {
                                         pagerScope.launch { pagerState.animateScrollToPage(idx) }
                                     }

@@ -94,6 +94,8 @@ jobs:
             unzip -l "$APK" | grep "lib/arm64-v8a/libass.so"
             unzip -l "$APK" | grep "lib/armeabi-v7a/libjnidispatch.so"
             unzip -l "$APK" | grep "lib/arm64-v8a/libjnidispatch.so"
+            unzip -l "$APK" | grep "assets/licenses/LICENSE"
+            unzip -l "$APK" | grep "assets/licenses/THIRD_PARTY_NOTICES.md"
             ls -lh "$APK"
           done
 

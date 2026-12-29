@@ -1716,6 +1716,7 @@ private fun PushToTvSheetLayout(
                 }
 
                 FeedbackBanner(feedback)
+                Spacer(Modifier.height(24.dp))
             }
             if (scrollState.canScrollForward) {
                 Box(

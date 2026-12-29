@@ -525,6 +525,10 @@ internal fun verifyApkArchiveIdentity(
     }
     val cleanArchiveFlavor = archiveFlavor?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
     val cleanInstalledFlavor = installedFlavor?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+    if (cleanInstalledFlavor == "mobile" && cleanArchiveFlavor != "mobile") {
+        val targetDesc = cleanArchiveFlavor ?: "未声明形态（可能为 TV 旧版包）"
+        return "安装包设备形态不匹配（当前为 mobile，目标包为 $targetDesc），已阻止跨端覆盖安装"
+    }
     if (cleanArchiveFlavor != null && cleanInstalledFlavor != null && cleanArchiveFlavor != cleanInstalledFlavor) {
         return "安装包设备形态不匹配（当前为 $cleanInstalledFlavor，目标包为 $cleanArchiveFlavor），已阻止跨端覆盖安装"
     }

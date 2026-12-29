@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -45,7 +46,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -78,6 +81,7 @@ fun FramaMobileApp(
 
     val showBottomNav = !isTablet && !isPlayerRoute && uiState.route is MobileRoute.Tab
     val showNavRail = isTablet && !isPlayerRoute
+    val modalBlocking = uiState.parentalGate != null || (uiState.activeSheet != null && !isPlayerRoute)
 
     FramaMobileTheme {
         Box(
@@ -85,53 +89,65 @@ fun FramaMobileApp(
                 .fillMaxSize()
                 .background(MobileTokens.Bg),
         ) {
-            if (showNavRail) {
-                Row(modifier = Modifier.fillMaxSize()) {
-                    TabletNavigationRail(
-                        uiState = uiState,
-                        onSelectTab = stateHolder::selectTab,
-                        onOpenServerSwitcher = { stateHolder.openSheet(MobileSheet.SERVER_SWITCHER) },
-                        onToggleKidsMode = {
-                            if (uiState.kidsModeActive) {
-                                stateHolder.requestProtectedAction(ParentalGateAction.EXIT_KIDS_MODE)
-                            } else {
-                                stateHolder.switchKidsMode(true)
-                            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (modalBlocking) {
+                            Modifier.clearAndSetSemantics { hideFromAccessibility() }
+                        } else {
+                            Modifier
                         },
-                    )
-                    Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                        MobileRouteContent(
+                    ),
+            ) {
+                if (showNavRail) {
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        TabletNavigationRail(
                             uiState = uiState,
-                            allOffline = allOffline,
-                            offlineCount = profileOfflineList.size,
-                            isTablet = true,
-                            isLandscape = isLandscape,
-                            stateHolder = stateHolder,
-                            onRequestToggleFullscreen = onRequestToggleFullscreen,
-                            onRequestEnterPip = onRequestEnterPip,
-                        )
-                    }
-                }
-            } else {
-                Column(modifier = Modifier.fillMaxSize()) {
-                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        MobileRouteContent(
-                            uiState = uiState,
-                            allOffline = allOffline,
-                            offlineCount = profileOfflineList.size,
-                            isTablet = isTablet,
-                            isLandscape = isLandscape,
-                            stateHolder = stateHolder,
-                            onRequestToggleFullscreen = onRequestToggleFullscreen,
-                            onRequestEnterPip = onRequestEnterPip,
-                        )
-                    }
-                    if (showBottomNav) {
-                        PhoneBottomNavigationBar(
-                            currentTab = (uiState.route as? MobileRoute.Tab)?.tab ?: MobileTopTab.HOME,
-                            hasUpdateDot = uiState.updateInfo?.hasUpdate == true,
                             onSelectTab = stateHolder::selectTab,
+                            onOpenServerSwitcher = { stateHolder.openSheet(MobileSheet.SERVER_SWITCHER) },
+                            onToggleKidsMode = {
+                                if (uiState.kidsModeActive) {
+                                    stateHolder.requestProtectedAction(ParentalGateAction.EXIT_KIDS_MODE)
+                                } else {
+                                    stateHolder.switchKidsMode(true)
+                                }
+                            },
                         )
+                        Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                            MobileRouteContent(
+                                uiState = uiState,
+                                allOffline = allOffline,
+                                offlineCount = profileOfflineList.size,
+                                isTablet = true,
+                                isLandscape = isLandscape,
+                                stateHolder = stateHolder,
+                                onRequestToggleFullscreen = onRequestToggleFullscreen,
+                                onRequestEnterPip = onRequestEnterPip,
+                            )
+                        }
+                    }
+                } else {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                            MobileRouteContent(
+                                uiState = uiState,
+                                allOffline = allOffline,
+                                offlineCount = profileOfflineList.size,
+                                isTablet = isTablet,
+                                isLandscape = isLandscape,
+                                stateHolder = stateHolder,
+                                onRequestToggleFullscreen = onRequestToggleFullscreen,
+                                onRequestEnterPip = onRequestEnterPip,
+                            )
+                        }
+                        if (showBottomNav) {
+                            PhoneBottomNavigationBar(
+                                currentTab = (uiState.route as? MobileRoute.Tab)?.tab ?: MobileTopTab.HOME,
+                                hasUpdateDot = uiState.updateInfo?.hasUpdate == true,
+                                onSelectTab = stateHolder::selectTab,
+                            )
+                        }
                     }
                 }
             }
@@ -154,22 +170,39 @@ fun FramaMobileApp(
                 )
             }
 
-            // Floating cinema toast anchored below top safe area (never covers bottom section titles)
+            // Floating cinema toast: top-anchored only in player / phone landscape; bottom-anchored above nav bar
+            // in portrait phone & tablet so it NEVER obscures top banners (such as Kids Mode bar).
             uiState.toastMessage?.let { msg ->
-                Box(
-                    modifier = Modifier
+                val topToast = isPlayerRoute || (isLandscape && !isTablet)
+                val toastModifier = if (topToast) {
+                    Modifier
                         .align(Alignment.TopCenter)
                         .statusBarsPadding()
-                        .padding(top = if (isPlayerRoute) 68.dp else 58.dp, start = 20.dp, end = 20.dp)
+                        .padding(top = 64.dp, start = 20.dp, end = 20.dp)
+                } else {
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(bottom = if (showBottomNav) 84.dp else 26.dp, start = 20.dp, end = 20.dp)
+                }
+                Row(
+                    modifier = toastModifier
                         .clip(RoundedCornerShape(999.dp))
-                        .background(if (uiState.toastIsError) Color(0xF02A1014) else Color(0xF015151E))
+                        .background(if (uiState.toastIsError) Color(0xF52A1014) else Color(0xF515151E))
                         .border(
                             1.dp,
                             if (uiState.toastIsError) MobileTokens.Error.copy(alpha = 0.65f) else MobileTokens.Hairline,
                             RoundedCornerShape(999.dp),
                         )
                         .clickable { stateHolder.dismissToast() }
-                        .padding(horizontal = 16.dp, vertical = 9.dp),
+                        .padding(
+                            start = 16.dp,
+                            end = if (uiState.toastActionLabel != null) 8.dp else 16.dp,
+                            top = if (uiState.toastActionLabel != null) 4.dp else 9.dp,
+                            bottom = if (uiState.toastActionLabel != null) 4.dp else 9.dp,
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
                         text = msg,
@@ -178,7 +211,28 @@ fun FramaMobileApp(
                         color = if (uiState.toastIsError) Color(0xFFFFB4B4) else MobileTokens.TextPrimary,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
+                    uiState.toastActionLabel?.takeIf { it.isNotBlank() }?.let { actionLabel ->
+                        Box(
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 40.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color(0x26F5C542))
+                                .clickable { stateHolder.invokeToastAction() }
+                                .testTag("btn_toast_action")
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = actionLabel,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MobileTokens.AccentGold,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -195,7 +249,8 @@ private fun ParentalGateDialog(
     val title = when (gate.action) {
         ParentalGateAction.EXIT_KIDS_MODE -> "家长验证 · 退出儿童空间"
         ParentalGateAction.OPEN_SETTINGS -> "家长验证 · 进入应用设置"
-        ParentalGateAction.OPEN_ADD_SERVER -> "家长验证 · 管理服务器"
+        ParentalGateAction.OPEN_ADD_SERVER -> "家长验证 · 添加服务器"
+        ParentalGateAction.MANAGE_SERVERS -> "家长验证 · 管理服务器"
     }
     Box(
         modifier = Modifier

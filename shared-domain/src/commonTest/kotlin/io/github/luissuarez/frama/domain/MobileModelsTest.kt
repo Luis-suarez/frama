@@ -141,4 +141,14 @@ class MobileModelsTest {
         assertEquals("Opus", io.github.luissuarez.frama.player.formatFriendlyAudioCodec("opus", "audio/opus"))
         assertEquals("FLAC", io.github.luissuarez.frama.player.formatFriendlyAudioCodec("flac", "audio/flac"))
     }
+
+    @Test
+    fun cellularQualityDefaultsTo1080p8MbpsProtection() {
+        assertEquals(CellularQualityTier.P1080_8M, CellularQualityTier.fromStorageKey(null))
+        assertEquals(CellularQualityTier.P1080_8M, CellularQualityTier.fromStorageKey(""))
+        assertEquals(CellularQualityTier.P1080_8M, CellularQualityTier.fromStorageKey("unknown"))
+        assertEquals(CellularQualityTier.ORIGINAL, CellularQualityTier.fromStorageKey("original"))
+        assertEquals(CellularQualityTier.P720_3M, CellularQualityTier.fromStorageKey("720p"))
+        assertEquals(8_000_000L, CellularQualityTier.P1080_8M.maxBitrateBps)
+    }
 }

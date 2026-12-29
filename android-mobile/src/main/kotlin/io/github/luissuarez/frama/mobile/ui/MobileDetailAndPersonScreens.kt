@@ -148,14 +148,20 @@ fun MobileDetailScreen(
     }
     val primaryPlayTargetId = primaryEpisode?.id ?: detail.id
 
-    // Exact offline isolation key matching: never mark an entire series "已缓存" when only another episode is cached.
+    // Exact offline isolation key matching: normalize Episode details to (seriesId, episodeId)
+    // and never mark an entire series "已缓存" when only another episode is cached.
     val profileId = uiState.activeProfile.id
     val serverId = uiState.activeServer?.id.orEmpty()
+    val isEpisodeDetail = detail.itemType.equals("Episode", ignoreCase = true) && !detail.seriesId.isNullOrBlank()
     val exactOfflineKey = offlineIsolationKey(
         profileId = profileId,
         serverId = serverId,
-        itemId = detail.id,
-        episodeId = if (detail.itemType.equals("Series", ignoreCase = true)) primaryEpisode?.id else null,
+        itemId = if (isEpisodeDetail) detail.seriesId!! else detail.id,
+        episodeId = when {
+            isEpisodeDetail -> detail.id
+            detail.itemType.equals("Series", ignoreCase = true) -> primaryEpisode?.id
+            else -> null
+        },
     )
     val itemOfflineRec = offlineRecords[exactOfflineKey]
 
@@ -166,19 +172,19 @@ fun MobileDetailScreen(
             .testTag("screen_detail"),
     ) {
         if (isTablet) {
-            // Tablet 2-column detail layout aligned pixel-for-pixel with `android-mobile.html`:
-            // Left 356dp obsidian info rail (`#0A0A0E` + 1dp divider) + Right compact 168dp banner & episodes.
+            // Tablet 2-column detail layout aligned with `android-mobile.html`:
+            // Left 384dp obsidian info rail (`#0A0A0E` + 1dp divider) so all 3 action pills render untruncated.
             Row(modifier = Modifier.fillMaxSize()) {
                 Column(
                     modifier = Modifier
-                        .width(356.dp)
+                        .width(384.dp)
                         .fillMaxHeight()
                         .background(Color(0xFF0A0A0E))
                         .verticalScroll(rememberScrollState())
                         .padding(
                             top = statusTop + 14.dp,
-                            start = 24.dp,
-                            end = 22.dp,
+                            start = 20.dp,
+                            end = 20.dp,
                             bottom = navBottom + 28.dp,
                         ),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -580,7 +586,7 @@ private fun DetailCoreActions(
 
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (canFavorite) {
                 MobileTonalButton(
@@ -590,6 +596,8 @@ private fun DetailCoreActions(
                     activeBg = if (detail.isFavorite) MobileTokens.FavoriteRoseBg else null,
                     activeBorder = if (detail.isFavorite) MobileTokens.FavoriteRoseBorder else null,
                     onClick = onToggleFavorite,
+                    horizontalPadding = 8.dp,
+                    iconSpacing = 5.dp,
                     modifier = Modifier
                         .weight(1f)
                         .testTag("btn_detail_favorite"),
@@ -603,6 +611,8 @@ private fun DetailCoreActions(
                     activeBg = if (detail.isPlayed) Color(0x244ADE80) else null,
                     activeBorder = if (detail.isPlayed) Color(0x6B4ADE80) else null,
                     onClick = onTogglePlayed,
+                    horizontalPadding = 8.dp,
+                    iconSpacing = 5.dp,
                     modifier = Modifier
                         .weight(1f)
                         .testTag("btn_detail_played"),
@@ -622,6 +632,8 @@ private fun DetailCoreActions(
                 activeBg = if (dlDone) Color(0x244ADE80) else null,
                 activeBorder = if (dlDone) Color(0x6B4ADE80) else null,
                 onClick = onDownload,
+                horizontalPadding = 8.dp,
+                iconSpacing = 5.dp,
                 modifier = Modifier
                     .weight(1f)
                     .testTag("btn_detail_offline"),

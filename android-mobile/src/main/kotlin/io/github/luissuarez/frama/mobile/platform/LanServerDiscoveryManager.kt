@@ -50,9 +50,11 @@ class LanServerDiscoveryManager(
     private val activeInfoCallbacks = mutableListOf<Any>()
     private var scanJob: Job? = null
     private var multicastLock: WifiManager.MulticastLock? = null
+    private val scanGen = java.util.concurrent.atomic.AtomicLong(0L)
 
     fun startScan(durationMs: Long = 8_000L) {
         stopScan()
+        val gen = scanGen.incrementAndGet()
         _servers.value = emptyList()
         _isScanning.value = true
 
@@ -63,15 +65,18 @@ class LanServerDiscoveryManager(
             }
         }
 
-        startNsdDiscovery()
+        startNsdDiscovery(gen)
         scanJob = scope.launch(Dispatchers.IO) {
-            runUdpBroadcastDiscovery()
+            runUdpBroadcastDiscovery(gen)
             delay(durationMs)
-            stopScan()
+            if (scanGen.get() == gen) {
+                stopScan()
+            }
         }
     }
 
     fun stopScan() {
+        scanGen.incrementAndGet()
         scanJob?.cancel()
         scanJob = null
         val manager = nsdManager
@@ -105,7 +110,7 @@ class LanServerDiscoveryManager(
         runCatching { callbackExecutor.shutdownNow() }
     }
 
-    private fun startNsdDiscovery() {
+    private fun startNsdDiscovery(gen: Long) {
         val manager = nsdManager ?: return
         val serviceTypes = listOf(
             "_emby._tcp." to ServerKind.EMBY,
@@ -122,6 +127,7 @@ class LanServerDiscoveryManager(
                 override fun onServiceLost(serviceInfo: NsdServiceInfo) = Unit
 
                 override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                    if (scanGen.get() != gen) return
                     val lowerName = serviceInfo.serviceName.orEmpty().lowercase()
                     val resolvedKind = hintedKind ?: when {
                         "emby" in lowerName -> ServerKind.EMBY
@@ -130,7 +136,7 @@ class LanServerDiscoveryManager(
                         "fnos" in lowerName || "trim" in lowerName || "飞牛" in lowerName -> ServerKind.FNOS
                         else -> return
                     }
-                    resolveNsdService(manager, serviceInfo, resolvedKind)
+                    resolveNsdService(manager, serviceInfo, resolvedKind, gen)
                 }
             }
             runCatching {
@@ -147,6 +153,7 @@ class LanServerDiscoveryManager(
         manager: NsdManager,
         serviceInfo: NsdServiceInfo,
         kind: ServerKind,
+        gen: Long,
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             runCatching {
@@ -159,6 +166,10 @@ class LanServerDiscoveryManager(
                         synchronized(activeInfoCallbacks) { activeInfoCallbacks.remove(this) }
                     }
                     override fun onServiceUpdated(updated: NsdServiceInfo) {
+                        if (scanGen.get() != gen) {
+                            runCatching { manager.unregisterServiceInfoCallback(this) }
+                            return
+                        }
                         val ip = updated.hostAddresses
                             .mapNotNull { it.hostAddress }
                             .firstOrNull(::isAllowedPrivateLanIp)
@@ -170,6 +181,7 @@ class LanServerDiscoveryManager(
                                 hostIp = ip,
                                 port = port,
                                 source = "mDNS",
+                                gen = gen,
                             )
                         }
                         runCatching { manager.unregisterServiceInfoCallback(this) }
@@ -185,6 +197,7 @@ class LanServerDiscoveryManager(
                     object : NsdManager.ResolveListener {
                         override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) = Unit
                         override fun onServiceResolved(info: NsdServiceInfo) {
+                            if (scanGen.get() != gen) return
                             val ip = info.host?.hostAddress?.takeIf(::isAllowedPrivateLanIp) ?: return
                             val port = info.port.takeIf { it in 1..65_535 } ?: return
                             publishDiscovered(
@@ -193,6 +206,7 @@ class LanServerDiscoveryManager(
                                 hostIp = ip,
                                 port = port,
                                 source = "mDNS",
+                                gen = gen,
                             )
                         }
                     },
@@ -201,7 +215,7 @@ class LanServerDiscoveryManager(
         }
     }
 
-    private fun runUdpBroadcastDiscovery() {
+    private fun runUdpBroadcastDiscovery(gen: Long) {
         val probes = listOf(
             "who is EmbyServer?" to ServerKind.EMBY,
             "who is JellyfinServer?" to ServerKind.JELLYFIN,
@@ -232,6 +246,7 @@ class LanServerDiscoveryManager(
                             hostIp = found.hostIp,
                             port = found.port,
                             source = found.discoverySource,
+                            gen = gen,
                         )
                     }
                 }
@@ -245,7 +260,9 @@ class LanServerDiscoveryManager(
         hostIp: String,
         port: Int,
         source: String,
+        gen: Long,
     ) {
+        if (scanGen.get() != gen) return
         if (!isAllowedPrivateLanIp(hostIp)) return
         val formattedHost = if (':' in hostIp && !hostIp.startsWith('[')) "[$hostIp]" else hostIp
         val url = "http://$formattedHost:$port"

@@ -449,6 +449,8 @@ fun MobileTonalButton(
     activeBg: Color? = null,
     activeBorder: Color? = null,
     enabled: Boolean = true,
+    horizontalPadding: Dp = 14.dp,
+    iconSpacing: Dp = 6.dp,
     modifier: Modifier = Modifier,
 ) {
     val bg = activeBg ?: Color(0x1CFFFFFF)
@@ -461,13 +463,13 @@ fun MobileTonalButton(
             .background(if (enabled) bg else Color(0x0DFFFFFF))
             .border(1.dp, border, RoundedCornerShape(999.dp))
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = horizontalPadding, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
         if (icon != null) {
             MobileVectorIcon(icon, fg, size = 16.dp)
-            Spacer(Modifier.width(6.dp))
+            Spacer(Modifier.width(iconSpacing))
         }
         Text(
             text = text,

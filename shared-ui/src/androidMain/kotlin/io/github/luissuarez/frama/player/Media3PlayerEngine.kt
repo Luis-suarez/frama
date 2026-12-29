@@ -965,7 +965,7 @@ class Media3PlayerEngine(
 
     override fun setSubtitleOverlayLift(liftFraction: Float) {
         runOnMain {
-            val clamped = liftFraction.coerceIn(0f, 0.45f)
+            val clamped = liftFraction.coerceIn(0f, 0.54f)
             if (kotlin.math.abs(currentOverlayLift - clamped) < 0.005f) return@runOnMain
             currentOverlayLift = clamped
             boundSubtitleView?.let { view ->
@@ -1251,7 +1251,8 @@ class Media3PlayerEngine(
         view.setApplyEmbeddedStyles(false)
         view.setApplyEmbeddedFontSizes(false)
         view.setStyle(style)
-        view.setFractionalTextSize(0.058f * appearance.scale, true)
+        val baseFraction = if (currentSubtitleEndAvoidancePx > 0) 0.050f else 0.058f
+        view.setFractionalTextSize(baseFraction * appearance.scale, true)
         view.setBottomPaddingFraction(
             computeEffectiveSubtitleBottomPadding(
                 appearance.bottomPaddingFraction,
@@ -2054,6 +2055,8 @@ internal fun isAllowedWhitelistedLocalFilePath(
 ): Boolean {
     if (!scheme.equals("file", ignoreCase = true)) return false
     val path = rawPath?.takeIf { it.isNotBlank() } ?: return false
+    val lowerName = File(path).name.lowercase(Locale.ROOT)
+    if (lowerName.endsWith(".json") || lowerName.endsWith(".tmp")) return false
     val targetCanonical = runCatching { File(path).canonicalPath }.getOrNull() ?: return false
     return allowedRoots.any { root ->
         val rootCanonical = runCatching { root.canonicalPath }.getOrNull() ?: return@any false

@@ -4,8 +4,10 @@ import android.content.pm.ActivityInfo
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.view.inputmethod.InputMethodManager
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -14,12 +16,15 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import io.github.luissuarez.frama.domain.CellularQualityTier
 import io.github.luissuarez.frama.domain.OfflineDownloadStatus
 import io.github.luissuarez.frama.domain.ServerKind
+import io.github.luissuarez.frama.domain.VideoAspectMode
 import io.github.luissuarez.frama.mobile.ui.MobileRoute
 import io.github.luissuarez.frama.mobile.ui.MobileSheet
 import io.github.luissuarez.frama.mobile.ui.MobileTopTab
@@ -251,6 +256,13 @@ class MobileEndToEndInstrumentedTest {
         val holder = requireNotNull(composeRule.activity.inspectStateHolderForTest())
         val engine = requireNotNull(composeRule.activity.inspectPlayerEngineForTest())
 
+        // Verify safe 5G cellular default is 1080p · 8 Mbps (NOT unrestricted Original)
+        assertEquals(
+            "Fresh install 5G quality tier must default to 1080p 8Mbps protection",
+            CellularQualityTier.P1080_8M,
+            holder.uiState.value.mobileSettings.cellularQuality,
+        )
+
         // 1. Home screen + >=48dp touch target audit on bottom navigation tabs (wait for transient toast to dismiss)
         composeRule.onNodeWithTag("screen_home").assertIsDisplayed()
         waitUntil(6_000L) { holder.uiState.value.toastMessage == null }
@@ -285,15 +297,24 @@ class MobileEndToEndInstrumentedTest {
         assertMinTouchTarget48dp("btn_detail_offline")
         captureStage("phone_05_detail", settleMs = 1_000L)
 
-        // Toggle favorite & played + undo
+        // Toggle favorite & played + undo via Toast action
         composeRule.onNodeWithTag("btn_detail_favorite").performClick()
         Thread.sleep(450L)
         composeRule.onNodeWithTag("btn_detail_favorite").performClick()
         Thread.sleep(450L)
         composeRule.onNodeWithTag("btn_detail_played").performClick()
+        waitUntil(5_000L) { holder.uiState.value.toastActionLabel == "撤销" }
+        composeRule.onNodeWithTag("btn_toast_action").performClick()
         Thread.sleep(450L)
-        composeRule.onNodeWithTag("btn_detail_played").performClick()
-        Thread.sleep(450L)
+
+        // Verify Person / Cast filmography page opens and loads real works
+        composeRule.runOnUiThread { holder.openPerson("p-chen", "陈砚声") }
+        waitUntil(10_000L) {
+            holder.uiState.value.route is MobileRoute.Person && holder.uiState.value.personItems.isNotEmpty()
+        }
+        captureStage("phone_17_person", settleMs = 800L)
+        composeRule.runOnUiThread { holder.navigateBack() }
+        waitUntil(6_000L) { holder.uiState.value.detail?.id == "neon-rain" }
 
         // 5. Real disk offline download + real offline playback + resume persistence verification
         composeRule.onNodeWithTag("btn_detail_offline").performClick()
@@ -379,6 +400,57 @@ class MobileEndToEndInstrumentedTest {
 
         verifyLiveTrackSwitchingSeekAndSpeed(engine, deviceLabel = "Phone")
 
+        // Real touch double-tap right side (+10s) MUST advance position and NEVER reset to 00:00
+        composeRule.runOnUiThread { holder.closeSheet() }
+        Thread.sleep(200L)
+        val posBeforeDoubleTap = engine.currentPositionMs()
+        assertTrue("Expected pos >= 4000ms before double-tap seek, got $posBeforeDoubleTap", posBeforeDoubleTap >= 4_000L)
+        composeRule.onNodeWithTag("player_video_stage").performTouchInput {
+            doubleClick(Offset(width * 0.82f, height * 0.50f))
+        }
+        waitUntil(
+            timeoutMs = 5_000L,
+            diagnostic = {
+                "Double-tap +10s failed: before=$posBeforeDoubleTap, after=${engine.currentPositionMs()}"
+            },
+        ) {
+            engine.currentPositionMs() >= posBeforeDoubleTap + 6_500L
+        }
+
+        // Verify manual subtitle track memory persists "track" mode across re-open (not ignored "on")
+        val memSubTracks = engine.tracks.value.subtitleTracks
+        val memAssTrack = memSubTracks.firstOrNull { it.isAssSubtitle } ?: memSubTracks.first()
+        val memSrtTrack = memSubTracks.firstOrNull { it.id != memAssTrack.id } ?: memSubTracks.last()
+        composeRule.runOnUiThread {
+            engine.selectSubtitleTrack(memSrtTrack.id)
+            holder.saveTrackMemory(subtitleTrackId = memSrtTrack.id)
+        }
+        Thread.sleep(600L)
+        composeRule.runOnUiThread { holder.exitPlayer() }
+        waitUntil(8_000L) {
+            engine.state.value.transport == TransportState.IDLE && engine.currentExoPlayer() == null
+        }
+        composeRule.runOnUiThread { holder.playItem("neon-s1e2", startFromBeginning = true) }
+        waitUntil(18_000L) {
+            val st = engine.state.value
+            (st.transport == TransportState.PLAYING || st.transport == TransportState.READY) &&
+                engine.tracks.value.subtitleTracks.size >= 2
+        }
+        assertEquals(
+            "Manual subtitle selection must persist with mode 'track'",
+            "track",
+            holder.uiState.value.activePlan?.rememberedSelection?.subtitleMode,
+        )
+        // Restore ASS track + seek to 6s so bright-scene capture displays ASS styling cleanly
+        val restoredAss = engine.tracks.value.subtitleTracks.firstOrNull { it.isAssSubtitle }
+            ?: engine.tracks.value.subtitleTracks.first()
+        composeRule.runOnUiThread {
+            engine.selectSubtitleTrack(restoredAss.id)
+            holder.saveTrackMemory(subtitleTrackId = restoredAss.id)
+            engine.seekTo(6_000L)
+        }
+        Thread.sleep(2_700L)
+
         // Ensure bright-scene translucent HUD is visible & verify TalkBack ProgressBarRangeInfo on CinemaSeekBar
         if (composeRule.onAllNodesWithTag("player_landscape_controls").fetchSemanticsNodes().isEmpty()) {
             composeRule.onNodeWithTag("player_video_stage").performClick()
@@ -392,7 +464,16 @@ class MobileEndToEndInstrumentedTest {
         assertMinTouchTarget48dp("btn_player_play_pause")
         assertMinTouchTarget48dp("btn_player_episodes")
         assertMinTouchTarget48dp("btn_player_tracks")
+        assertMinTouchTarget48dp("btn_player_aspect")
         assertMinTouchTarget48dp("btn_player_exit_fullscreen")
+        // Verify first-level aspect button cycles mode and restore FIT before bright capture
+        composeRule.onNodeWithTag("btn_player_aspect").performClick()
+        waitUntil(3_000L) { holder.uiState.value.aspectMode != VideoAspectMode.FIT }
+        composeRule.runOnUiThread {
+            holder.setAspectMode(VideoAspectMode.FIT)
+            holder.dismissToast()
+        }
+        Thread.sleep(300L)
         captureStage("phone_07_player_landscape_bright", settleMs = 500L)
 
         // Open right 300dp translucent floating Episodes card (verifies ASS horizontal avoidance scaling)
@@ -460,8 +541,19 @@ class MobileEndToEndInstrumentedTest {
         assertEquals("Kids Mode must clear previous search query", "", holder.uiState.value.searchQuery)
         val kidsOffline = holder.offlineManager.recordsForProfile(holder.uiState.value.activeProfile.id)
         assertEquals("Kids Mode MUST isolate offline downloads from Personal Space", 0, kidsOffline.size)
-        composeRule.runOnUiThread { holder.closeSheet() }
+        // Wait for transient Kids Mode switch toast to clear so top banner & bottom layout are crisp
+        composeRule.runOnUiThread {
+            holder.closeSheet()
+            holder.dismissToast()
+        }
         captureStage("phone_13_kids_mode", settleMs = 800L)
+
+        // Verify opening ADD_SERVER inside Kids Mode is strictly intercepted by Parental Gate
+        composeRule.runOnUiThread { holder.openSheet(MobileSheet.ADD_SERVER) }
+        waitUntil(5_000L) { holder.uiState.value.parentalGate != null }
+        assertEquals(ParentalGateAction.OPEN_ADD_SERVER, holder.uiState.value.parentalGate?.action)
+        assertNull("ADD_SERVER sheet must NOT open before passing Parental Gate", holder.uiState.value.activeSheet)
+        composeRule.runOnUiThread { holder.dismissParentalGate() }
 
         // Attempt exiting Kids Mode via Parental Gate: wrong answer rejected, right answer exits
         composeRule.runOnUiThread { holder.requestProtectedAction(ParentalGateAction.EXIT_KIDS_MODE) }
@@ -558,6 +650,9 @@ class MobileEndToEndInstrumentedTest {
             (st.transport == TransportState.PLAYING || st.transport == TransportState.READY) &&
                 !st.videoResolution.isNullOrBlank()
         }
+        val tabletRes = engine.state.value.videoResolution
+        assertNotNull("Tablet video resolution must be > 0", tabletRes)
+        assertTrue("Expected tablet 1280x720 video resolution, got $tabletRes", tabletRes!!.startsWith("1280"))
         assertNotNull("Tablet video decoder must be populated", engine.state.value.activeVideoDecoder)
         assertNotNull("Tablet audio decoder must be populated", engine.state.value.activeAudioDecoder)
 
@@ -567,6 +662,15 @@ class MobileEndToEndInstrumentedTest {
             composeRule.onNodeWithTag("player_video_stage").performClick()
             Thread.sleep(350L)
         }
+        val tabletSeekNode = composeRule.onNodeWithTag("slider_player_seek").fetchSemanticsNode()
+        assertTrue(
+            "Tablet CinemaSeekBar must expose TalkBack ProgressBarRangeInfo",
+            tabletSeekNode.config.contains(SemanticsProperties.ProgressBarRangeInfo),
+        )
+        assertMinTouchTarget48dp("btn_player_play_pause")
+        assertMinTouchTarget48dp("btn_player_episodes")
+        assertMinTouchTarget48dp("btn_player_tracks")
+        assertMinTouchTarget48dp("btn_player_aspect")
         captureStage("tablet_04_player_fullscreen", settleMs = 600L)
 
         composeRule.runOnUiThread { holder.openSheet(MobileSheet.PLAYER_EPISODES) }
@@ -574,6 +678,21 @@ class MobileEndToEndInstrumentedTest {
             composeRule.onAllNodesWithTag("player_right_floating_card").fetchSemanticsNodes().isNotEmpty()
         }
         captureStage("tablet_05_player_floating_card", settleMs = 800L)
+
+        // Tablet Screen Lock guard verification
+        composeRule.runOnUiThread {
+            holder.closeSheet()
+            holder.toggleScreenLock()
+        }
+        waitUntil(4_000L) { holder.uiState.value.screenLocked }
+        composeRule.onNodeWithTag("player_video_stage").performClick()
+        Thread.sleep(300L)
+        assertTrue(
+            "Tablet controls must remain suppressed while screen is locked",
+            composeRule.onAllNodesWithTag("player_landscape_controls").fetchSemanticsNodes().isEmpty(),
+        )
+        composeRule.runOnUiThread { holder.toggleScreenLock() }
+        waitUntil(4_000L) { !holder.uiState.value.screenLocked }
 
         // Clean exit & decoder teardown assertion
         composeRule.runOnUiThread { holder.exitPlayer() }

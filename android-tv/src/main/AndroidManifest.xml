@@ -23,6 +23,11 @@
         android:theme="@style/Theme.Frama"
         android:usesCleartextTraffic="true">
 
+        <!-- Explicit client flavor prevents cross-flavor OTA overwrite with Android Mobile APKs. -->
+        <meta-data
+            android:name="frama.client_flavor"
+            android:value="tv" />
+
         <activity
             android:name=".MainActivity"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize"

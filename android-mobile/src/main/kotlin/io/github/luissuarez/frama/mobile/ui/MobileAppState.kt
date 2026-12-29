@@ -96,6 +96,7 @@ enum class ParentalGateAction {
     EXIT_KIDS_MODE,
     OPEN_SETTINGS,
     OPEN_ADD_SERVER,
+    MANAGE_SERVERS,
 }
 
 data class ParentalGateState(
@@ -191,9 +192,10 @@ data class MobileUiState(
     // Parental gate for Kids Mode exit / sensitive settings
     val parentalGate: ParentalGateState? = null,
 
-    // Feedback toast
+    // Feedback toast (with optional single-tap undo action, e.g., mark watched undo)
     val toastMessage: String? = null,
     val toastIsError: Boolean = false,
+    val toastActionLabel: String? = null,
 )
 
 /**
@@ -214,6 +216,7 @@ class MobileAppStateHolder(
     private val scope: CoroutineScope,
     private val onActiveServerChanged: () -> Unit,
     private val onPlaybackExitSync: () -> Unit = {},
+    private val onRequestNotificationPermission: () -> Unit = {},
 ) {
     private val profileCoordinator = ProfileSessionCoordinator(repository)
 
@@ -246,6 +249,7 @@ class MobileAppStateHolder(
     private var subtitleOpJob: Job? = null
     private var serverSwitchJob: Job? = null
     private var introUndoClearJob: Job? = null
+    private var pendingToastAction: (() -> Unit)? = null
     private var homeNeedsSilentRefresh: Boolean = false
     private var parentalChallengeCounter: Int = 0
 
@@ -288,7 +292,7 @@ class MobileAppStateHolder(
         val gen = profileGen.incrementAndGet()
         scope.launch {
             _uiState.update { it.copy(isLoadingBootstrap = true) }
-            runCatching {
+            runCatchingCancellable {
                 val profiles = repository.listProfiles()
                 val activeProfile = profiles.firstOrNull { it.isActive }
                     ?: profiles.firstOrNull()
@@ -322,7 +326,7 @@ class MobileAppStateHolder(
                         capabilities = caps,
                         corePrefs = corePrefs,
                         recentSearches = recent,
-                        activeSheet = if (servers.isEmpty()) MobileSheet.ADD_SERVER else null,
+                        activeSheet = if (servers.isEmpty() && !kidsActive) MobileSheet.ADD_SERVER else null,
                     )
                 }
                 onActiveServerChanged()
@@ -332,7 +336,7 @@ class MobileAppStateHolder(
                     if (corePrefs.autoCheckUpdate) {
                         scope.launch {
                             delay(3_500L)
-                            runCatching {
+                            runCatchingCancellable {
                                 repository.checkAppUpdateAuto(appVersion, appUpdater.preferredAbi)
                             }.getOrNull()?.takeIf { it.hasUpdate && !it.isDismissed }?.let { info ->
                                 _uiState.update { s -> s.copy(updateInfo = info) }
@@ -352,20 +356,40 @@ class MobileAppStateHolder(
         }
     }
 
-    fun showToast(message: String, isError: Boolean = false) {
+    fun showToast(
+        message: String,
+        isError: Boolean = false,
+        actionLabel: String? = null,
+        onAction: (() -> Unit)? = null,
+    ) {
         val safe = redactSensitiveText(message)
-        _uiState.update { it.copy(toastMessage = safe, toastIsError = isError) }
+        pendingToastAction = if (actionLabel != null && onAction != null) onAction else null
+        _uiState.update {
+            it.copy(
+                toastMessage = safe,
+                toastIsError = isError,
+                toastActionLabel = if (onAction != null) actionLabel else null,
+            )
+        }
         toastClearJob?.cancel()
         toastClearJob = scope.launch {
-            delay(2_800L)
-            _uiState.update { it.copy(toastMessage = null) }
+            delay(if (onAction != null) 4_200L else 2_800L)
+            pendingToastAction = null
+            _uiState.update { it.copy(toastMessage = null, toastActionLabel = null) }
         }
+    }
+
+    fun invokeToastAction() {
+        val action = pendingToastAction
+        dismissToast()
+        action?.invoke()
     }
 
     fun dismissToast() {
         toastClearJob?.cancel()
         toastClearJob = null
-        _uiState.update { it.copy(toastMessage = null) }
+        pendingToastAction = null
+        _uiState.update { it.copy(toastMessage = null, toastActionLabel = null) }
     }
 
     fun onNetworkRestored() {
@@ -419,6 +443,7 @@ class MobileAppStateHolder(
             ParentalGateAction.EXIT_KIDS_MODE -> switchKidsMode(false)
             ParentalGateAction.OPEN_SETTINGS -> selectTabInternal(MobileTopTab.SETTINGS)
             ParentalGateAction.OPEN_ADD_SERVER -> openSheetInternal(MobileSheet.ADD_SERVER)
+            ParentalGateAction.MANAGE_SERVERS -> openSheetInternal(MobileSheet.SERVER_SWITCHER)
         }
     }
 
@@ -430,9 +455,18 @@ class MobileAppStateHolder(
     fun launchAction(block: suspend CoroutineScope.() -> Unit): Job = scope.launch(block = block)
 
     fun openSheet(sheet: MobileSheet?) {
-        if (sheet == MobileSheet.ADD_SERVER && _uiState.value.kidsModeActive && _uiState.value.servers.isNotEmpty()) {
-            requestProtectedAction(ParentalGateAction.OPEN_ADD_SERVER)
-            return
+        if (_uiState.value.kidsModeActive) {
+            when (sheet) {
+                MobileSheet.ADD_SERVER -> {
+                    requestProtectedAction(ParentalGateAction.OPEN_ADD_SERVER)
+                    return
+                }
+                MobileSheet.SERVER_SWITCHER -> {
+                    requestProtectedAction(ParentalGateAction.MANAGE_SERVERS)
+                    return
+                }
+                else -> Unit
+            }
         }
         openSheetInternal(sheet)
     }
@@ -526,7 +560,7 @@ class MobileAppStateHolder(
         }
         val gen = personGen.incrementAndGet()
         scope.launch {
-            runCatching {
+            runCatchingCancellable {
                 repository.getPersonItems(personId, personName, limit = 36)
             }.onSuccess { items ->
                 if (personGen.get() == gen) {
@@ -581,7 +615,7 @@ class MobileAppStateHolder(
             if (!silent) {
                 _uiState.update { it.copy(homeLoading = true, homeError = null) }
             }
-            runCatching {
+            runCatchingCancellable {
                 repository.getHomeData()
             }.onSuccess { data ->
                 if (homeGen.get() != gen || _uiState.value.activeServer?.id != server.id) return@launch
@@ -652,7 +686,7 @@ class MobileAppStateHolder(
                 if (st.libraryFavoritesOnly) add("IsFavorite")
             }.joinToString(",").takeIf { it.isNotEmpty() }
 
-            runCatching {
+            runCatchingCancellable {
                 repository.getLibraryItems(
                     LibraryQuery(
                         parentId = libId,
@@ -700,7 +734,7 @@ class MobileAppStateHolder(
         searchDebounceJob = scope.launch {
             if (!immediate) delay(280L)
             _uiState.update { it.copy(searchLoading = true) }
-            runCatching {
+            runCatchingCancellable {
                 repository.searchItems(trimmed, limit = 36)
             }.onSuccess { list ->
                 if (searchGen.get() != gen) return@launch
@@ -754,7 +788,7 @@ class MobileAppStateHolder(
                     detailEpisodes = emptyList(),
                 )
             }
-            runCatching {
+            runCatchingCancellable {
                 val item = repository.getItemDetail(itemId)
                 val seriesId = if (item.itemType.equals("Series", ignoreCase = true)) {
                     item.id
@@ -762,7 +796,7 @@ class MobileAppStateHolder(
                     item.seriesId
                 }
                 val seasons = if (!seriesId.isNullOrBlank()) {
-                    runCatching { repository.getSeasons(seriesId) }.getOrDefault(emptyList())
+                    runCatchingCancellable { repository.getSeasons(seriesId) }.getOrDefault(emptyList())
                 } else {
                     emptyList()
                 }
@@ -951,13 +985,24 @@ class MobileAppStateHolder(
                 } else {
                     "已取消已看标记"
                 }
-                // Update in-memory home cards immediately without firing a 7-request home reload storm.
+                // Update in-memory home cards & series episodes immediately without firing a reload storm.
                 _uiState.update { st ->
                     val updatedPct = if (nextPlayed) 100.0 else (st.detail?.playedPercentage ?: 0.0)
                     val updatedResume = if (nextPlayed) 0L else restoredPos
                     fun patchCard(c: MediaCard): MediaCard =
                         if (c.id == det.id) c.copy(playedPercentage = updatedPct, resumePositionMs = updatedResume) else c
+                    val patchedEpisodes = if (det.itemType.equals("Series", ignoreCase = true)) {
+                        st.detailEpisodes.map { ep ->
+                            ep.copy(
+                                playedPercentage = if (nextPlayed) 100.0 else 0.0,
+                                resumePositionMs = if (nextPlayed) 0L else ep.resumePositionMs,
+                            )
+                        }
+                    } else {
+                        st.detailEpisodes
+                    }
                     st.copy(
+                        detailEpisodes = patchedEpisodes,
                         homeData = st.homeData?.let { h ->
                             h.copy(
                                 resumeItems = if (nextPlayed) {
@@ -975,7 +1020,11 @@ class MobileAppStateHolder(
                     )
                 }
                 homeNeedsSilentRefresh = true
-                showToast(msg)
+                if (nextPlayed) {
+                    showToast(msg, actionLabel = "撤销", onAction = ::toggleDetailPlayed)
+                } else {
+                    showToast(msg)
+                }
             }.onFailure { err ->
                 _uiState.update { it.copy(detail = det) }
                 showToast(err.message ?: "更新观看状态失败", isError = true)
@@ -987,18 +1036,30 @@ class MobileAppStateHolder(
         val det = _uiState.value.detail ?: return
         val server = _uiState.value.activeServer ?: return
         val profile = _uiState.value.activeProfile
+        // Normalize single-Episode detail pages so their 4/5-tuple isolation key ALWAYS matches
+        // downloads & local subtitles created from the parent Series detail page.
+        val isEpisodeDetail = episode == null &&
+            det.itemType.equals("Episode", ignoreCase = true) &&
+            !det.seriesId.isNullOrBlank()
+        val normalizedItemId = if (isEpisodeDetail) det.seriesId!! else det.id
+        val normalizedEpisodeId = if (isEpisodeDetail) det.id else episode?.id
+        val normalizedTitle = det.title
+        val normalizedSubtitle = when {
+            episode != null -> {
+                val s = episode.seasonNumber ?: 1
+                val e = episode.episodeNumber ?: 1
+                "S${s}E${e} · ${episode.title}"
+            }
+            else -> null
+        }
         val blockedMsg = offlineManager.startOrResumeDownload(
             profileId = profile.id,
             serverId = server.id,
-            itemId = det.id,
-            episodeId = episode?.id,
+            itemId = normalizedItemId,
+            episodeId = normalizedEpisodeId,
             mediaSourceId = det.preferredMediaSourceId ?: det.mediaSources.firstOrNull()?.id,
-            title = det.title,
-            subtitle = episode?.let {
-                val s = it.seasonNumber ?: 1
-                val e = it.episodeNumber ?: 1
-                "S${s}E${e} · ${it.title}"
-            },
+            title = normalizedTitle,
+            subtitle = normalizedSubtitle,
             posterUrl = episode?.posterUrl ?: det.posterUrl,
             durationMs = episode?.durationMs ?: det.durationMs,
         )
@@ -1021,6 +1082,16 @@ class MobileAppStateHolder(
             _uiState.value.backStack
         } else {
             _uiState.value.backStack + current
+        }
+        // Finalize/pause any currently active playback immediately when switching episodes/items
+        // so a resolution failure NEVER leaves the previous episode ghost-playing behind an error overlay.
+        if (current is MobileRoute.Player) {
+            if (_uiState.value.playingOfflineRecord != null) {
+                playerEngine.pause()
+            } else {
+                sessionController.finishSession(releaseEngine = false)
+                playerEngine.pause()
+            }
         }
         val gen = playbackGen.incrementAndGet()
         playerSeasonGen.incrementAndGet()
@@ -1082,6 +1153,8 @@ class MobileAppStateHolder(
                 startPeriodicProgressReporter()
             }.onFailure { err ->
                 if (playbackGen.get() != gen) return@launch
+                // Release any lingering prior decoder so nothing continues playing under the error dialog.
+                sessionController.finishSession(releaseEngine = true)
                 _uiState.update {
                     it.copy(
                         playerLoading = false,
@@ -1103,6 +1176,10 @@ class MobileAppStateHolder(
         if (plan == null) {
             showToast("本地缓存文件不可用，请重新缓存", isError = true)
             return
+        }
+        // Finalize any prior online session cleanly so STOPPED reports and loopback relay grants never leak.
+        if (_uiState.value.playingOfflineRecord == null && _uiState.value.activePlan != null) {
+            sessionController.finishSession(releaseEngine = false)
         }
         val current = _uiState.value.route
         val nextStack = if (current is MobileRoute.Player) {
@@ -1313,8 +1390,29 @@ class MobileAppStateHolder(
         showToast("已撤销跳过，回到 ${formatMobileTimeMs(prevMs)}")
     }
 
+    fun removeLocalSubtitleForActivePlayback(attachmentId: String) {
+        val plan = _uiState.value.activePlan ?: return
+        localSubtitleStore.remove(attachmentId)
+        val remaining = queryLocalSubtitlesForPlan(plan)
+        val resumeMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
+        val wasPlaying = playerEngine.state.value.playWhenReady
+        val stripped = plan.copy(
+            externalSubtitles = plan.externalSubtitles.filterNot { it.id == "local-$attachmentId" },
+        )
+        _uiState.update { it.copy(activePlan = stripped, playerLocalSubtitles = remaining) }
+        if (_uiState.value.playingOfflineRecord != null) {
+            playerEngine.load(stripped, resumeMs, autoPlay = wasPlaying)
+        } else {
+            sessionController.startSession(stripped, resumeMs, autoPlay = wasPlaying)
+        }
+        showToast("已移除本地字幕")
+    }
+
     fun toggleAudioOnlyMode() {
         val next = !_uiState.value.audioOnlyMode
+        if (next) {
+            onRequestNotificationPermission()
+        }
         _uiState.update { it.copy(audioOnlyMode = next) }
         playerEngine.setVideoTrackDisabled(next)
         showToast(if (next) "已切至仅音频听剧（画面已暂停省电）" else "已恢复视频画面")
@@ -1380,7 +1478,7 @@ class MobileAppStateHolder(
         val audio = audioTrackId?.let { id -> catalog.audioTracks.firstOrNull { it.id == id } }
         val sub = subtitleTrackId?.let { id -> catalog.subtitleTracks.firstOrNull { it.id == id } }
         scope.launch {
-            runCatching {
+            runCatchingCancellable {
                 repository.savePlaybackSelection(
                     PlaybackSelectionMemoryInput(
                         itemId = plan.itemId,
@@ -1391,7 +1489,7 @@ class MobileAppStateHolder(
                         audioCodec = audio?.codec,
                         audioTrackIndex = audio?.streamIndex,
                         updateSubtitle = subtitleOff || sub != null,
-                        subtitleMode = if (subtitleOff) "off" else if (sub != null) "on" else null,
+                        subtitleMode = if (subtitleOff) "off" else if (sub != null) "track" else null,
                         subtitleLanguage = sub?.language,
                         subtitleLabel = sub?.label,
                         subtitleCodec = sub?.codec,
@@ -1497,6 +1595,11 @@ class MobileAppStateHolder(
                         isStopped = true,
                         clientSeq = repository.allocateClientPlaybackSeq(),
                     )
+                    // Immediately flush offline progress if network is currently reachable so stale
+                    // offline events never linger in the queue and overwrite newer online progress later.
+                    if (MobileNetworkHelper.isNetworkConnected(appContext)) {
+                        runCatchingCancellable { repository.flushOfflinePlaybackEvents() }
+                    }
                 }
             }
         } else {
@@ -1535,7 +1638,7 @@ class MobileAppStateHolder(
 
     // ======================== Server, Profile & Multi-Device ========================
 
-    suspend fun addAndLoginServer(request: ServerLoginRequest): Result<ServerProfile> = runCatching {
+    suspend fun addAndLoginServer(request: ServerLoginRequest): Result<ServerProfile> = runCatchingCancellable {
         // Mobile strictly strips per-server proxy: always follows system network stack.
         val sanitized = request.copy(proxyUrl = null)
         val profile = repository.addAndLoginServer(sanitized)
@@ -1543,11 +1646,11 @@ class MobileAppStateHolder(
         profile
     }
 
-    suspend fun verifyServer(url: String, kind: ServerKind) = runCatching {
+    suspend fun verifyServer(url: String, kind: ServerKind) = runCatchingCancellable {
         repository.verifyServer(url, kind, proxyUrl = null)
     }
 
-    suspend fun startPlexOAuth(): Result<PlexPinInfo> = runCatching {
+    suspend fun startPlexOAuth(): Result<PlexPinInfo> = runCatchingCancellable {
         repository.startPlexPinAuth(proxyUrl = null)
     }
 
@@ -1560,9 +1663,9 @@ class MobileAppStateHolder(
         plexPollJob = scope.launch {
             repeat(60) {
                 delay(2_000L)
-                val token = runCatching { repository.pollPlexPinAuth(pinId, proxyUrl = null) }.getOrNull()
+                val token = runCatchingCancellable { repository.pollPlexPinAuth(pinId, proxyUrl = null) }.getOrNull()
                 if (!token.isNullOrBlank()) {
-                    val discovered: List<PlexDiscoveredServer> = runCatching {
+                    val discovered: List<PlexDiscoveredServer> = runCatchingCancellable {
                         repository.discoverPlexServers(token)
                     }.getOrDefault(emptyList())
                     val best = discovered.firstOrNull { it.isLocal } ?: discovered.firstOrNull()
@@ -1603,6 +1706,7 @@ class MobileAppStateHolder(
         }
         val gen = serverSwitchGen.incrementAndGet()
         endpointGen.incrementAndGet()
+        searchGen.incrementAndGet()
         searchDebounceJob?.cancel()
         serverSwitchJob?.cancel()
         serverSwitchJob = scope.launch {
@@ -1713,6 +1817,7 @@ class MobileAppStateHolder(
         val gen = profileGen.incrementAndGet()
         serverSwitchGen.incrementAndGet()
         endpointGen.incrementAndGet()
+        searchGen.incrementAndGet()
         searchDebounceJob?.cancel()
         searchDebounceJob = null
         scope.launch {
@@ -1783,7 +1888,7 @@ class MobileAppStateHolder(
                         personItems = emptyList(),
                         serverEndpoints = emptyList(),
                         routeProbeResults = emptyList(),
-                        activeSheet = if (outcome.servers.isEmpty()) MobileSheet.ADD_SERVER else null,
+                        activeSheet = if (outcome.servers.isEmpty() && !enableKids) MobileSheet.ADD_SERVER else null,
                     )
                 }
                 onActiveServerChanged()
@@ -1884,7 +1989,7 @@ class MobileAppStateHolder(
         password: String,
         displayName: String?,
         optionalTvProxy: String?,
-    ): Result<Unit> = runCatching {
+    ): Result<Unit> = runCatchingCancellable {
         val cleanProxy = optionalTvProxy?.trim()?.takeIf { it.isNotEmpty() }?.let {
             repository.validateTvProxyUrl(it)
         }
@@ -1901,16 +2006,16 @@ class MobileAppStateHolder(
         )
     }
 
-    suspend fun exportEncryptedConfig(passphrase: String): Result<String> = runCatching {
+    suspend fun exportEncryptedConfig(passphrase: String): Result<String> = runCatchingCancellable {
         profileCoordinator.exportEncryptedBundle(passphrase)
     }
 
     suspend fun importEncryptedConfigStripTvProxies(
         payload: String,
         passphrase: String,
-    ): Result<MobileConfigImportReport> = runCatching {
+    ): Result<MobileConfigImportReport> = runCatchingCancellable {
         val report = repository.importEncryptedConfigStripProxies(payload.trim(), passphrase.trim())
-        val updatedPrefs = runCatching { repository.getAppPreferences() }.getOrDefault(_uiState.value.corePrefs)
+        val updatedPrefs = runCatchingCancellable { repository.getAppPreferences() }.getOrDefault(_uiState.value.corePrefs)
         _uiState.update { it.copy(corePrefs = updatedPrefs) }
         report
     }
@@ -1922,7 +2027,7 @@ class MobileAppStateHolder(
         playerEngine.applySubtitleAppearance(next.subtitleAppearance)
         playerEngine.setAssLibassEnabled(next.enableAssLibass)
         scope.launch {
-            runCatching { repository.saveAppPreferences(next) }.onSuccess { saved ->
+            runCatchingCancellable { repository.saveAppPreferences(next) }.onSuccess { saved ->
                 _uiState.update { it.copy(corePrefs = saved) }
             }.onFailure { err ->
                 showToast(err.message ?: "保存偏好失败", isError = true)
@@ -1963,7 +2068,7 @@ class MobileAppStateHolder(
         val customSource = if (channel == "github") GITHUB_DIRECT_RELEASE_URL else null
         _uiState.update { it.copy(updateChecking = true, updateError = null) }
         scope.launch {
-            runCatching {
+            runCatchingCancellable {
                 repository.checkAppUpdate(
                     currentVersion = appVersion,
                     preferredAbi = appUpdater.preferredAbi,

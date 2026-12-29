@@ -4,13 +4,10 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import androidx.annotation.OptIn
-import androidx.core.content.ContextCompat
-import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
-import androidx.media3.session.SessionCommands
 import io.github.luissuarez.frama.mobile.MobileMainActivity
 
 /**
@@ -62,8 +59,11 @@ object MobilePlaybackServiceBridge {
                 serviceToUse.bindPlayer(player)
             } else if (shouldStartService) {
                 val intent = Intent(context.applicationContext, FramaMediaPlaybackService::class.java)
+                // Start as a normal foreground-process service and let Media3 MediaNotificationManager
+                // promote to foreground strictly when playback enters an active notification state.
+                // This eliminates ForegroundServiceDidNotStartInTimeException on instant back or autoPlay=false.
                 runCatching {
-                    ContextCompat.startForegroundService(context.applicationContext, intent)
+                    context.applicationContext.startService(intent)
                 }
             }
         } else {
@@ -98,27 +98,15 @@ class FramaMediaPlaybackService : MediaSessionService() {
             session: MediaSession,
             controller: MediaSession.ControllerInfo,
         ): MediaSession.ConnectionResult {
-            val isSelfOrSystem = controller.packageName == packageName ||
-                controller.packageName == "com.android.systemui" ||
-                controller.packageName == "android"
-            if (isSelfOrSystem) {
+            val isTrustedCaller = controller.packageName == packageName ||
+                session.isMediaNotificationController(controller) ||
+                controller.isTrusted
+            if (isTrustedCaller) {
                 return super.onConnect(session, controller)
             }
-            val restrictedPlayerCommands = Player.Commands.Builder()
-                .addAll(
-                    Player.COMMAND_PLAY_PAUSE,
-                    Player.COMMAND_SEEK_BACK,
-                    Player.COMMAND_SEEK_FORWARD,
-                    Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
-                    Player.COMMAND_GET_CURRENT_MEDIA_ITEM,
-                    Player.COMMAND_GET_METADATA,
-                    Player.COMMAND_GET_TIMELINE,
-                )
-                .build()
-            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
-                .setAvailableSessionCommands(SessionCommands.EMPTY)
-                .setAvailablePlayerCommands(restrictedPlayerCommands)
-                .build()
+            // Reject untrusted third-party apps so private library titles/metadata and playback
+            // controls are never exposed outside Frama & trusted system/Bluetooth/Auto controllers.
+            return MediaSession.ConnectionResult.reject()
         }
     }
 
