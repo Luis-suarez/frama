@@ -72,11 +72,22 @@ object MobilePlaybackServiceBridge {
                 serviceToUse.bindPlayer(player)
             } else if (shouldStartService) {
                 val intent = Intent(context.applicationContext, FramaMediaPlaybackService::class.java)
-                // Start as a normal foreground-process service and let Media3 MediaNotificationManager
-                // promote to foreground strictly when playback enters an active notification state.
-                // This eliminates ForegroundServiceDidNotStartInTimeException on instant back or autoPlay=false.
-                runCatching {
+                // Try normal startService while in foreground so instant back/autoPlay=false can NEVER
+                // trip ForegroundServiceDidNotStartInTimeException; if Android 8+/12+ rejects startService
+                // while backgrounded (e.g. background audio-only reconnect), escalate to startForegroundService
+                // with an immediate foreground notification guarantee inside onStartCommand.
+                val startedNormal = runCatching {
                     context.applicationContext.startService(intent)
+                    true
+                }.getOrDefault(false)
+                if (!startedNormal) {
+                    intent.putExtra(FramaMediaPlaybackService.EXTRA_ENSURE_FOREGROUND, true)
+                    runCatching {
+                        androidx.core.content.ContextCompat.startForegroundService(
+                            context.applicationContext,
+                            intent,
+                        )
+                    }
                 }
             }
         } else if (!deferStop) {
@@ -133,13 +144,58 @@ class FramaMediaPlaybackService : MediaSessionService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
+        val ensureFg = intent?.getBooleanExtra(EXTRA_ENSURE_FOREGROUND, false) == true
+        if (ensureFg) {
+            ensureImmediateForegroundFallback()
+        }
         val player = MobilePlaybackServiceBridge.registerService(this)
         if (player != null) {
             bindPlayer(player)
         } else {
+            if (ensureFg) {
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            }
             stopSelf(startId)
         }
         return START_NOT_STICKY
+    }
+
+    private fun ensureImmediateForegroundFallback() {
+        runCatching {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                val nm = getSystemService(android.app.NotificationManager::class.java)
+                if (nm != null && nm.getNotificationChannel(FALLBACK_CHANNEL_ID) == null) {
+                    nm.createNotificationChannel(
+                        android.app.NotificationChannel(
+                            FALLBACK_CHANNEL_ID,
+                            "后台播放控制",
+                            android.app.NotificationManager.IMPORTANCE_LOW,
+                        ),
+                    )
+                }
+            }
+            val n = androidx.core.app.NotificationCompat.Builder(this, FALLBACK_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_media_play)
+                .setContentTitle("Frama 帧影")
+                .setContentText("后台音频播放恢复中")
+                .setOngoing(true)
+                .build()
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                startForeground(
+                    FALLBACK_NOTIFICATION_ID,
+                    n,
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+                )
+            } else {
+                startForeground(FALLBACK_NOTIFICATION_ID, n)
+            }
+        }
+    }
+
+    companion object {
+        internal const val EXTRA_ENSURE_FOREGROUND = "ensure_foreground"
+        private const val FALLBACK_CHANNEL_ID = "frama_media_playback_fallback"
+        private const val FALLBACK_NOTIFICATION_ID = 2043
     }
 
     fun bindPlayer(player: ExoPlayer) {
@@ -194,7 +250,11 @@ class FramaMediaPlaybackService : MediaSessionService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val player = boundPlayer
-        if (player == null || !player.playWhenReady) {
+        val activelyPlaying = player != null &&
+            player.playWhenReady &&
+            player.playbackState != androidx.media3.common.Player.STATE_IDLE &&
+            player.playbackState != androidx.media3.common.Player.STATE_ENDED
+        if (!activelyPlaying) {
             unbindAndStop()
             (applicationContext as? FramaMobileApplication)?.releaseSharedPlayerResources()
         }

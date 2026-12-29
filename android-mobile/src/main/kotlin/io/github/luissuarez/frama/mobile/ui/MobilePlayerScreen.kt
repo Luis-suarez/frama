@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -165,6 +166,7 @@ fun MobilePlayerScreen(
     var gestureSeekDeltaMs by remember { mutableLongStateOf(0L) }
     var activeGestureDragging by remember { mutableStateOf(false) }
     var doubleTapSide by remember { mutableStateOf<Int?>(null) } // -1 left, +1 right
+    var doubleTapAccumSec by remember { mutableIntStateOf(0) }
     val doubleTapClearJobHolder = remember { arrayOfNulls<kotlinx.coroutines.Job>(1) }
     var stageSize by remember { mutableStateOf(IntSize.Zero) }
 
@@ -240,7 +242,8 @@ fun MobilePlayerScreen(
     LaunchedEffect(controlsVisible, activeSideSheet, isFullCinemaStage) {
         val lift = when {
             controlsVisible && activeSideSheet == null && isFullCinemaStage -> 0.24f
-            controlsVisible && activeSideSheet == null && !isFullCinemaStage -> 0.46f
+            controlsVisible && activeSideSheet == null && !isFullCinemaStage -> 0.52f
+            !isFullCinemaStage -> 0.09f
             else -> 0.05f
         }
         stateHolder.playerEngine.setSubtitleOverlayLift(lift)
@@ -321,11 +324,16 @@ fun MobilePlayerScreen(
         val target = (stateHolder.playerEngine.currentPositionMs() + deltaMs).coerceIn(0L, dur)
         stateHolder.playerEngine.seekTo(target)
         stateHolder.sessionController.reportSeeked(target, isPaused = !latestPlayWhenReady)
-        doubleTapSide = if (deltaMs < 0) -1 else 1
+        stateHolder.checkpointOfflineInteraction(target)
+        val side = if (deltaMs < 0) -1 else 1
+        val stepSec = kotlin.math.abs(deltaMs / 1_000L).toInt().coerceAtLeast(1)
+        doubleTapAccumSec = if (doubleTapSide == side) doubleTapAccumSec + stepSec else stepSec
+        doubleTapSide = side
         doubleTapClearJobHolder[0]?.cancel()
         doubleTapClearJobHolder[0] = gestureScope.launch {
             delay(650L)
             doubleTapSide = null
+            doubleTapAccumSec = 0
         }
     }
 
@@ -437,15 +445,25 @@ fun MobilePlayerScreen(
                         .fillMaxSize()
                         .pointerInput(uiState.screenLocked, activeSideSheet, stageSize) {
                             detectTapGestures(
-                                onTap = {
+                                onTap = { offset ->
                                     if (SystemClock.uptimeMillis() < suppressTapUntilUptimeMs) return@detectTapGestures
                                     if (uiState.screenLocked) {
                                         unlockHintVisible = true
                                     } else if (activeSideSheet != null) {
                                         stateHolder.closeSheet()
                                     } else {
-                                        controlsVisible = !controlsVisible
-                                        if (controlsVisible) lastInteractionNonce += 1
+                                        // Chain consecutive 3rd/4th taps on the same side while double-tap seek
+                                        // ripple is still active (+20s / +30s) instead of accidentally toggling HUD.
+                                        val w = stageSize.width.toFloat().coerceAtLeast(1f)
+                                        val activeSide = doubleTapSide
+                                        if (activeSide == -1 && offset.x < w * 0.35f) {
+                                            seekByDelta(-10_000L)
+                                        } else if (activeSide == 1 && offset.x > w * 0.65f) {
+                                            seekByDelta(10_000L)
+                                        } else {
+                                            controlsVisible = !controlsVisible
+                                            if (controlsVisible) lastInteractionNonce += 1
+                                        }
                                     }
                                 },
                                 onDoubleTap = { offset ->
@@ -463,6 +481,7 @@ fun MobilePlayerScreen(
                                                 stateHolder.playerEngine.play()
                                                 stateHolder.sessionController.reportPaused(false)
                                             }
+                                            stateHolder.checkpointOfflineInteraction()
                                             bumpControls()
                                         }
                                     }
@@ -545,6 +564,7 @@ fun MobilePlayerScreen(
                                                     commitMs,
                                                     isPaused = !latestPlayWhenReady,
                                                 )
+                                                stateHolder.checkpointOfflineInteraction(commitMs)
                                             }
                                             break
                                         }
@@ -739,8 +759,9 @@ fun MobilePlayerScreen(
                             MobileTokens.AccentGold,
                             size = 22.dp,
                         )
+                        val shownSec = doubleTapAccumSec.coerceAtLeast(10)
                         Text(
-                            text = if (side < 0) "-10s" else "+10s",
+                            text = if (side < 0) "-${shownSec}s" else "+${shownSec}s",
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.Bold,
                             color = MobileTokens.TextPrimary,
@@ -832,18 +853,17 @@ fun MobilePlayerScreen(
                 )
             }
 
-            // Subtle 20dp permanent bottom feather in portrait idle state so bright frames blend smoothly into #070709
+            // Ultra-light 10dp bottom feather in portrait idle state (0.30 alpha) so subtitles stay 100% clear
             if (!isFullCinemaStage && !controlsVisible && !uiState.isInPipMode && errText == null) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(20.dp)
+                        .height(10.dp)
                         .background(
                             Brush.verticalGradient(
                                 0.0f to Color.Transparent,
-                                0.65f to Color(0x47070709),
-                                1.0f to Color(0xCC070709),
+                                1.0f to Color(0x4D070709),
                             ),
                         ),
                 )
@@ -862,7 +882,7 @@ fun MobilePlayerScreen(
                             end = horizontalPillarboxDp,
                         )
                         .fillMaxWidth()
-                        .height(if (isTablet) 76.dp else if (isFullCinemaStage) 64.dp else 56.dp)
+                        .height(if (isTablet) 96.dp else if (isFullCinemaStage) 82.dp else 60.dp)
                         .background(
                             Brush.verticalGradient(
                                 0.0f to Color(0x7A000000), // 0.48 alpha pure black
@@ -916,30 +936,34 @@ fun MobilePlayerScreen(
                                 color = Color.White,
                                 maxLines = 1,
                             )
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                plan?.videoBadge?.takeIf { it.isNotBlank() }?.let { badge ->
-                                    MobileSpecPill(
-                                        text = badge,
-                                        textColor = MobileTokens.AccentGold,
-                                        backgroundColor = Color(0xFF12121A),
-                                        borderColor = Color(0x88F5C542),
-                                    )
-                                }
-                                val subtitleBadge = if (uiState.playingOfflineRecord != null) {
-                                    "本地离线直读"
-                                } else {
-                                    uiState.activeServer?.name.orEmpty()
-                                }
-                                if (subtitleBadge.isNotBlank()) {
-                                    CinemaDualShadowText(
-                                        text = subtitleBadge,
-                                        fontSize = 11.5.sp,
-                                        color = Color(0xF5FFFFFF),
-                                        maxLines = 1,
-                                    )
+                            // In portrait 16:9, badge & server metadata already sit cleanly in the companion
+                            // header right below — omit redundant second line here to maximize open video area.
+                            if (isFullCinemaStage) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    plan?.videoBadge?.takeIf { it.isNotBlank() }?.let { badge ->
+                                        MobileSpecPill(
+                                            text = badge,
+                                            textColor = MobileTokens.AccentGold,
+                                            backgroundColor = Color(0xFF12121A),
+                                            borderColor = Color(0x88F5C542),
+                                        )
+                                    }
+                                    val subtitleBadge = if (uiState.playingOfflineRecord != null) {
+                                        "本地离线直读"
+                                    } else {
+                                        uiState.activeServer?.name.orEmpty()
+                                    }
+                                    if (subtitleBadge.isNotBlank()) {
+                                        CinemaDualShadowText(
+                                            text = subtitleBadge,
+                                            fontSize = 11.5.sp,
+                                            color = Color(0xF5FFFFFF),
+                                            maxLines = 1,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1008,7 +1032,7 @@ fun MobilePlayerScreen(
                             end = horizontalPillarboxDp,
                         )
                         .fillMaxWidth()
-                        .height(if (isTablet) 112.dp else if (isFullCinemaStage) 96.dp else 84.dp)
+                        .height(if (isTablet) 136.dp else if (isFullCinemaStage) 122.dp else 104.dp)
                         .background(
                             if (isFullCinemaStage) {
                                 Brush.verticalGradient(
@@ -1067,6 +1091,7 @@ fun MobilePlayerScreen(
                                         stateHolder.playerEngine.play()
                                         stateHolder.sessionController.reportPaused(false)
                                     }
+                                    stateHolder.checkpointOfflineInteraction()
                                     bumpControls()
                                 },
                                 testTagName = "btn_player_play_pause",
@@ -1074,13 +1099,13 @@ fun MobilePlayerScreen(
                             if (isFullCinemaStage) {
                                 PlayerDockButton(
                                     icon = MobileIcon.REWIND_10,
-                                    label = "-10s",
+                                    label = null,
                                     contentDesc = "快退 10 秒",
                                     onClick = { seekByDelta(-10_000L); bumpControls() },
                                 )
                                 PlayerDockButton(
                                     icon = MobileIcon.FORWARD_10,
-                                    label = "+10s",
+                                    label = null,
                                     contentDesc = "快进 10 秒",
                                     onClick = { seekByDelta(10_000L); bumpControls() },
                                 )
@@ -1098,62 +1123,77 @@ fun MobilePlayerScreen(
                         }
 
                         Row(
-                            modifier = if (isFullCinemaStage) {
-                                Modifier
-                                    .weight(1f, fill = false)
-                                    .horizontalScroll(rememberScrollState())
-                            } else {
-                                Modifier
-                            },
+                            modifier = Modifier.weight(1f),
                             verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.End,
                         ) {
                             if (isFullCinemaStage) {
-                                val hasEpisodes = uiState.episodeContext.seasonEpisodes.isNotEmpty() || !plan?.seriesId.isNullOrBlank()
-                                if (hasEpisodes) {
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f, fill = false)
+                                        .horizontalScroll(rememberScrollState()),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    val hasEpisodes = uiState.episodeContext.seasonEpisodes.isNotEmpty() || !plan?.seriesId.isNullOrBlank()
+                                    if (hasEpisodes) {
+                                        PlayerDockButton(
+                                            icon = MobileIcon.EPISODES,
+                                            label = "选集",
+                                            contentDesc = "分季选集",
+                                            onClick = { stateHolder.openSheet(MobileSheet.PLAYER_EPISODES) },
+                                            testTagName = "btn_player_episodes",
+                                        )
+                                    }
+                                    val speedLabel = if (uiState.sleepTimerPreset != SleepTimerPreset.OFF) {
+                                        "${String.format(Locale.US, "%.2gx", playerState.playbackSpeed)}·${uiState.sleepTimerPreset.shortLabel}"
+                                    } else {
+                                        "${String.format(Locale.US, "%.2gx", playerState.playbackSpeed)}"
+                                    }
                                     PlayerDockButton(
-                                        icon = MobileIcon.EPISODES,
-                                        label = "选集",
-                                        contentDesc = "分季选集",
-                                        onClick = { stateHolder.openSheet(MobileSheet.PLAYER_EPISODES) },
-                                        testTagName = "btn_player_episodes",
+                                        icon = MobileIcon.SPEED,
+                                        label = speedLabel,
+                                        contentDesc = "播放倍速与定时关闭",
+                                        highlighted = kotlin.math.abs(playerState.playbackSpeed - 1.0f) > 0.01f ||
+                                            uiState.sleepTimerPreset != SleepTimerPreset.OFF,
+                                        onClick = { stateHolder.openSheet(MobileSheet.PLAYER_SPEED_SLEEP) },
+                                        testTagName = "btn_player_speed",
+                                    )
+                                    PlayerDockButton(
+                                        icon = MobileIcon.SUBTITLE,
+                                        label = "字幕",
+                                        contentDesc = "字幕设置",
+                                        onClick = { stateHolder.openSheet(MobileSheet.PLAYER_TRACKS, initialTracksTab = 1) },
+                                        testTagName = "btn_player_tracks",
+                                    )
+                                    PlayerDockButton(
+                                        icon = MobileIcon.AUDIO,
+                                        label = "音轨",
+                                        contentDesc = "音轨与版本选择",
+                                        onClick = { stateHolder.openSheet(MobileSheet.PLAYER_TRACKS, initialTracksTab = 0) },
+                                    )
+                                    PlayerDockButton(
+                                        icon = MobileIcon.ASPECT,
+                                        label = uiState.aspectMode.label,
+                                        contentDesc = "切换画面比例，当前${uiState.aspectMode.label}",
+                                        highlighted = uiState.aspectMode != VideoAspectMode.FIT,
+                                        onClick = {
+                                            val entries = VideoAspectMode.entries
+                                            val next = entries[(entries.indexOf(uiState.aspectMode) + 1) % entries.size]
+                                            stateHolder.setAspectMode(next)
+                                            stateHolder.showToast("画面比例：${next.label}")
+                                            bumpControls()
+                                        },
+                                        testTagName = "btn_player_aspect",
+                                    )
+                                    PlayerDockButton(
+                                        icon = MobileIcon.INFO,
+                                        label = null,
+                                        contentDesc = "播放与解码信息",
+                                        onClick = { stateHolder.openSheet(MobileSheet.PLAYER_DIAGNOSTICS) },
                                     )
                                 }
-                                PlayerDockButton(
-                                    icon = MobileIcon.MOON,
-                                    label = uiState.sleepTimerPreset.shortLabel,
-                                    contentDesc = "定时关闭",
-                                    highlighted = uiState.sleepTimerPreset != SleepTimerPreset.OFF,
-                                    onClick = { stateHolder.openSheet(MobileSheet.PLAYER_SPEED_SLEEP) },
-                                )
-                                PlayerDockButton(
-                                    icon = MobileIcon.SPEED,
-                                    label = "${String.format(Locale.US, "%.2gx", playerState.playbackSpeed)}",
-                                    contentDesc = "播放倍速",
-                                    highlighted = kotlin.math.abs(playerState.playbackSpeed - 1.0f) > 0.01f,
-                                    onClick = { stateHolder.openSheet(MobileSheet.PLAYER_SPEED_SLEEP) },
-                                    testTagName = "btn_player_speed",
-                                )
-                                PlayerDockButton(
-                                    icon = MobileIcon.SUBTITLE,
-                                    label = "音轨·字幕",
-                                    contentDesc = "音轨与字幕设置",
-                                    onClick = { stateHolder.openSheet(MobileSheet.PLAYER_TRACKS) },
-                                    testTagName = "btn_player_tracks",
-                                )
-                                PlayerDockButton(
-                                    icon = MobileIcon.ASPECT,
-                                    label = uiState.aspectMode.label,
-                                    contentDesc = "切换画面比例，当前${uiState.aspectMode.label}",
-                                    highlighted = uiState.aspectMode != VideoAspectMode.FIT,
-                                    onClick = {
-                                        val entries = VideoAspectMode.entries
-                                        val next = entries[(entries.indexOf(uiState.aspectMode) + 1) % entries.size]
-                                        stateHolder.setAspectMode(next)
-                                        stateHolder.showToast("画面比例：${next.label}")
-                                        bumpControls()
-                                    },
-                                    testTagName = "btn_player_aspect",
-                                )
+                                // Pin Exit Fullscreen strictly OUTSIDE horizontalScroll so it NEVER clips on
+                                // 16:9 / 18:9 phones, 1.3x large fonts, or wide aspect labels!
                                 if (!isTablet && isLandscape) {
                                     PlayerDockButton(
                                         icon = MobileIcon.EXIT_FULLSCREEN,
@@ -1206,7 +1246,15 @@ fun MobilePlayerScreen(
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
                             .displayCutoutPadding()
-                            .padding(MobileTokens.LandscapeSideCardMargin)
+                            .padding(
+                                top = MobileTokens.LandscapeSideCardMargin,
+                                bottom = MobileTokens.LandscapeSideCardMargin,
+                                start = MobileTokens.LandscapeSideCardMargin,
+                                end = maxOf(
+                                    horizontalPillarboxDp + MobileTokens.LandscapeSideCardMargin,
+                                    MobileTokens.LandscapeSideCardMargin,
+                                ),
+                            )
                             .width(MobileTokens.LandscapeSideCardWidth)
                             .heightIn(max = if (isTablet) 520.dp else 356.dp)
                             .testTag("player_right_floating_card"),
@@ -1311,6 +1359,11 @@ fun MobilePlayerScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("btn_player_bypass_cellular"),
+                        )
+                        MobileTonalButton(
+                            text = "移动网络始终原画播放",
+                            onClick = stateHolder::persistOriginalCellularQualityAndRetry,
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1529,6 +1582,7 @@ private fun PlayerSeekBarRowLeaf(
                 scrubbing = false
                 stateHolder.playerEngine.seekTo(finalMs)
                 stateHolder.sessionController.reportSeeked(finalMs, isPaused = !playWhenReady)
+                stateHolder.checkpointOfflineInteraction(finalMs)
             },
             onScrubCancel = {
                 scrubbing = false
@@ -1666,7 +1720,15 @@ private fun PlayerDockButton(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        MobileVectorIcon(icon, tint, size = 17.dp)
+        Box(contentAlignment = Alignment.Center) {
+            MobileVectorIcon(
+                icon,
+                Color(0xA6000000),
+                size = 17.dp,
+                modifier = Modifier.offset(x = 0.8.dp, y = 1.dp),
+            )
+            MobileVectorIcon(icon, tint, size = 17.dp)
+        }
         if (!label.isNullOrBlank()) {
             CinemaDualShadowText(
                 text = label,
@@ -1733,11 +1795,11 @@ private fun PortraitPlayerCompanionPanel(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(quickActionsScroll)
-                        .padding(start = 16.dp, end = 36.dp),
+                        .padding(start = 16.dp, end = 24.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     MobileTonalButton(
-                        text = "音轨(${tracks.audioTracks.size})·字幕(${tracks.subtitleTracks.size})",
+                        text = "音轨·字幕",
                         icon = MobileIcon.SUBTITLE,
                         onClick = { stateHolder.openSheet(MobileSheet.PLAYER_TRACKS) },
                     )
@@ -1778,12 +1840,11 @@ private fun PortraitPlayerCompanionPanel(
                     Box(
                         modifier = Modifier
                             .align(Alignment.CenterEnd)
-                            .width(36.dp)
+                            .width(20.dp)
                             .fillMaxHeight()
                             .background(
                                 Brush.horizontalGradient(
                                     0.0f to Color.Transparent,
-                                    0.58f to MobileTokens.Bg.copy(alpha = 0.78f),
                                     1.0f to MobileTokens.Bg,
                                 ),
                             ),
@@ -1913,15 +1974,20 @@ private fun PlayerSideFloatingCard(
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var trackTab by remember(sheet) { mutableStateOf(TrackSideTab.AUDIO) }
+    var trackTab by remember(sheet, uiState.playerTracksInitialTab) {
+        mutableStateOf(
+            TrackSideTab.entries.getOrElse(uiState.playerTracksInitialTab) { TrackSideTab.AUDIO },
+        )
+    }
     var remoteSubLang by remember { mutableStateOf("chi") }
     val plan = uiState.activePlan
+    val cardScrollState = rememberScrollState()
 
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(MobileTokens.LandscapeSideCardCorner))
             .background(MobileTokens.PlayerCardGlass)
-            .border(1.dp, Color(0xFF2E2E3A), RoundedCornerShape(MobileTokens.LandscapeSideCardCorner))
+            .border(1.dp, Color(0x38FFFFFF), RoundedCornerShape(MobileTokens.LandscapeSideCardCorner))
             .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
@@ -2037,7 +2103,7 @@ private fun PlayerSideFloatingCard(
                     }
 
                     MobileSheet.PLAYER_DIAGNOSTICS -> {
-                        Text("实时解码与网络诊断", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = MobileTokens.TextPrimary)
+                        Text("播放与解码信息", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = MobileTokens.TextPrimary)
                     }
 
                     else -> Unit
@@ -2058,12 +2124,12 @@ private fun PlayerSideFloatingCard(
 
         Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(MobileTokens.HairlineSubtle))
 
-        // Scrollable card body with subtle bottom fade indicator
+        // Scrollable card body with subtle conditional bottom fade indicator
         Box(modifier = Modifier.fillMaxWidth().weight(1f, fill = false)) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(cardScrollState)
                     .padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 22.dp),
                 verticalArrangement = Arrangement.spacedBy(7.dp),
             ) {
@@ -2475,22 +2541,33 @@ private fun PlayerSideFloatingCard(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         val decName = playerState.activeVideoDecoder.orEmpty()
+                        val isSwVideo = decName.contains("c2.android", ignoreCase = true) ||
+                            decName.contains("ffmpeg", ignoreCase = true) ||
+                            decName.contains("sw", ignoreCase = true)
                         val decodeSummary = when {
                             uiState.audioOnlyMode -> "仅音频听剧模式"
-                            decName.isBlank() -> if (playerState.assLibassEnabled) "播放准备中 · 特效字幕" else "播放准备中 · 标准字幕"
-                            decName.contains("c2.android", ignoreCase = true) ||
-                                decName.contains("ffmpeg", ignoreCase = true) ||
-                                decName.contains("sw", ignoreCase = true) ->
-                                if (playerState.assLibassEnabled) "软件解码 · 特效字幕" else "软件解码 · 标准字幕"
-                            else ->
-                                if (playerState.assLibassEnabled) "硬件直解 · 特效字幕" else "硬件直解 · 标准字幕"
+                            decName.isBlank() -> if (playerState.assLibassEnabled) "准备中 · 特效字幕" else "准备中 · 标准字幕"
+                            isSwVideo -> if (playerState.assLibassEnabled) "软件解码 · 特效字幕" else "软件解码 · 标准字幕"
+                            else -> if (playerState.assLibassEnabled) "硬件直解 · 特效字幕" else "硬件直解 · 标准字幕"
+                        }
+                        val videoDecFriendly = when {
+                            decName.isBlank() -> "探测中"
+                            isSwVideo -> "软件解码（兼容模式）"
+                            else -> "硬件加速解码"
+                        }
+                        val audioDecRaw = playerState.activeAudioDecoder.orEmpty()
+                        val audioDecFriendly = when {
+                            audioDecRaw.isBlank() -> "探测中"
+                            audioDecRaw.contains("ffmpeg", ignoreCase = true) -> "全格式音频解码引擎"
+                            else -> "系统原生音频解码"
                         }
                         DiagLine("播放模式", decodeSummary)
-                        DiagLine("视频分辨率", playerState.videoResolution ?: "探测中")
-                        DiagLine("视频解码器", playerState.activeVideoDecoder ?: "探测中")
-                        DiagLine("音频解码器", playerState.activeAudioDecoder ?: "探测中")
+                        DiagLine("画面分辨率", playerState.videoResolution ?: "探测中")
+                        DiagLine("视频解码", videoDecFriendly)
+                        DiagLine("音频解码", audioDecFriendly)
                         DiagLine("播放状态", transportLabel)
-                        DiagLine("同步偏移", "${playerState.audioOffsetMs}ms / ${playerState.subtitleOffsetMs}ms")
+                        DiagLine("音频偏移", "${playerState.audioOffsetMs} ms")
+                        DiagLine("字幕偏移", "${playerState.subtitleOffsetMs} ms")
                     }
                     Text("缓冲策略预设", fontSize = 11.sp, color = MobileTokens.TextMuted)
                     BufferPreset.entries.forEach { preset ->
@@ -2509,17 +2586,19 @@ private fun PlayerSideFloatingCard(
                 else -> Unit
             }
             }
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(26.dp)
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(Color.Transparent, MobileTokens.PlayerCardGlass),
+            if (cardScrollState.canScrollForward) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(26.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Transparent, MobileTokens.PlayerCardGlass),
+                            ),
                         ),
-                    ),
-            )
+                )
+            }
         }
     }
 }

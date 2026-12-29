@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import io.github.luissuarez.frama.mobile.MobileMainActivity
 
 /**
@@ -126,16 +127,97 @@ class FramaOfflineDownloadService : Service() {
         @Volatile
         var onTimeoutPauseHandler: (() -> Unit)? = null
 
+        @Volatile
+        private var pendingForegroundPromotion: Boolean = false
+
+        @Volatile
+        private var lastActiveCount: Int = 0
+
+        @Volatile
+        private var lastSummaryTitle: String = ""
+
+        private fun ensureChannelStatic(appCtx: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = appCtx.getSystemService(NotificationManager::class.java) ?: return
+                if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                    val channel = NotificationChannel(
+                        CHANNEL_ID,
+                        "离线缓存进度",
+                        NotificationManager.IMPORTANCE_LOW,
+                    ).apply {
+                        description = "后台离线下载影片进度通知"
+                        setShowBadge(false)
+                    }
+                    nm.createNotificationChannel(channel)
+                }
+            }
+        }
+
+        private fun postFallbackProgressNotification(appCtx: Context, activeCount: Int, summaryTitle: String) {
+            ensureChannelStatic(appCtx)
+            val openIntent = Intent(appCtx, MobileMainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val pi = PendingIntent.getActivity(
+                appCtx,
+                202,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val contentText = if (summaryTitle.isNotBlank()) {
+                if (activeCount > 1) "正在缓存《$summaryTitle》等 $activeCount 项" else "正在缓存《$summaryTitle》"
+            } else {
+                "正在后台缓存 $activeCount 项影片"
+            }
+            val n = NotificationCompat.Builder(appCtx, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setContentTitle("Frama 离线缓存")
+                .setContentText(contentText)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(pi)
+                .build()
+            runCatching {
+                appCtx.getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, n)
+            }
+        }
+
         fun syncState(context: Context, activeCount: Int, summaryTitle: String) {
             val appCtx = context.applicationContext
+            lastActiveCount = activeCount
+            lastSummaryTitle = summaryTitle
             val intent = Intent(appCtx, FramaOfflineDownloadService::class.java).apply {
                 putExtra(EXTRA_ACTIVE_COUNT, activeCount)
                 putExtra(EXTRA_SUMMARY_TITLE, summaryTitle)
             }
             if (activeCount > 0) {
-                runCatching { appCtx.startService(intent) }
+                // Prefer compliant ForegroundService start; if Android 12+ background restrictions reject FGS
+                // during auto Wi-Fi resume while locked, surface a real ongoing notification and promote
+                // immediately upon next foreground resume instead of silently swallowing the failure.
+                val started = runCatching {
+                    ContextCompat.startForegroundService(appCtx, intent)
+                    true
+                }.getOrDefault(false)
+                if (started) {
+                    pendingForegroundPromotion = false
+                } else {
+                    pendingForegroundPromotion = true
+                    postFallbackProgressNotification(appCtx, activeCount, summaryTitle)
+                }
             } else {
+                pendingForegroundPromotion = false
                 runCatching { appCtx.stopService(intent) }
+                runCatching { appCtx.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID) }
+            }
+        }
+
+        fun promoteIfPending(context: Context) {
+            if (!pendingForegroundPromotion) return
+            val count = lastActiveCount
+            if (count > 0) {
+                syncState(context, count, lastSummaryTitle)
+            } else {
+                pendingForegroundPromotion = false
             }
         }
     }

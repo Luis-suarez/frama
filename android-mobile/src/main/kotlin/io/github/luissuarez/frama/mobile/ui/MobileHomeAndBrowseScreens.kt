@@ -96,6 +96,7 @@ fun MobileHomeScreen(
     onOpenDetail: (String) -> Unit,
     onQuickPlay: (itemId: String, itemType: String) -> Unit,
     onOpenLibrary: (String) -> Unit,
+    onOpenFavorites: () -> Unit,
     onRetryHome: () -> Unit,
 ) {
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
@@ -176,6 +177,7 @@ fun MobileHomeScreen(
                 actionText = if (uiState.kidsModeActive) "授权主空间儿童片库" else "添加媒体服务器",
                 onAction = if (uiState.kidsModeActive) onConfigureKidsLibraries else onOpenAddServer,
                 secondaryActionText = if (uiState.kidsModeActive) "添加独立儿童服务器" else null,
+                secondaryActionIcon = MobileIcon.PLUS,
                 onSecondaryAction = if (uiState.kidsModeActive) onOpenAddServer else null,
                 modifier = Modifier.align(Alignment.Center),
             )
@@ -384,6 +386,8 @@ fun MobileHomeScreen(
                         items = homeData.favoriteItems,
                         isTablet = isTablet,
                         horizontalPad = horizontalPad,
+                        actionLabel = "全部",
+                        onActionClick = onOpenFavorites,
                         onOpenDetail = onOpenDetail,
                     )
                 }
@@ -755,9 +759,9 @@ private fun HomeHeroStage(
                                 Box(
                                     modifier = Modifier
                                         .height(4.dp)
-                                        .width(if (selected) 20.dp else 7.dp)
+                                        .width(if (selected) 28.dp else 7.dp)
                                         .clip(RoundedCornerShape(99.dp))
-                                        .background(if (selected) MobileTokens.AccentGold else Color(0x55FFFFFF)),
+                                        .background(if (selected) MobileTokens.TextPrimary else Color(0x55FFFFFF)),
                                 )
                             }
                         }
@@ -827,23 +831,22 @@ private fun PosterShelfSection(
             horizontalPad = horizontalPad,
         )
         if (isTablet) {
-            // Align tablet Home shelves with the exact 5-column Library grid scale (`android-mobile.html`)
-            val shown = items.take(MobileTokens.TabletPosterColumns)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = horizontalPad),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                shown.forEach { card ->
-                    MobilePosterCard(
-                        item = card,
-                        onClick = { onOpenDetail(card.id) },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                repeat((MobileTokens.TabletPosterColumns - shown.size).coerceAtLeast(0)) {
-                    Spacer(Modifier.weight(1f))
+            // Exact 5-column poster width aligned with Library grid, yet scrollable when > 5 items exist
+            androidx.compose.foundation.layout.BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val cols = MobileTokens.TabletPosterColumns
+                val gap = 12.dp
+                val cardWidth = ((maxWidth - horizontalPad * 2 - gap * (cols - 1)) / cols).coerceAtLeast(112.dp)
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = horizontalPad),
+                    horizontalArrangement = Arrangement.spacedBy(gap),
+                ) {
+                    items(items, key = { "shelf_${title}_${it.id}" }) { card ->
+                        MobilePosterCard(
+                            item = card,
+                            onClick = { onOpenDetail(card.id) },
+                            modifier = Modifier.width(cardWidth),
+                        )
+                    }
                 }
             }
         } else {
@@ -1072,6 +1075,18 @@ fun MobileLibraryScreen(
                 )
             }
 
+            uiState.activeServer == null -> {
+                MobileEmptyState(
+                    icon = if (uiState.kidsModeActive) MobileIcon.SHIELD else MobileIcon.SERVER,
+                    title = if (uiState.kidsModeActive) "儿童空间尚未配置片库" else "尚未连接媒体服务器",
+                    description = if (uiState.kidsModeActive) {
+                        "请先在「首页」授权主空间儿童片库，或添加独立儿童账号服务器。"
+                    } else {
+                        "请先在「首页」添加媒体服务器后再浏览片库。"
+                    },
+                )
+            }
+
             uiState.libraryItems.isEmpty() -> {
                 MobileEmptyState(
                     icon = MobileIcon.LIBRARY,
@@ -1293,6 +1308,7 @@ fun MobileSearchScreen(
                     keyboardActions = KeyboardActions(onSearch = { onCommitSearch(uiState.searchQuery) }),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .semantics { contentDescription = "搜索影片、剧集或演员" }
                         .testTag("input_search"),
                 )
             }
@@ -1313,6 +1329,18 @@ fun MobileSearchScreen(
         Spacer(Modifier.height(16.dp))
 
         when {
+            uiState.activeServer == null -> {
+                MobileEmptyState(
+                    icon = if (uiState.kidsModeActive) MobileIcon.SHIELD else MobileIcon.SERVER,
+                    title = if (uiState.kidsModeActive) "儿童空间尚未配置片库" else "尚未连接媒体服务器",
+                    description = if (uiState.kidsModeActive) {
+                        "请先在「首页」授权主空间儿童片库或绑定独立儿童服务器后，即可安全检索内容。"
+                    } else {
+                        "请先在「首页」添加媒体服务器后再使用片库搜索。"
+                    },
+                )
+            }
+
             uiState.searchQuery.isBlank() -> {
                 if (uiState.recentSearches.isNotEmpty()) {
                     Row(

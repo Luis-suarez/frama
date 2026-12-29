@@ -149,6 +149,7 @@ fun MobileDetailScreen(
         mutableStateOf(detail.preferredMediaSourceId ?: detail.mediaSources.firstOrNull()?.id)
     }
     var showSourcePicker by remember(detail.id) { mutableStateOf(false) }
+    var userExplicitlySelectedSource by remember(detail.id) { mutableStateOf(false) }
 
     val activeSource: MediaSourceSummary? = detail.mediaSources.firstOrNull { it.id == selectedSourceId }
         ?: detail.mediaSources.firstOrNull()
@@ -257,8 +258,12 @@ fun MobileDetailScreen(
                         offlineRecord = itemOfflineRec,
                         onPlay = {
                             // Never pass a Series-level mediaSourceId into an Episode playback call;
-                            // individual episodes own distinct MediaSource IDs on Emby/Jellyfin.
-                            onPlay(primaryPlayTargetId, if (isSeriesObject) null else selectedSourceId)
+                            // and for Movies only lock a specific MediaSourceId when the user explicitly
+                            // chose one, so 5G cellular bitrate protection can auto-pick a lower-bitrate source.
+                            onPlay(
+                                primaryPlayTargetId,
+                                if (isSeriesObject || !userExplicitlySelectedSource) null else selectedSourceId,
+                            )
                         },
                         onToggleFavorite = onToggleFavorite,
                         onTogglePlayed = onTogglePlayed,
@@ -280,6 +285,7 @@ fun MobileDetailScreen(
                             onToggleExpand = { showSourcePicker = !showSourcePicker },
                             onSelectSource = {
                                 selectedSourceId = it.id
+                                userExplicitlySelectedSource = true
                                 showSourcePicker = false
                             },
                         )
@@ -456,7 +462,10 @@ fun MobileDetailScreen(
                             canMarkPlayed = !uiState.kidsBorrowingPersonalServer && uiState.capabilities.supportsPlayedToggle,
                             offlineRecord = itemOfflineRec,
                             onPlay = {
-                                onPlay(primaryPlayTargetId, if (isSeriesObject) null else selectedSourceId)
+                                onPlay(
+                                    primaryPlayTargetId,
+                                    if (isSeriesObject || !userExplicitlySelectedSource) null else selectedSourceId,
+                                )
                             },
                             onToggleFavorite = onToggleFavorite,
                             onTogglePlayed = onTogglePlayed,

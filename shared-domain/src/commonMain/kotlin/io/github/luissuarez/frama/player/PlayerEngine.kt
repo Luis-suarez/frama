@@ -259,6 +259,7 @@ data class PlaybackPlan(
     val chapterIntroStartMs: Long? = null,
     val chapterIntroEndMs: Long? = null,
     val chapterOutroStartMs: Long? = null,
+    val posterUrl: String? = null,
 ) {
     override fun toString(): String =
         "PlaybackPlan(itemId=$itemId, serverId=$serverId, clientSessionId=$clientSessionId, title=$title, streamUrl=${redactUrlOriginOnly(streamUrl)}, relayStreamUrl=${relayStreamUrl?.let(::redactUrlOriginOnly)}, playSessionId=$playSessionId, mediaSourceId=$mediaSourceId, resumePositionMs=$resumePositionMs)"

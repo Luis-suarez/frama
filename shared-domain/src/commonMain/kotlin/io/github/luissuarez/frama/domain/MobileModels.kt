@@ -271,6 +271,10 @@ fun isAllowedPrivateLanIp(rawIp: String): Boolean {
         if (octets.any { it !in 0..255 }) return false
         val a = octets[0]
         val b = octets[1]
+        val c = octets[2]
+        val d = octets[3]
+        // Reject Alibaba Cloud metadata endpoint inside RFC6598 CGNAT space (parity with Rust client.rs)
+        if (a == 100 && b == 100 && c == 100 && d == 200) return false
         return when {
             a == 10 -> true
             a == 172 && b in 16..31 -> true

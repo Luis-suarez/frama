@@ -24,6 +24,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Request
@@ -60,6 +62,9 @@ class MobileOfflineDownloadManager(
 
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val activeCalls = ConcurrentHashMap<String, Call>()
+    // Cap concurrent offline media downloads to 2 streams so batch "Cache Season" stays friendly
+    // to Emby/Jellyfin/Plex/fnOS server rate limits and avoids bandwidth thrashing.
+    private val downloadSemaphore = Semaphore(permits = 2)
 
     internal fun isWithinBaseDirForRead(file: File): Boolean {
         val canonical = runCatching { file.canonicalPath }.getOrNull() ?: return false
@@ -235,7 +240,7 @@ class MobileOfflineDownloadManager(
         val safeInitialResume = initialResumePositionMs.coerceAtLeast(0L)
 
         val initialRecord = existing?.copy(
-            status = OfflineDownloadStatus.DOWNLOADING,
+            status = OfflineDownloadStatus.QUEUED,
             downloadedBytes = existingPartBytes,
             lastPositionMs = maxOf(existing.lastPositionMs, safeInitialResume),
             seasonNumber = seasonNumber ?: existing.seasonNumber,
@@ -258,7 +263,7 @@ class MobileOfflineDownloadManager(
             lastPositionMs = safeInitialResume,
             seasonNumber = seasonNumber,
             episodeNumber = episodeNumber,
-            status = OfflineDownloadStatus.DOWNLOADING,
+            status = OfflineDownloadStatus.QUEUED,
             createdAtMs = System.currentTimeMillis(),
         )
         upsertRecord(initialRecord)
@@ -268,6 +273,14 @@ class MobileOfflineDownloadManager(
             var relayClientSessionId: String? = null
             var httpHandle: EmbyOriginSafeHttp.MediaHttpClientHandle? = null
             try {
+                downloadSemaphore.withPermit {
+                coroutineContext.ensureActive()
+                val preStatus = _records.value[key]?.status
+                if (preStatus != OfflineDownloadStatus.QUEUED && preStatus != OfflineDownloadStatus.DOWNLOADING) {
+                    return@withPermit
+                }
+                updateIfPresent(key) { it.copy(status = OfflineDownloadStatus.DOWNLOADING) }
+                notifyActiveDownloads()
                 val targetItemId = episodeId?.takeIf { it.isNotBlank() } ?: itemId
                 val plan = repository.resolveOfflineDownload(
                     itemId = targetItemId,
@@ -278,7 +291,7 @@ class MobileOfflineDownloadManager(
                 // Abort immediately without re-inserting if user cancelled/deleted while resolve blocked.
                 coroutineContext.ensureActive()
                 if (_records.value[key]?.status != OfflineDownloadStatus.DOWNLOADING) {
-                    return@launch
+                    return@withPermit
                 }
                 val downloadUrl = selectEffectivePlaybackUrl(plan)
                 val boundAuth = if (planUsesLoopbackRelayOnly(plan)) null else plan.authContext
@@ -297,7 +310,7 @@ class MobileOfflineDownloadManager(
                 coroutineContext.ensureActive()
                 if (_records.value[key]?.status != OfflineDownloadStatus.DOWNLOADING) {
                     call.cancel()
-                    return@launch
+                    return@withPermit
                 }
 
                 call.execute().use { resp ->
@@ -345,7 +358,7 @@ class MobileOfflineDownloadManager(
                             )
                         }
                     }
-                    if (!stillDownloading) return@launch
+                    if (!stillDownloading) return@withPermit
                     persistIndex()
 
                     var written = baseOffset
@@ -360,7 +373,7 @@ class MobileOfflineDownloadManager(
                                 if (currentRec == null || currentRec.status != OfflineDownloadStatus.DOWNLOADING) {
                                     output.flush()
                                     if (currentRec == null) runCatching { partFile.delete() }
-                                    return@launch
+                                    return@withPermit
                                 }
                                 if (prefsStore.settings.value.wifiOnlyDownload &&
                                     MobileNetworkHelper.isOnMeteredCellular(appContext)
@@ -375,7 +388,7 @@ class MobileOfflineDownloadManager(
                                             errorMessage = "已切至移动网络，等待 Wi-Fi 自动续传",
                                         )
                                     }
-                                    return@launch
+                                    return@withPermit
                                 }
                                 val read = input.read(buffer)
                                 if (read <= 0) break
@@ -410,7 +423,7 @@ class MobileOfflineDownloadManager(
                     val preFinalize = _records.value[key]
                     if (preFinalize == null || preFinalize.status != OfflineDownloadStatus.DOWNLOADING) {
                         if (preFinalize == null) runCatching { partFile.delete() }
-                        return@launch
+                        return@withPermit
                     }
                     if (!isDownloadComplete(written, totalBytes)) {
                         error("离线缓存传输未完成（已接收 $written / ${totalBytes ?: 0L} 字节），请重试续传")
@@ -456,6 +469,7 @@ class MobileOfflineDownloadManager(
                         savedSubEntries.forEach { entry -> runCatching { File(entry.localFilePath).delete() } }
                     }
                 }
+                } // end downloadSemaphore.withPermit
             } catch (ce: CancellationException) {
                 if (_records.value[key] == null) {
                     runCatching { partFile.delete() }
@@ -522,7 +536,8 @@ class MobileOfflineDownloadManager(
             if (isWithinBaseDirForDelete(mediaFile)) runCatching { mediaFile.delete() }
             val partFile = File("${existing.localFilePath}.part")
             if (isWithinBaseDirForDelete(partFile)) runCatching { partFile.delete() }
-            existing.localSubtitlePaths.forEach { path ->
+            val allSubPaths = (existing.localSubtitlePaths + existing.localSubtitleEntries.map { it.localFilePath }).distinct()
+            allSubPaths.forEach { path ->
                 val subFile = File(path)
                 if (isWithinBaseDirForDelete(subFile)) runCatching { subFile.delete() }
             }
@@ -586,6 +601,7 @@ class MobileOfflineDownloadManager(
             seriesId = if (isEpisode) record.itemId else null,
             serverId = record.serverId,
             clientSessionId = "",
+            posterUrl = record.posterUrl,
         )
     }
 

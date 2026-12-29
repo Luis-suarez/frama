@@ -392,7 +392,7 @@ impl EmbyCore {
                 &auth_context,
                 &mut external_subtitles,
                 true,
-                true,
+                require_avplayer_compatible,
             )
             .await?;
 

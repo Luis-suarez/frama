@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -369,19 +371,25 @@ fun MobileToggleSwitch(
     onCheckedChange: (Boolean) -> Unit,
     label: String,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     Box(
         modifier = modifier
             .defaultMinSize(minWidth = 56.dp, minHeight = MobileTokens.MinTouchTarget)
-            .clickable(role = Role.Switch, onClick = { onCheckedChange(!checked) })
+            .clickable(enabled = enabled, role = Role.Switch, onClick = { onCheckedChange(!checked) })
             .semantics {
                 contentDescription = label
-                stateDescription = if (checked) "已开启" else "已关闭"
+                stateDescription = when {
+                    !enabled -> if (checked) "已开启（只读锁定）" else "已关闭（只读锁定）"
+                    checked -> "已开启"
+                    else -> "已关闭"
+                }
             },
         contentAlignment = Alignment.CenterEnd,
     ) {
-        val trackColor = if (checked) MobileTokens.SwitchOn else MobileTokens.SwitchOff
-        val borderColor = if (checked) MobileTokens.SwitchOn else Color(0xFF7C7C8E)
+        val alphaFactor = if (enabled) 1f else 0.42f
+        val trackColor = (if (checked) MobileTokens.SwitchOn else MobileTokens.SwitchOff).copy(alpha = alphaFactor)
+        val borderColor = (if (checked) MobileTokens.SwitchOn else Color(0xFF7C7C8E)).copy(alpha = alphaFactor)
         Box(
             modifier = Modifier
                 .width(52.dp)
@@ -542,6 +550,7 @@ fun MobileSpecPill(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MobileEmptyState(
     icon: MobileIcon,
@@ -550,6 +559,7 @@ fun MobileEmptyState(
     actionText: String? = null,
     onAction: (() -> Unit)? = null,
     secondaryActionText: String? = null,
+    secondaryActionIcon: MobileIcon = MobileIcon.DOWNLOAD,
     onSecondaryAction: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -582,9 +592,9 @@ fun MobileEmptyState(
         )
         if ((actionText != null && onAction != null) || (secondaryActionText != null && onSecondaryAction != null)) {
             Spacer(Modifier.height(4.dp))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 if (actionText != null && onAction != null) {
                     MobilePrimaryCtaButton(text = actionText, onClick = onAction)
@@ -592,7 +602,7 @@ fun MobileEmptyState(
                 if (secondaryActionText != null && onSecondaryAction != null) {
                     MobileTonalButton(
                         text = secondaryActionText,
-                        icon = MobileIcon.DOWNLOAD,
+                        icon = secondaryActionIcon,
                         onClick = onSecondaryAction,
                     )
                 }

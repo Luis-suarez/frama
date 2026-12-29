@@ -54,6 +54,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -61,6 +62,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -75,9 +77,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.horizontalScroll
+import coil3.compose.AsyncImage
 import io.github.luissuarez.frama.domain.CellularQualityTier
 import io.github.luissuarez.frama.domain.ImportedServerHint
 import io.github.luissuarez.frama.domain.OfflineDownloadRecord
+import io.github.luissuarez.frama.domain.PlexDiscoveredServer
 import io.github.luissuarez.frama.domain.OfflineDownloadStatus
 import io.github.luissuarez.frama.domain.ServerKind
 import io.github.luissuarez.frama.domain.ServerLoginRequest
@@ -152,6 +156,7 @@ fun MobileSettingsScreen(
                 Column(
                     modifier = Modifier
                         .width(236.dp)
+                        .verticalScroll(rememberScrollState())
                         .clip(RoundedCornerShape(18.dp))
                         .background(MobileTokens.Surface)
                         .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(18.dp))
@@ -269,6 +274,7 @@ private fun SettingsActionRow(
     title: String,
     subtitle: String,
     onClick: () -> Unit,
+    enabled: Boolean = true,
     testTagName: String? = null,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -283,7 +289,7 @@ private fun SettingsActionRow(
                 .fillMaxWidth()
                 .then(if (testTagName != null) Modifier.testTag(testTagName) else Modifier)
                 .defaultMinSize(minHeight = 60.dp)
-                .clickable(onClick = onClick)
+                .clickable(enabled = enabled, onClick = onClick)
                 .padding(horizontal = 16.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -296,10 +302,15 @@ private fun SettingsActionRow(
                     .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(10.dp)),
                 contentAlignment = Alignment.Center,
             ) {
-                MobileVectorIcon(icon, iconTint, size = 18.dp)
+                MobileVectorIcon(icon, if (enabled) iconTint else MobileTokens.TextMuted, size = 18.dp)
             }
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(text = title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = MobileTokens.TextPrimary)
+                Text(
+                    text = title,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (enabled) MobileTokens.TextPrimary else MobileTokens.TextMuted,
+                )
                 Text(
                     text = subtitle,
                     fontSize = 12.sp,
@@ -308,7 +319,9 @@ private fun SettingsActionRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            MobileVectorIcon(MobileIcon.CHEVRON_RIGHT, MobileTokens.TextSecondary, size = 17.dp)
+            if (enabled) {
+                MobileVectorIcon(MobileIcon.CHEVRON_RIGHT, MobileTokens.TextSecondary, size = 17.dp)
+            }
         }
     }
 }
@@ -319,6 +332,7 @@ private fun SettingsSwitchRow(
     subtitle: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
+    enabled: Boolean = true,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
         Box(
@@ -336,10 +350,15 @@ private fun SettingsSwitchRow(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(text = title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = MobileTokens.TextPrimary)
+                Text(
+                    text = title,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (enabled) MobileTokens.TextPrimary else MobileTokens.TextMuted,
+                )
                 Text(text = subtitle, fontSize = 12.sp, color = MobileTokens.TextMuted)
             }
-            MobileToggleSwitch(checked = checked, onCheckedChange = onCheckedChange, label = title)
+            MobileToggleSwitch(checked = checked, onCheckedChange = onCheckedChange, label = title, enabled = enabled)
         }
     }
 }
@@ -350,6 +369,7 @@ private fun SettingsServerCard(
     stateHolder: MobileAppStateHolder,
 ) {
     val srv = uiState.activeServer
+    val readonlyKids = uiState.kidsBorrowingPersonalServer
     SettingsGroupCard(
         title = "媒体服务器与多端协同",
         trailing = srv?.let {
@@ -382,15 +402,17 @@ private fun SettingsServerCard(
         SettingsActionRow(
             icon = MobileIcon.SCAN,
             title = "扫码推送配置给客厅电视",
-            subtitle = "扫描电视端配服二维码，一键将服务器推送至 Android TV",
+            subtitle = if (readonlyKids) "儿童只读模式下已锁定，退出儿童模式后可用" else "扫描电视端配服二维码，一键将服务器推送至 Android TV",
             onClick = { stateHolder.openSheet(MobileSheet.PUSH_TO_TV) },
+            enabled = !readonlyKids,
             testTagName = "row_push_tv",
         )
         SettingsActionRow(
             icon = MobileIcon.FILE_TEXT,
             title = "加密配置包导入与导出",
-            subtitle = "多设备跨端迁移配置，导入时自动适配本机网络",
+            subtitle = if (readonlyKids) "儿童只读模式下已锁定，退出儿童模式后可用" else "多设备跨端迁移配置，导入时自动适配本机网络",
             onClick = { stateHolder.openSheet(MobileSheet.CONFIG_TRANSFER) },
+            enabled = !readonlyKids,
             testTagName = "row_config_transfer",
         )
     }
@@ -402,44 +424,51 @@ private fun SettingsRoutesCard(
     stateHolder: MobileAppStateHolder,
 ) {
     val srv = uiState.activeServer ?: return
+    val readonlyKids = uiState.kidsBorrowingPersonalServer
     var showAddRoute by remember { mutableStateOf(false) }
     var routeLabel by remember { mutableStateOf("") }
     var routeUrl by remember { mutableStateOf("") }
 
     SettingsGroupCard(
         title = "多线路测速 · ${srv.name}",
-        trailing = {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                Box(
-                    modifier = Modifier
-                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                        .clickable { showAddRoute = !showAddRoute }
-                        .padding(horizontal = 8.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = if (showAddRoute) "收起" else "+ 线路",
-                        fontSize = 12.5.sp,
-                        color = MobileTokens.TextSecondary,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                        .clickable(enabled = !uiState.routeProbing) { stateHolder.probeActiveServerEndpoints() }
-                        .padding(horizontal = 8.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = if (uiState.routeProbing) "测速中" else "测速",
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MobileTokens.AccentGold,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
+        trailing = if (readonlyKids) {
+            {
+                MobileSpecPill(text = "只读锁定", textColor = MobileTokens.TextMuted)
+            }
+        } else {
+            {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .clickable { showAddRoute = !showAddRoute }
+                            .padding(horizontal = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (showAddRoute) "收起" else "+ 线路",
+                            fontSize = 12.5.sp,
+                            color = MobileTokens.TextSecondary,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .clickable(enabled = !uiState.routeProbing) { stateHolder.probeActiveServerEndpoints() }
+                            .padding(horizontal = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (uiState.routeProbing) "测速中" else "测速",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MobileTokens.AccentGold,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
                 }
             }
         },
@@ -458,24 +487,31 @@ private fun SettingsRoutesCard(
                     reachable = probeByUrl[srv.baseUrl]?.reachable ?: true,
                     active = true,
                     onClick = null,
+                    onDelete = null,
                 )
             } else {
                 endpoints.forEach { ep ->
                     val probe = probeByUrl[ep.baseUrl]
+                    val canDelete = !readonlyKids && !ep.isActiveUrl && endpoints.size > 1
                     RouteTile(
                         label = ep.label,
                         url = ep.baseUrl,
                         latencyMs = probe?.latencyMs ?: ep.lastLatencyMs,
                         reachable = probe?.reachable ?: true,
                         active = ep.isActiveUrl,
-                        onClick = if (ep.isActiveUrl) null else {
+                        onClick = if (ep.isActiveUrl || readonlyKids) null else {
                             { stateHolder.selectServerEndpoint(ep.baseUrl) }
+                        },
+                        onDelete = if (canDelete) {
+                            { stateHolder.removeServerEndpoint(ep.id, ep.baseUrl) }
+                        } else {
+                            null
                         },
                     )
                 }
             }
 
-            if (showAddRoute) {
+            if (showAddRoute && !readonlyKids) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -537,6 +573,7 @@ private fun RouteTile(
     reachable: Boolean,
     active: Boolean,
     onClick: (() -> Unit)?,
+    onDelete: (() -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
@@ -550,7 +587,7 @@ private fun RouteTile(
                 RoundedCornerShape(12.dp),
             )
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(start = 12.dp, end = if (onDelete != null) 4.dp else 12.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -608,6 +645,21 @@ private fun RouteTile(
                     else -> MobileTokens.Error
                 },
             )
+            if (onDelete != null) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onDelete)
+                        .semantics {
+                            role = Role.Button
+                            contentDescription = "删除备用线路 $label"
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    MobileVectorIcon(MobileIcon.TRASH, MobileTokens.Error, size = 16.dp)
+                }
+            }
         }
     }
 }
@@ -709,27 +761,31 @@ private fun SettingsPlaybackCard(
     uiState: MobileUiState,
     stateHolder: MobileAppStateHolder,
 ) {
+    val readonlyKids = uiState.kidsBorrowingPersonalServer
     SettingsGroupCard(title = "播放与字幕") {
         SettingsSwitchRow(
             title = "特效字幕原生渲染",
-            subtitle = "保留动画与蓝光片源的内封字体与 ASS 特效排版",
+            subtitle = if (readonlyKids) "儿童只读模式下已锁定，退出儿童模式后修改" else "保留动画与蓝光片源的内封字体与 ASS 特效排版",
             checked = uiState.corePrefs.enableAssLibass,
+            enabled = !readonlyKids,
             onCheckedChange = { enabled ->
                 stateHolder.updateCorePreferences { it.copy(enableAssLibass = enabled) }
             },
         )
         SettingsSwitchRow(
             title = "自动跳过片头",
-            subtitle = "进入片头章节自动跳过，5 秒内可一键撤销",
+            subtitle = if (readonlyKids) "儿童只读模式下已锁定，退出儿童模式后修改" else "进入片头章节自动跳过，5 秒内可一键撤销",
             checked = uiState.corePrefs.autoSkipIntro,
+            enabled = !readonlyKids,
             onCheckedChange = { enabled ->
                 stateHolder.updateCorePreferences { it.copy(autoSkipIntro = enabled) }
             },
         )
         SettingsSwitchRow(
             title = "剧集自动连播下一集",
-            subtitle = "当前分集播完后自动续播下一集，支持跨季连播",
+            subtitle = if (readonlyKids) "儿童只读模式下已锁定，退出儿童模式后修改" else "当前分集播完后自动续播下一集，支持跨季连播",
             checked = uiState.corePrefs.autoPlayNextEpisode,
+            enabled = !readonlyKids,
             onCheckedChange = { enabled ->
                 stateHolder.updateCorePreferences { it.copy(autoPlayNextEpisode = enabled) }
             },
@@ -748,8 +804,9 @@ private fun SettingsPlaybackCard(
         )
         SettingsSwitchRow(
             title = "跨源跳转凭据保护",
-            subtitle = "视频地址跳转第三方线路时自动隐藏账号信息",
+            subtitle = if (readonlyKids) "儿童只读模式下已锁定，退出儿童模式后修改" else "视频地址跳转第三方线路时自动隐藏账号信息",
             checked = uiState.corePrefs.enableLocalMediaRelay,
+            enabled = !readonlyKids,
             onCheckedChange = { enabled ->
                 stateHolder.updateCorePreferences { it.copy(enableLocalMediaRelay = enabled) }
             },
@@ -793,11 +850,13 @@ private fun SettingsUpdateCard(
     uiState: MobileUiState,
     stateHolder: MobileAppStateHolder,
 ) {
+    val readonlyKids = uiState.kidsBorrowingPersonalServer
     SettingsGroupCard(title = "应用更新与关于") {
         SettingsSwitchRow(
             title = "启动时自动检查更新",
-            subtitle = "优先使用高速镜像通道，异常自动回退官方直连下载",
+            subtitle = if (readonlyKids) "儿童只读模式下已锁定，退出儿童模式后修改" else "优先使用高速镜像通道，异常自动回退官方直连下载",
             checked = uiState.corePrefs.autoCheckUpdate,
+            enabled = !readonlyKids,
             onCheckedChange = { enabled ->
                 stateHolder.updateCorePreferences { it.copy(autoCheckUpdate = enabled) }
             },
@@ -878,6 +937,7 @@ fun MobileSheetHost(
             modifier = Modifier
                 .fillMaxWidth()
                 .widthIn(max = 540.dp)
+                .semantics { paneTitle = title }
                 .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
                 .background(Color(0xFA111218))
                 .border(1.dp, MobileTokens.Hairline, RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
@@ -1221,6 +1281,9 @@ private fun AddServerSheetContent(
     var feedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     var busy by remember { mutableStateOf(false) }
     var plexPinCode by remember { mutableStateOf<String?>(null) }
+    var plexDiscoveredToken by remember { mutableStateOf<String?>(null) }
+    var plexDiscoveredServers by remember { mutableStateOf<List<PlexDiscoveredServer>>(emptyList()) }
+    var showManualPlexForm by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         stateHolder.consumePendingAddServerDraft()?.let { draft ->
@@ -1228,7 +1291,10 @@ private fun AddServerSheetContent(
             displayName = draft.name
             serverUrl = draft.baseUrl
             username = draft.username
-            feedback = true to "已从加密配置包带入「${draft.name}」，请输入密码完成登录"
+            if (draft.serverKind == ServerKind.PLEX) {
+                showManualPlexForm = true
+            }
+            feedback = true to "已从加密配置包带入「${draft.name}」，请输入密码或令牌完成登录"
         }
         lanDiscovery.startScan()
     }
@@ -1287,6 +1353,9 @@ private fun AddServerSheetContent(
                         if (displayName.isBlank()) {
                             displayName = parsed.displayNameHint.orEmpty()
                         }
+                        if (parsed.serverKind == ServerKind.PLEX) {
+                            showManualPlexForm = true
+                        }
                         feedback = true to "已从剪贴板识别 ${parsed.serverKind.displayLabel} 服务器地址"
                     } else {
                         feedback = false to "未在剪贴板中识别到有效的 http/https 媒体服务器地址"
@@ -1317,6 +1386,9 @@ private fun AddServerSheetContent(
                             selectedKind = lan.serverKind
                             serverUrl = lan.url
                             if (displayName.isBlank()) displayName = lan.name
+                            if (lan.serverKind == ServerKind.PLEX) {
+                                showManualPlexForm = true
+                            }
                             feedback = true to "已填入局域网发现地址（${lan.discoverySource}）"
                         }
                         .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -1375,7 +1447,7 @@ private fun AddServerSheetContent(
                 MobileSpecPill(text = "安全授权", textColor = MobileTokens.AccentGold)
             }
             Text(
-                text = "拉起系统浏览器登录 Plex 账号，授权完成后自动发现并接入名下服务器。",
+                text = "拉起系统浏览器登录 Plex 账号，授权完成后自动发现名下服务器并支持自由选服。",
                 fontSize = 12.5.sp,
                 color = MobileTokens.TextSecondary,
             )
@@ -1387,6 +1459,58 @@ private fun AddServerSheetContent(
                     color = MobileTokens.AccentGold,
                 )
             }
+            if (plexDiscoveredServers.isNotEmpty() && plexDiscoveredToken != null) {
+                Text(
+                    text = "发现 ${plexDiscoveredServers.size} 台 Plex 服务器，请选择要接入的服务器：",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MobileTokens.TextPrimary,
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    plexDiscoveredServers.forEach { ps ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 52.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MobileTokens.Surface)
+                                .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(12.dp))
+                                .clickable(enabled = !busy) {
+                                    val tok = plexDiscoveredToken ?: return@clickable
+                                    busy = true
+                                    feedback = null
+                                    stateHolder.connectDiscoveredPlexServer(
+                                        token = tok,
+                                        server = ps,
+                                        onConnected = { srv ->
+                                            busy = false
+                                            plexDiscoveredServers = emptyList()
+                                            plexDiscoveredToken = null
+                                            stateHolder.showToast("已接入 Plex：${srv.name}")
+                                        },
+                                        onError = { msg ->
+                                            busy = false
+                                            feedback = false to msg
+                                        },
+                                    )
+                                }
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(ps.name, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextPrimary, maxLines = 1)
+                                Text(ps.preferredUri, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = MobileTokens.TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            MobileSpecPill(
+                                text = if (ps.isLocal) "局域网" else "公网远程",
+                                textColor = if (ps.isLocal) MobileTokens.Success else MobileTokens.AccentGold,
+                            )
+                        }
+                    }
+                }
+            }
             FeedbackBanner(feedback)
             MobilePrimaryCtaButton(
                 text = if (busy) "正在启动 Plex 授权…" else "通过浏览器授权接入 Plex",
@@ -1395,6 +1519,8 @@ private fun AddServerSheetContent(
                 onClick = {
                     busy = true
                     feedback = null
+                    plexDiscoveredServers = emptyList()
+                    plexDiscoveredToken = null
                     stateHolder.launchAction {
                         stateHolder.startPlexOAuth().onSuccess { pin ->
                             busy = false
@@ -1406,6 +1532,12 @@ private fun AddServerSheetContent(
                                 onConnected = { srv ->
                                     plexPinCode = null
                                     stateHolder.showToast("已接入 Plex：${srv.name}")
+                                },
+                                onMultipleServersDiscovered = { tok, list ->
+                                    plexPinCode = null
+                                    plexDiscoveredToken = tok
+                                    plexDiscoveredServers = list
+                                    feedback = true to "授权成功，请在上方选择要接入的 Plex 服务器"
                                 },
                                 onError = { msg ->
                                     plexPinCode = null
@@ -1420,6 +1552,106 @@ private fun AddServerSheetContent(
                 },
                 modifier = Modifier.fillMaxWidth(),
             )
+            MobileTonalButton(
+                text = if (showManualPlexForm) "收起手动地址与 Token 连接" else "或手动填写服务器地址与 X-Plex-Token",
+                onClick = { showManualPlexForm = !showManualPlexForm },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (showManualPlexForm || serverUrl.isNotBlank()) {
+            MobileTextField(
+                value = displayName,
+                onValueChange = { displayName = it },
+                label = "服务器备注（选填）",
+                placeholder = "例如：客厅 Plex 主服",
+            )
+            MobileTextField(
+                value = serverUrl,
+                onValueChange = { serverUrl = it },
+                label = "Plex 服务器地址",
+                placeholder = ServerKind.PLEX.urlHint,
+                keyboardType = KeyboardType.Uri,
+                testTagName = "input_plex_url",
+            )
+            MobileTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = "X-Plex-Token",
+                placeholder = "请输入 Plex 访问令牌",
+                isPassword = !showPassword,
+                imeAction = ImeAction.Done,
+                onImeAction = {
+                    focusManager.clearFocus()
+                    keyboardController?.hide()
+                },
+                trailing = {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clickable { showPassword = !showPassword }
+                            .semantics { contentDescription = if (showPassword) "隐藏令牌" else "显示令牌" },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        MobileVectorIcon(
+                            if (showPassword) MobileIcon.EYE_OFF else MobileIcon.EYE,
+                            MobileTokens.TextSecondary,
+                            size = 18.dp,
+                        )
+                    }
+                },
+                testTagName = "input_plex_token",
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                MobileTonalButton(
+                    text = "测试连接",
+                    enabled = !busy && serverUrl.isNotBlank(),
+                    onClick = {
+                        busy = true
+                        feedback = null
+                        stateHolder.launchAction {
+                            stateHolder.verifyServer(serverUrl.trim(), ServerKind.PLEX).onSuccess { info ->
+                                busy = false
+                                if (displayName.isBlank()) displayName = info.serverName
+                                feedback = true to "连接成功：${info.serverName}（v${info.version}）"
+                            }.onFailure { err ->
+                                busy = false
+                                feedback = false to redactSensitiveText(err.message ?: "连接失败，请检查地址与网络")
+                            }
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                MobilePrimaryCtaButton(
+                    text = if (busy) "连接中…" else "保存并连接",
+                    enabled = !busy && serverUrl.isNotBlank() && password.isNotBlank(),
+                    onClick = {
+                        busy = true
+                        feedback = null
+                        stateHolder.launchAction {
+                            stateHolder.addAndLoginServer(
+                                ServerLoginRequest(
+                                    serverKind = ServerKind.PLEX,
+                                    serverUrl = serverUrl.trim(),
+                                    username = "Plex",
+                                    password = password.trim(),
+                                    displayName = displayName.trim().takeIf { it.isNotEmpty() },
+                                    proxyUrl = null,
+                                ),
+                            ).onSuccess { srv ->
+                                busy = false
+                                stateHolder.showToast("已接入 Plex：${srv.name}")
+                            }.onFailure { err ->
+                                busy = false
+                                feedback = false to redactSensitiveText(err.message ?: "连接 Plex 失败，请检查地址与 Token")
+                            }
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+            }
         }
     } else {
         MobileTextField(
@@ -1598,9 +1830,29 @@ private fun OfflineManagerSheetContent(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                Box(
+                    modifier = Modifier
+                        .width(64.dp)
+                        .height(38.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MobileTokens.Surface)
+                        .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(8.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (!rec.posterUrl.isNullOrBlank()) {
+                        AsyncImage(
+                            model = rec.posterUrl,
+                            contentDescription = rec.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        MobileVectorIcon(MobileIcon.PLAY, MobileTokens.TextMuted, size = 14.dp)
+                    }
+                }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(rec.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     if (!rec.subtitle.isNullOrBlank()) {
@@ -1710,6 +1962,7 @@ private fun PushToTvSheetLayout(
     var displayName by remember(active?.id) { mutableStateOf(active?.name.orEmpty()) }
     var includeTvProxy by remember { mutableStateOf(false) }
     var tvProxyDraft by remember { mutableStateOf("") }
+    var showAdvancedFields by remember(active?.id) { mutableStateOf(active == null) }
     var feedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     var pushing by remember { mutableStateOf(false) }
     var showScanner by remember { mutableStateOf(true) }
@@ -1748,9 +2001,102 @@ private fun PushToTvSheetLayout(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(scrollState)
-                    .padding(horizontal = 18.dp, vertical = 12.dp),
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                // Compact selected server summary card at top (zero redundant form clutter on first screen)
+                if (active != null) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(MobileTokens.SurfaceElevated)
+                            .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(14.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Box(modifier = Modifier.size(9.dp).clip(CircleShape).background(mobileServerAccent(serverKind)))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "推送服务器：${displayName.ifBlank { serverKind.displayLabel }}",
+                                        fontSize = 13.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MobileTokens.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = "${serverKind.displayLabel} · $username · $serverUrl",
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MobileTokens.TextMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                                    .clickable { showAdvancedFields = !showAdvancedFields },
+                                contentAlignment = Alignment.CenterEnd,
+                            ) {
+                                Text(
+                                    text = if (showAdvancedFields) "收起" else "编辑",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MobileTokens.AccentGold,
+                                )
+                            }
+                        }
+                        if (uiState.servers.size > 1) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                uiState.servers.forEach { srv ->
+                                    val picked = srv.id == selectedSourceServerId
+                                    Box(
+                                        modifier = Modifier
+                                            .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                                            .clickable {
+                                                selectedSourceServerId = srv.id
+                                                serverKind = srv.serverKind
+                                                serverUrl = srv.baseUrl
+                                                username = srv.username
+                                                displayName = srv.name
+                                                password = ""
+                                            }
+                                            .semantics {
+                                                role = Role.RadioButton
+                                                this.selected = picked
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        MobileSpecPill(
+                                            text = srv.name,
+                                            textColor = if (picked) MobileTokens.AccentGold else MobileTokens.TextSecondary,
+                                            borderColor = if (picked) Color(0x88F5C542) else MobileTokens.HairlineSubtle,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (showScanner) {
                     TvQrScannerView(
                         onQrScanned = { scanned ->
@@ -1776,109 +2122,72 @@ private fun PushToTvSheetLayout(
                     testTagName = "input_tv_pair_url",
                 )
 
-                Text(
-                    text = "请在家庭 Wi-Fi 内使用，配置仅在局域网内点对点直传至客厅电视。",
-                    fontSize = 11.5.sp,
-                    color = MobileTokens.TextMuted,
-                )
-
-                if (uiState.servers.size > 1) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        uiState.servers.forEach { srv ->
-                            val picked = srv.id == selectedSourceServerId
-                            Box(
-                                modifier = Modifier
-                                    .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
-                                    .clickable {
-                                        selectedSourceServerId = srv.id
-                                        serverKind = srv.serverKind
-                                        serverUrl = srv.baseUrl
-                                        username = srv.username
-                                        displayName = srv.name
-                                        password = ""
-                                    }
-                                    .semantics {
-                                        role = Role.RadioButton
-                                        this.selected = picked
-                                    },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                MobileSpecPill(
-                                    text = srv.name,
-                                    textColor = if (picked) MobileTokens.AccentGold else MobileTokens.TextSecondary,
-                                    borderColor = if (picked) Color(0x88F5C542) else MobileTokens.HairlineSubtle,
-                                )
-                            }
+                // Immediately visible credential confirmation on first screen (zero scrolling needed!)
+                if (canReuseActivePlexToken) {
+                    FeedbackBanner(true to "已自动安全复用本机 Plex 令牌，扫描电视二维码后可直接一键推送")
+                } else {
+                    MobileTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = if (serverKind == ServerKind.PLEX) "Plex 访问令牌" else "确认登录密码（仅直传给客厅电视）",
+                        placeholder = if (serverKind == ServerKind.PLEX) "请输入 X-Plex-Token" else "请输入 $username 的登录密码",
+                        isPassword = true,
+                        testTagName = "input_tv_push_password",
+                    )
+                    if (serverKind != ServerKind.PLEX) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                                .clickable { allowEmptyPassword = !allowEmptyPassword }
+                                .semantics {
+                                    role = Role.Checkbox
+                                    stateDescription = if (allowEmptyPassword) "已勾选无密码账号" else "未勾选无密码账号"
+                                },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "该账号无登录密码（允许空密码推送）",
+                                fontSize = 12.5.sp,
+                                color = MobileTokens.TextSecondary,
+                            )
+                            MobileToggleSwitch(
+                                checked = allowEmptyPassword,
+                                onCheckedChange = { allowEmptyPassword = it },
+                                label = "允许空密码推送",
+                            )
                         }
                     }
                 }
 
-                ProtocolKindSelector(
-                    selectedKind = serverKind,
-                    onSelect = { serverKind = it },
-                )
-
-                MobileTextField(
-                    value = displayName,
-                    onValueChange = { displayName = it },
-                    label = "服务器名称（选填）",
-                    placeholder = "例如：家庭影院主服",
-                )
-                MobileTextField(
-                    value = serverUrl,
-                    onValueChange = { serverUrl = it },
-                    label = "媒体服务器地址",
-                    placeholder = serverKind.urlHint,
-                )
                 if (isLoopbackServer) {
-                    FeedbackBanner(false to "当前地址仅限本机访问，客厅电视无法连接，请改填 NAS 局域网或外网地址")
+                    FeedbackBanner(false to "当前地址仅限本机访问，客厅电视无法连接，请点上方「编辑」改填 NAS 局域网或外网地址")
                 }
-                MobileTextField(
-                    value = username,
-                    onValueChange = { username = it },
-                    label = "用户名",
-                    placeholder = "请输入账号",
-                )
-                MobileTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = if (serverKind == ServerKind.PLEX) "Plex 令牌（同服可留空自动复用）" else "密码 / 访问令牌",
-                    placeholder = if (canReuseActivePlexToken) {
-                        "已登录本机 Plex，留空将自动安全复用令牌"
-                    } else {
-                        "请输入登录密码或令牌"
-                    },
-                    isPassword = true,
-                )
-                if (!canReuseActivePlexToken && serverKind != ServerKind.PLEX) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
-                            .clickable { allowEmptyPassword = !allowEmptyPassword }
-                            .semantics {
-                                role = Role.Checkbox
-                                stateDescription = if (allowEmptyPassword) "已勾选无密码账号" else "未勾选无密码账号"
-                            },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = "该账号无登录密码（允许空密码推送）",
-                            fontSize = 12.5.sp,
-                            color = MobileTokens.TextSecondary,
-                        )
-                        MobileToggleSwitch(
-                            checked = allowEmptyPassword,
-                            onCheckedChange = { allowEmptyPassword = it },
-                            label = "允许空密码推送",
-                        )
-                    }
+
+                if (showAdvancedFields) {
+                    ProtocolKindSelector(
+                        selectedKind = serverKind,
+                        onSelect = { serverKind = it },
+                    )
+                    MobileTextField(
+                        value = displayName,
+                        onValueChange = { displayName = it },
+                        label = "服务器名称（选填）",
+                        placeholder = "例如：家庭影院主服",
+                    )
+                    MobileTextField(
+                        value = serverUrl,
+                        onValueChange = { serverUrl = it },
+                        label = "媒体服务器地址",
+                        placeholder = serverKind.urlHint,
+                    )
+                    MobileTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = "用户名",
+                        placeholder = "请输入账号",
+                    )
                 }
 
                 Row(
@@ -1902,19 +2211,23 @@ private fun PushToTvSheetLayout(
                     )
                 }
 
-                Spacer(Modifier.height(28.dp))
+                Text(
+                    text = "请在家庭 Wi-Fi 内使用，配置仅在局域网内点对点直传至客厅电视。",
+                    fontSize = 11.5.sp,
+                    color = MobileTokens.TextMuted,
+                )
+                Spacer(Modifier.height(12.dp))
             }
             if (scrollState.canScrollForward) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(54.dp)
+                        .height(36.dp)
                         .background(
                             Brush.verticalGradient(
                                 0.0f to Color.Transparent,
-                                0.45f to Color(0xE6111218),
-                                0.85f to Color(0xFA111218),
+                                0.55f to Color(0xCC111218),
                                 1.0f to Color(0xFA111218),
                             ),
                         ),
@@ -1922,7 +2235,7 @@ private fun PushToTvSheetLayout(
             }
         }
 
-        // Sticky footer so primary submit CTA is ALWAYS visible and guards against silent empty-password push
+        // Sticky footer with self-explanatory CTA text so user NEVER faces a mysterious greyed button
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1936,17 +2249,15 @@ private fun PushToTvSheetLayout(
                     .height(1.dp)
                     .background(MobileTokens.HairlineSubtle),
             )
-            if (tvPairUrl.isNotBlank() && needsPasswordBeforePush) {
-                Text(
-                    text = "请向下滚动填写服务器密码（或勾选无密码账号）后再推送",
-                    fontSize = 11.5.sp,
-                    color = MobileTokens.AccentGold,
-                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp),
-                )
+            val ctaLabel = when {
+                pushing -> "正在推送至客厅电视…"
+                tvPairUrl.isBlank() -> "请先扫描或粘贴电视配服地址"
+                needsPasswordBeforePush -> "请先填写上方登录密码或勾选无密码"
+                else -> "一键推送配置给客厅电视"
             }
             Box(modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp)) {
             MobilePrimaryCtaButton(
-                text = if (pushing) "正在推送至客厅电视…" else "一键推送配置给客厅电视",
+                text = ctaLabel,
                 icon = MobileIcon.SHARE,
                 enabled = !pushing && tvPairUrl.isNotBlank() && serverUrl.isNotBlank() &&
                     (username.isNotBlank() || canReuseActivePlexToken) &&

@@ -393,6 +393,7 @@ private fun MobileRouteContent(
                     stateHolder.selectLibrary(libId)
                     stateHolder.selectTab(MobileTopTab.LIBRARY)
                 },
+                onOpenFavorites = stateHolder::openLibraryFavorites,
                 onRetryHome = { stateHolder.loadHome() },
             )
 
@@ -670,7 +671,7 @@ private fun TabletNavigationRail(
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = if (uiState.kidsModeActive) "儿童" else "我",
+                text = if (uiState.kidsModeActive) "童" else "我",
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = if (uiState.kidsModeActive) MobileTokens.AccentGold else MobileTokens.TextPrimary,

@@ -127,6 +127,7 @@ data class MobileUiState(
     val route: MobileRoute = MobileRoute.Tab(MobileTopTab.HOME),
     val backStack: List<MobileRoute> = emptyList(),
     val activeSheet: MobileSheet? = null,
+    val playerTracksInitialTab: Int = 0,
     val isLoadingBootstrap: Boolean = true,
     val profiles: List<UserProfile> = emptyList(),
     val activeProfile: UserProfile = UserProfile(id = "default", name = "个人空间", isActive = true),
@@ -374,9 +375,11 @@ class MobileAppStateHolder(
                 when (evt) {
                     is io.github.luissuarez.frama.player.ExternalPlayerControlEvent.PlayPauseChanged -> {
                         sessionController.reportPaused(evt.isPaused)
+                        checkpointOfflineInteraction()
                     }
                     is io.github.luissuarez.frama.player.ExternalPlayerControlEvent.Seeked -> {
                         sessionController.reportSeeked(evt.positionMs, evt.isPaused)
+                        checkpointOfflineInteraction(evt.positionMs)
                     }
                 }
             }
@@ -496,6 +499,10 @@ class MobileAppStateHolder(
                 if (activeServer != null) {
                     loadHome()
                     loadServerEndpoints(activeServer.id)
+                    offlineManager.resumeWifiPausedDownloads(
+                        activeProfileId = isolationProfileId,
+                        activeServerId = activeServer.id,
+                    )
                     if (corePrefs.autoCheckUpdate) {
                         scope.launch {
                             delay(3_500L)
@@ -776,7 +783,7 @@ class MobileAppStateHolder(
      */
     fun launchAction(block: suspend CoroutineScope.() -> Unit): Job = scope.launch(block = block)
 
-    fun openSheet(sheet: MobileSheet?) {
+    fun openSheet(sheet: MobileSheet?, initialTracksTab: Int = 0) {
         if (_uiState.value.kidsModeActive) {
             when (sheet) {
                 MobileSheet.ADD_SERVER -> {
@@ -790,11 +797,16 @@ class MobileAppStateHolder(
                 else -> Unit
             }
         }
-        openSheetInternal(sheet)
+        openSheetInternal(sheet, initialTracksTab)
     }
 
-    private fun openSheetInternal(sheet: MobileSheet?) {
-        _uiState.update { it.copy(activeSheet = sheet) }
+    private fun openSheetInternal(sheet: MobileSheet?, initialTracksTab: Int = 0) {
+        _uiState.update {
+            it.copy(
+                activeSheet = sheet,
+                playerTracksInitialTab = if (sheet == MobileSheet.PLAYER_TRACKS) initialTracksTab.coerceIn(0, 2) else 0,
+            )
+        }
         if (sheet == MobileSheet.OTA_UPDATE && _uiState.value.updateInfo == null) {
             checkForUpdates(manual = true)
         }
@@ -1048,6 +1060,27 @@ class MobileAppStateHolder(
 
     fun toggleLibraryFavorites() {
         _uiState.update { it.copy(libraryFavoritesOnly = !it.libraryFavoritesOnly) }
+        loadLibraryItems(reset = true)
+    }
+
+    fun openLibraryFavorites() {
+        val defaultLibId = _uiState.value.selectedLibraryId
+            ?: _uiState.value.homeData?.libraries?.firstOrNull()?.id
+        _uiState.update {
+            it.copy(
+                route = MobileRoute.Tab(MobileTopTab.LIBRARY),
+                backStack = emptyList(),
+                activeSheet = null,
+                selectedLibraryId = defaultLibId,
+                libraryFavoritesOnly = true,
+                libraryUnplayedOnly = false,
+                libraryMinYear = null,
+                libraryMaxYear = null,
+                librarySelectedGenre = null,
+                libraryItems = emptyList(),
+                libraryTotalCount = 0,
+            )
+        }
         loadLibraryItems(reset = true)
     }
 
@@ -1761,6 +1794,37 @@ class MobileAppStateHolder(
      * (used on episode switch, auto-play next, app backgrounding, and player exit) so offline
      * binge-watching NEVER loses progress or misses cloud `Stopped` sync.
      */
+    /**
+     * Immediately persist the current or explicit playback position into local offline index
+     * on interactive user actions (pause, scrub seek, double-tap ±10s, PiP controls, sleep timer)
+     * so killing the process before the 12s periodic tick NEVER loses recent offline progress.
+     */
+    fun checkpointOfflineInteraction(explicitPositionMs: Long? = null) {
+        val offlineRec = _uiState.value.playingOfflineRecord ?: return
+        val posMs = (explicitPositionMs ?: playerEngine.currentPositionMs()).coerceAtLeast(0L)
+        offlineManager.updatePlaybackProgress(offlineRec.key, posMs)
+    }
+
+    private fun lookupPosterUrlForItem(itemId: String, seriesId: String?): String? {
+        val st = _uiState.value
+        val det = st.detail
+        if (det != null && (det.id == itemId || (seriesId != null && det.id == seriesId))) {
+            det.posterUrl?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        st.detailEpisodes.firstOrNull { it.id == itemId }?.posterUrl?.takeIf { it.isNotBlank() }?.let { return it }
+        val home = st.homeData
+        if (home != null) {
+            val allCards = home.resumeItems + home.favoriteItems + home.latestSections.flatMap { it.items }
+            allCards.firstOrNull { it.id == itemId || (seriesId != null && it.id == seriesId) }
+                ?.posterUrl?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        st.libraryItems.firstOrNull { it.id == itemId || (seriesId != null && it.id == seriesId) }
+            ?.posterUrl?.takeIf { it.isNotBlank() }?.let { return it }
+        st.searchResults.firstOrNull { it.id == itemId || (seriesId != null && it.id == seriesId) }
+            ?.posterUrl?.takeIf { it.isNotBlank() }?.let { return it }
+        return null
+    }
+
     fun checkpointActiveOfflineProgress(
         markStopped: Boolean,
         flushIfOnline: Boolean = true,
@@ -1925,7 +1989,10 @@ class MobileAppStateHolder(
                     mediaSourceId = mediaSourceId,
                     maxBitrateBps = maxBitrate,
                 )
-                val enrichedPlan = attachIsolatedLocalSubtitles(resolvedPlan)
+                val poster = resolvedPlan.posterUrl ?: lookupPosterUrlForItem(resolvedPlan.itemId, resolvedPlan.seriesId)
+                val enrichedPlan = attachIsolatedLocalSubtitles(resolvedPlan).let { p ->
+                    if (poster != null && p.posterUrl == null) p.copy(posterUrl = poster) else p
+                }
                 val epCtx = runCatchingCancellable { repository.getEpisodePlaybackContext(itemId) }
                     .getOrDefault(EpisodePlaybackContext())
                 enrichedPlan to epCtx
@@ -1988,6 +2055,12 @@ class MobileAppStateHolder(
             bypassCellularCap = true,
             preferOfflineCache = false,
         )
+    }
+
+    fun persistOriginalCellularQualityAndRetry() {
+        updateCellularQuality(CellularQualityTier.ORIGINAL)
+        retryActivePlaybackOriginalQuality()
+        showToast("已记住：移动网络始终原画播放")
     }
 
     fun playOfflineRecord(
@@ -2201,7 +2274,12 @@ class MobileAppStateHolder(
             }.onFailure { err ->
                 if (playbackGen.get() == gen) {
                     _uiState.update { it.copy(playerLoading = false) }
-                    val canBypass = !bypassCellularCap && resolveCellularMaxBitrateBps(false) != null
+                    val canBypass = !bypassCellularCap &&
+                        resolveCellularMaxBitrateBps(false) != null &&
+                        isCellularBitrateCapError(
+                            err = err,
+                            isOnline = MobileNetworkHelper.isNetworkConnected(appContext),
+                        )
                     if (canBypass) {
                         showToast(
                             err.message ?: "5G 限码下无法切换该版本",
@@ -2348,7 +2426,12 @@ class MobileAppStateHolder(
                 showToast("已下载并切换至字幕：${candidate.name}")
             }.onFailure { err ->
                 if (playbackGen.get() == expectedGen) {
-                    val canBypass = !bypassCellularCap && resolveCellularMaxBitrateBps(false) != null
+                    val canBypass = !bypassCellularCap &&
+                        resolveCellularMaxBitrateBps(false) != null &&
+                        isCellularBitrateCapError(
+                            err = err,
+                            isOnline = MobileNetworkHelper.isNetworkConnected(appContext),
+                        )
                     if (canBypass) {
                         showToast(
                             err.message ?: "字幕已下载，5G 限码下重载失败",
@@ -2368,6 +2451,7 @@ class MobileAppStateHolder(
         val prevMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
         playerEngine.seekTo(targetPositionMs)
         sessionController.reportSeeked(targetPositionMs, isPaused = !playerEngine.state.value.playWhenReady)
+        checkpointOfflineInteraction(targetPositionMs)
         if (isAutomatic) {
             _uiState.update { it.copy(lastIntroSkipPositionMs = prevMs) }
             introUndoClearJob?.cancel()
@@ -2450,6 +2534,7 @@ class MobileAppStateHolder(
                 }
                 playerEngine.pause()
                 sessionController.reportPaused(isPaused = true)
+                checkpointOfflineInteraction()
                 _uiState.update {
                     it.copy(sleepTimerPreset = SleepTimerPreset.OFF, sleepTimerRemainingSec = null)
                 }
@@ -2755,6 +2840,7 @@ class MobileAppStateHolder(
     fun startPollingPlexOAuth(
         pinId: Long,
         onConnected: (ServerProfile) -> Unit,
+        onMultipleServersDiscovered: ((token: String, servers: List<PlexDiscoveredServer>) -> Unit)? = null,
         onError: (String) -> Unit,
     ) {
         plexPollJob?.cancel()
@@ -2766,29 +2852,49 @@ class MobileAppStateHolder(
                     val discovered: List<PlexDiscoveredServer> = runCatchingCancellable {
                         repository.discoverPlexServers(token)
                     }.getOrDefault(emptyList())
-                    val best = discovered.firstOrNull { it.isLocal } ?: discovered.firstOrNull()
-                    if (best == null) {
+                    if (discovered.isEmpty()) {
                         onError("Plex 授权成功，但未发现可用媒体服务器")
                         return@launch
                     }
-                    addAndLoginServer(
-                        ServerLoginRequest(
-                            serverKind = ServerKind.PLEX,
-                            serverUrl = best.preferredUri,
-                            username = "Plex",
-                            password = token,
-                            displayName = best.name,
-                            proxyUrl = null,
-                        ),
-                    ).onSuccess { srv ->
-                        onConnected(srv)
-                    }.onFailure { err ->
-                        onError(redactSensitiveText(err.message ?: "连接 Plex 服务器失败"))
+                    if (discovered.size > 1 && onMultipleServersDiscovered != null) {
+                        onMultipleServersDiscovered(token, discovered)
+                        return@launch
                     }
+                    val target = discovered.first()
+                    connectDiscoveredPlexServer(
+                        token = token,
+                        server = target,
+                        onConnected = onConnected,
+                        onError = onError,
+                    )
                     return@launch
                 }
             }
             onError("Plex 浏览器授权超时，请重新发起")
+        }
+    }
+
+    fun connectDiscoveredPlexServer(
+        token: String,
+        server: PlexDiscoveredServer,
+        onConnected: (ServerProfile) -> Unit,
+        onError: (String) -> Unit,
+    ) {
+        scope.launch {
+            addAndLoginServer(
+                ServerLoginRequest(
+                    serverKind = ServerKind.PLEX,
+                    serverUrl = server.preferredUri,
+                    username = "Plex",
+                    password = token,
+                    displayName = server.name,
+                    proxyUrl = null,
+                ),
+            ).onSuccess { srv ->
+                onConnected(srv)
+            }.onFailure { err ->
+                onError(redactSensitiveText(err.message ?: "连接 Plex 服务器失败"))
+            }
         }
     }
 
@@ -2798,6 +2904,10 @@ class MobileAppStateHolder(
     }
 
     fun switchServer(serverId: String) {
+        if (_uiState.value.kidsBorrowingPersonalServer) {
+            showToast("儿童只读模式下已锁定服务器切换", isError = true)
+            return
+        }
         if (_uiState.value.activeServer?.id == serverId) {
             closeSheet()
             return
@@ -2865,6 +2975,10 @@ class MobileAppStateHolder(
     }
 
     fun removeServer(serverId: String) {
+        if (_uiState.value.kidsBorrowingPersonalServer) {
+            showToast("儿童只读模式下已锁定服务器修改", isError = true)
+            return
+        }
         serverSwitchGen.incrementAndGet()
         endpointGen.incrementAndGet()
         scope.launch {
@@ -3109,24 +3223,79 @@ class MobileAppStateHolder(
     }
 
     fun selectServerEndpoint(rawUrl: String) {
+        if (_uiState.value.kidsBorrowingPersonalServer) {
+            showToast("儿童只读模式下已锁定线路切换", isError = true)
+            return
+        }
         val srvId = _uiState.value.activeServer?.id ?: return
         val gen = endpointGen.incrementAndGet()
         scope.launch {
             runCatchingCancellable { repository.selectServerEndpoint(srvId, rawUrl) }.onSuccess { updated ->
                 if (endpointGen.get() != gen || _uiState.value.activeServer?.id != srvId) return@launch
                 val endpoints = runCatchingCancellable { repository.listServerEndpoints(srvId) }.getOrDefault(emptyList())
+                val currentRoute = _uiState.value.route
+                val currentDetailId = (currentRoute as? MobileRoute.Detail)?.itemId
+                val currentSearchQuery = _uiState.value.searchQuery
+                homeGen.incrementAndGet()
+                libraryGen.incrementAndGet()
+                detailGen.incrementAndGet()
+                searchGen.incrementAndGet()
+                homeNeedsSilentRefresh = false
                 _uiState.update {
                     it.copy(
                         activeServer = updated,
                         serverEndpoints = endpoints,
                         servers = it.servers.map { s -> if (s.id == updated.id) updated else s },
+                        // Purge stale posters & URLs bound to the old LAN/WAN endpoint immediately
+                        homeData = null,
+                        homeError = null,
+                        libraryItems = emptyList(),
+                        libraryTotalCount = 0,
+                        libraryError = null,
+                        searchResults = emptyList(),
+                        detail = if (currentDetailId != null) null else it.detail,
                     )
                 }
                 onActiveServerChanged()
-                showToast("已切换至选定线路")
+                loadHome()
+                if (_uiState.value.selectedLibraryId != null) {
+                    loadLibraryItems(reset = true)
+                }
+                if (currentDetailId != null) {
+                    openDetail(currentDetailId)
+                }
+                if (currentRoute == MobileRoute.Tab(MobileTopTab.SEARCH) && currentSearchQuery.isNotBlank()) {
+                    updateSearchQuery(currentSearchQuery, immediate = true)
+                }
+                showToast("已切换至选定线路并刷新片库")
             }.onFailure { err ->
                 if (endpointGen.get() == gen) {
                     showToast(err.message ?: "切换线路失败", isError = true)
+                }
+            }
+        }
+    }
+
+    fun removeServerEndpoint(endpointId: Long, rawUrl: String) {
+        if (_uiState.value.kidsBorrowingPersonalServer) {
+            showToast("儿童只读模式下已锁定线路修改", isError = true)
+            return
+        }
+        val srvId = _uiState.value.activeServer?.id ?: return
+        val gen = endpointGen.incrementAndGet()
+        scope.launch {
+            runCatchingCancellable { repository.removeServerEndpoint(srvId, endpointId) }.onSuccess { endpoints ->
+                if (endpointGen.get() != gen || _uiState.value.activeServer?.id != srvId) return@launch
+                _uiState.update {
+                    it.copy(
+                        serverEndpoints = endpoints,
+                        routeProbeResults = it.routeProbeResults.filterNot { r -> r.baseUrl == rawUrl },
+                    )
+                }
+                showToast("已删除备用线路")
+            }.onFailure { err ->
+                if (endpointGen.get() == gen) {
+                    showToast(err.message ?: "删除线路失败", isError = true)
                 }
             }
         }

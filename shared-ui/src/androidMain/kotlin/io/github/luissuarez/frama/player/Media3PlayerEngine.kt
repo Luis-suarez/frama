@@ -1680,14 +1680,19 @@ class Media3PlayerEngine(
                 .setMimeType(sub.mimeType)
                 .build()
         }
+        val titleParts = plan.title.split(" · ", limit = 2)
+        val metaBuilder = MediaMetadata.Builder()
+            .setTitle(titleParts.firstOrNull()?.takeIf { it.isNotBlank() } ?: plan.title)
+        titleParts.getOrNull(1)?.takeIf { it.isNotBlank() }?.let { metaBuilder.setSubtitle(it) }
+        plan.posterUrl?.trim()?.takeIf { url ->
+            url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true)
+        }?.let { safePoster ->
+            runCatching { Uri.parse(safePoster) }.getOrNull()?.let { metaBuilder.setArtworkUri(it) }
+        }
         val builder = MediaItem.Builder()
             .setMediaId(plan.itemId)
             .setUri(Uri.parse(selectEffectivePlaybackUrl(plan)))
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle(plan.title)
-                    .build(),
-            )
+            .setMediaMetadata(metaBuilder.build())
             .setSubtitleConfigurations(subtitles)
         if (isHlsStreamUrl(plan.streamUrl)) {
             builder.setMimeType(MimeTypes.APPLICATION_M3U8)

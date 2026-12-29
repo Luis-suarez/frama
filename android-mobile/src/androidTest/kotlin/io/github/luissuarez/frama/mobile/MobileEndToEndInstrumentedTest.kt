@@ -483,6 +483,13 @@ class MobileEndToEndInstrumentedTest {
         assertMinTouchTarget48dp("btn_player_tracks")
         assertMinTouchTarget48dp("btn_player_aspect")
         assertMinTouchTarget48dp("btn_player_exit_fullscreen")
+        // Verify pinned Exit Fullscreen stays strictly inside visible landscape viewport bounds
+        val exitBounds = composeRule.onNodeWithTag("btn_player_exit_fullscreen").getUnclippedBoundsInRoot()
+        val landRootW = composeRule.activity.window.decorView.width / composeRule.density.density
+        assertTrue(
+            "Pinned exit fullscreen button must stay fully visible within viewport (right=${exitBounds.right.value}, rootW=$landRootW)",
+            exitBounds.right.value <= landRootW + 1f,
+        )
         // Verify first-level aspect button cycles mode and restore FIT before bright capture
         composeRule.onNodeWithTag("btn_player_aspect").performClick()
         waitUntil(3_000L) { holder.uiState.value.aspectMode != VideoAspectMode.FIT }
@@ -593,6 +600,7 @@ class MobileEndToEndInstrumentedTest {
 
         composeRule.runOnUiThread { holder.openSheet(MobileSheet.PUSH_TO_TV) }
         Thread.sleep(600L)
+        composeRule.onNodeWithTag("input_tv_push_password").assertIsDisplayed()
         captureStage("phone_12_push_tv", settleMs = 700L)
 
         // 9. Kids Mode atomic isolation + Parental arithmetic lock verification

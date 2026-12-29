@@ -6,7 +6,9 @@ import io.github.luissuarez.frama.domain.OfflineDownloadRecord
 import io.github.luissuarez.frama.domain.OfflineDownloadStatus
 import io.github.luissuarez.frama.domain.SeasonInfo
 import io.github.luissuarez.frama.domain.ServerKind
+import io.github.luissuarez.frama.domain.isAllowedPrivateLanIp
 import io.github.luissuarez.frama.domain.offlineIsolationKey
+import io.github.luissuarez.frama.domain.parseClipboardServerText
 import io.github.luissuarez.frama.mobile.platform.LanServerDiscoveryManager
 import io.github.luissuarez.frama.mobile.platform.LocalSubtitleStore
 import io.github.luissuarez.frama.domain.sortOfflineEpisodeRecords
@@ -289,5 +291,21 @@ class MobileUnitTests {
             EpisodeItem("s2e3", "Ep 3", 2, 3, null, null, 2_400_000L, 0L, 0.0),
         )
         assertEquals("s2e2", MobileAppStateHolder.pickBestEpisodeFromList(s2Eps)?.id)
+    }
+
+    @Test
+    fun lanIpGuardRejectsAlibabaMetadataEndpointInsideCgnat() {
+        assertFalse(isAllowedPrivateLanIp("100.100.100.200"))
+        assertFalse(isAllowedPrivateLanIp("169.254.169.254"))
+        assertTrue(isAllowedPrivateLanIp("100.64.0.1"))
+        assertTrue(isAllowedPrivateLanIp("192.168.1.20"))
+    }
+
+    @Test
+    fun clipboardParserRecognizesPlexUrlWithDefaultPort() {
+        val parsed = parseClipboardServerText("Plex 主服 http://192.168.1.50:32400")
+        assertNotNull(parsed)
+        assertEquals(ServerKind.PLEX, parsed!!.serverKind)
+        assertEquals("http://192.168.1.50:32400", parsed.serverUrl)
     }
 }

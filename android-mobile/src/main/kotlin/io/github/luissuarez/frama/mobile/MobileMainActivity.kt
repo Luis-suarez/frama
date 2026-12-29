@@ -128,6 +128,7 @@ class MobileMainActivity : ComponentActivity() {
                         engine.play()
                         sessionController?.reportPaused(false)
                     }
+                    stateHolder?.checkpointOfflineInteraction()
                     updatePipParams()
                 }
                 ACTION_PIP_REWIND_10 -> {
@@ -135,12 +136,14 @@ class MobileMainActivity : ComponentActivity() {
                     val target = (engine.currentPositionMs() - 10_000L).coerceIn(0L, dur)
                     engine.seekTo(target)
                     sessionController?.reportSeeked(target, isPaused = !engine.state.value.playWhenReady)
+                    stateHolder?.checkpointOfflineInteraction(target)
                 }
                 ACTION_PIP_FORWARD_10 -> {
                     val dur = engine.progress.value.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
                     val target = (engine.currentPositionMs() + 10_000L).coerceIn(0L, dur)
                     engine.seekTo(target)
                     sessionController?.reportSeeked(target, isPaused = !engine.state.value.playWhenReady)
+                    stateHolder?.checkpointOfflineInteraction(target)
                 }
             }
         }
@@ -388,6 +391,7 @@ class MobileMainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         pipDismissedPendingStop = false
+        io.github.luissuarez.frama.mobile.platform.FramaOfflineDownloadService.promoteIfPending(this)
     }
 
     override fun onStop() {

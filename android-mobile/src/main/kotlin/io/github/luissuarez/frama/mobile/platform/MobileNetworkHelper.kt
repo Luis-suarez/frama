@@ -25,6 +25,11 @@ object MobileNetworkHelper {
             ?: return false
         val active = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(active) ?: return false
+        // Unified metered-network check aligned with AndroidNetworkMonitor:
+        // protects BOTH cellular 5G/4G AND personal-hotspot metered Wi-Fi from burning data caps.
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) {
+            return true
+        }
         val hasCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
         val hasWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
