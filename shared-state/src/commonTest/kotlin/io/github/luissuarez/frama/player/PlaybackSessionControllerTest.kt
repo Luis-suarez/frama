@@ -37,6 +37,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -414,6 +415,61 @@ class PlaybackSessionControllerTest {
         // Next call after transient outage resolves succeeds!
         ctrl2.recordPlaybackFailureManaged(reportId = 77L, input = sample).join()
         assertEquals(2, recordedFailures.size)
+    }
+
+    @Test
+    fun reloadActivePlanPreservesCloudSessionWithoutPrematureStopped() = runTest {
+        val events = mutableListOf<PlaybackEventInput>()
+        val repo = FakeRecordingRepository(events = events, recordedFailures = mutableListOf())
+        val engine = FakePlayerEngine()
+        val controller = PlaybackSessionController(
+            repository = repo,
+            engine = engine,
+            appScope = this,
+        )
+        val initialPlan = PlaybackPlan(
+            itemId = "movie-1",
+            title = "Orbital Horizon",
+            streamUrl = "https://media.example/stream.mkv",
+            playSessionId = "ps-1",
+            mediaSourceId = "src-1",
+            clientSessionId = "cid-live-1",
+        )
+        controller.startSession(initialPlan, startPositionMs = 0L, autoPlay = true)
+        runCurrent()
+        assertEquals(listOf(PlaybackEventKind.START), events.map { it.kind })
+
+        val updatedPlan = initialPlan.copy(
+            externalSubtitles = listOf(
+                ExternalSubtitle(
+                    id = "local-1",
+                    label = "本地特效字幕.ass",
+                    language = "zho",
+                    format = "ASS",
+                    mimeType = "text/x-ssa",
+                    url = "file:///data/local_subtitles/sub1.ass",
+                ),
+            ),
+        )
+        assertTrue(controller.reloadActivePlan(updatedPlan, startPositionMs = 120_000L, autoPlay = true))
+        runCurrent()
+        // Hot-reloading local subtitles MUST NOT emit STOPPED or duplicate START on the same session!
+        assertEquals(listOf(PlaybackEventKind.START), events.map { it.kind })
+        assertFalse(controller.isSessionTerminated())
+
+        // Subsequent periodic progress & final stop continue reporting normally on cid-live-1.
+        engine.simulatedPositionMs = 150_000L
+        controller.reportPeriodicProgress(isPaused = false)
+        runCurrent()
+        engine.simulatedPositionMs = 300_000L
+        controller.finishSession(releaseEngine = false)
+        runCurrent()
+        assertEquals(
+            listOf(PlaybackEventKind.START, PlaybackEventKind.PROGRESS, PlaybackEventKind.STOPPED),
+            events.map { it.kind },
+        )
+        // Once terminated, reloadActivePlan returns false so callers know to resolve a fresh session.
+        assertFalse(controller.reloadActivePlan(updatedPlan, startPositionMs = 300_000L, autoPlay = true))
     }
 
     @Test

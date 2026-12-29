@@ -173,9 +173,16 @@ class FramaMediaPlaybackService : MediaSessionService() {
         if (player != null) {
             bindPlayer(player)
         } else {
+            mediaSession?.let { old ->
+                runCatching { removeSession(old) }
+                runCatching { old.release() }
+            }
+            mediaSession = null
+            boundPlayer = null
             if (ensureFg) {
                 runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             }
+            cancelFallbackNotification()
             stopSelf(startId)
         }
         return START_NOT_STICKY

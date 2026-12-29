@@ -765,17 +765,24 @@ class MobileAppStateHolder(
             is MobileRoute.Player -> {
                 // Auto-recover from transient tunnel/outage playback failure once connectivity returns,
                 // covering BOTH resolution-stage errors (`uiState.playerError`) AND mid-stream Media3
-                // errors (`playerEngine.state.value.errorMessage`), while preserving active edition & position.
+                // errors (`playerEngine.state.value.errorMessage`), AND also auto-recovering a 5G
+                // bitrate-cap screen once the phone returns to unmetered Wi-Fi.
+                val blockedByStillOnMeteredCap =
+                    st.playerErrorCanBypassCellularCap && MobileNetworkHelper.isOnMeteredCellular(appContext)
                 val hasRecoverablePlayerErr =
                     (st.playerError != null || playerEngine.state.value.errorMessage != null) &&
-                        !st.playerErrorCanBypassCellularCap
+                        !blockedByStillOnMeteredCap
                 if (hasRecoverablePlayerErr && st.playingOfflineRecord == null) {
-                    val targetItemId = st.activePlan?.itemId?.takeIf { it.isNotBlank() } ?: r.itemId
-                    val targetSourceId = st.activePlan?.mediaSourceId?.takeIf { it.isNotBlank() } ?: r.mediaSourceId
-                    val resumePosMs = playerEngine.currentPositionMs().takeIf { it > 0L }
+                    val matchingPlan = st.activePlan?.takeIf { it.itemId == r.itemId }
+                    val targetSourceId = matchingPlan?.mediaSourceId?.takeIf { it.isNotBlank() } ?: r.mediaSourceId
+                    val resumePosMs = if (matchingPlan != null) {
+                        playerEngine.currentPositionMs().takeIf { it > 0L }
+                    } else {
+                        null
+                    }
                     showToast("网络已恢复，正在自动续播...")
                     playItem(
-                        itemId = targetItemId,
+                        itemId = r.itemId,
                         mediaSourceId = targetSourceId,
                         preferOfflineCache = false,
                         overrideResumePositionMs = resumePosMs,
@@ -2887,21 +2894,30 @@ class MobileAppStateHolder(
         }
     }
 
-    private fun lookupCloudResumePositionMs(itemId: String): Long {
+    private fun lookupCloudResumeState(itemId: String): CloudResumeState {
         val st = _uiState.value
-        if (st.kidsBorrowingPersonalServer) return 0L
-        val fromDetail = st.detail?.takeIf { it.id == itemId && !it.isPlayed }?.resumePositionMs ?: 0L
-        val fromDetailEp = st.detailEpisodes.firstOrNull {
-            it.id == itemId && (it.playedPercentage ?: 0.0) < 95.0
-        }?.resumePositionMs ?: 0L
-        val fromPlayerEp = st.playerSeasonEpisodes.firstOrNull {
-            it.id == itemId && (it.playedPercentage ?: 0.0) < 95.0
-        }?.resumePositionMs ?: 0L
-        val fromCtxEp = st.episodeContext.seasonEpisodes.firstOrNull {
-            it.id == itemId && (it.playedPercentage ?: 0.0) < 95.0
-        }?.resumePositionMs ?: 0L
-        val fromHome = st.homeData?.resumeItems?.firstOrNull { it.id == itemId }?.resumePositionMs ?: 0L
-        return maxOf(fromDetail, fromDetailEp, fromPlayerEp, fromCtxEp, fromHome)
+        if (st.kidsBorrowingPersonalServer) return CloudResumeState.Unknown
+        val detMatch = st.detail?.takeIf { it.id == itemId }
+        val epMatches = listOfNotNull(
+            st.detailEpisodes.firstOrNull { it.id == itemId },
+            st.playerSeasonEpisodes.firstOrNull { it.id == itemId },
+            st.episodeContext.seasonEpisodes.firstOrNull { it.id == itemId },
+        )
+        val homeMatch = st.homeData?.resumeItems?.firstOrNull { it.id == itemId }
+        val isCloudCompleted = (detMatch?.isPlayed == true) ||
+            epMatches.any { (it.playedPercentage ?: 0.0) >= 95.0 }
+        val maxInProgressMs = maxOf(
+            detMatch?.takeIf { !it.isPlayed }?.resumePositionMs ?: 0L,
+            epMatches.maxOfOrNull { ep ->
+                if ((ep.playedPercentage ?: 0.0) < 95.0) ep.resumePositionMs else 0L
+            } ?: 0L,
+            homeMatch?.resumePositionMs ?: 0L,
+        )
+        return when {
+            isCloudCompleted -> CloudResumeState.Completed
+            maxInProgressMs > 0L -> CloudResumeState.InProgress(maxInProgressMs)
+            else -> CloudResumeState.Unknown
+        }
     }
 
     fun playItem(
@@ -2934,15 +2950,25 @@ class MobileAppStateHolder(
             )
             if (cached != null) {
                 val sameActiveSrv = activeSrvId == cached.serverId
-                val cloudResumeMs = if (startFromBeginning || !sameActiveSrv) 0L else lookupCloudResumePositionMs(itemId)
-                val mergedResumeMs = if (startFromBeginning) 0L else maxOf(cached.lastPositionMs, cloudResumeMs)
-                if (!startFromBeginning && mergedResumeMs > cached.lastPositionMs) {
-                    offlineManager.updatePlaybackProgress(cached.key, mergedResumeMs)
+                val cloudState = if (startFromBeginning || !sameActiveSrv) {
+                    CloudResumeState.Unknown
+                } else {
+                    lookupCloudResumeState(itemId)
+                }
+                val resolvedResumeMs = resolveOfflinePlaybackStartPositionMs(
+                    startFromBeginning = startFromBeginning,
+                    localResumeMs = cached.lastPositionMs,
+                    cloudState = cloudState,
+                )
+                if (resolvedResumeMs != cached.lastPositionMs &&
+                    (cloudState is CloudResumeState.Completed || resolvedResumeMs > cached.lastPositionMs)
+                ) {
+                    offlineManager.updatePlaybackProgress(cached.key, resolvedResumeMs)
                 }
                 playOfflineRecord(
                     record = cached,
-                    startFromBeginning = startFromBeginning,
-                    overrideResumePositionMs = if (startFromBeginning) 0L else mergedResumeMs,
+                    startFromBeginning = startFromBeginning || cloudState is CloudResumeState.Completed,
+                    overrideResumePositionMs = resolvedResumeMs,
                 )
                 showToast("已从本地离线缓存直读（免流量）")
                 return
@@ -2985,6 +3011,9 @@ class MobileAppStateHolder(
                 route = MobileRoute.Player(itemId = itemId, mediaSourceId = mediaSourceId),
                 backStack = nextStack,
                 activeSheet = null,
+                // Clear stale previous-episode activePlan when switching items so a resolution error
+                // NEVER causes retry or network-restore to fall back to the previous episode.
+                activePlan = if (it.activePlan?.itemId == itemId) it.activePlan else null,
                 playerLoading = true,
                 playerError = null,
                 playerErrorCanBypassCellularCap = false,
@@ -3140,11 +3169,18 @@ class MobileAppStateHolder(
             overrideResumePositionMs != null -> overrideResumePositionMs
             _uiState.value.activeServer?.id == latestRecord.serverId -> {
                 val targetId = latestRecord.episodeId ?: latestRecord.itemId
-                val merged = maxOf(latestRecord.lastPositionMs, lookupCloudResumePositionMs(targetId))
-                if (merged > latestRecord.lastPositionMs) {
-                    offlineManager.updatePlaybackProgress(latestRecord.key, merged)
+                val cloudState = lookupCloudResumeState(targetId)
+                val resolvedMs = resolveOfflinePlaybackStartPositionMs(
+                    startFromBeginning = false,
+                    localResumeMs = latestRecord.lastPositionMs,
+                    cloudState = cloudState,
+                )
+                if (resolvedMs != latestRecord.lastPositionMs &&
+                    (cloudState is CloudResumeState.Completed || resolvedMs > latestRecord.lastPositionMs)
+                ) {
+                    offlineManager.updatePlaybackProgress(latestRecord.key, resolvedMs)
                 }
-                merged
+                resolvedMs
             }
             else -> latestRecord.lastPositionMs
         }
@@ -3538,13 +3574,42 @@ class MobileAppStateHolder(
                     }
                     playerEngine.load(updatedPlan, resumeMs, autoPlay = wasPlaying)
                 } else {
-                    sessionController.startSession(updatedPlan, resumeMs, autoPlay = wasPlaying)
                     persistSubtitleSelectionMemory(
                         plan = updatedPlan,
                         externalId = "local-${added.id}",
                         label = added.label,
                         language = LocalSubtitleStore.inferSubtitleLanguage(added.label),
                     )
+                    // Hot-reload inside the live cloud session without emitting a premature STOPPED
+                    // on the same clientSessionId; only resolve a fresh session if already terminated.
+                    if (!sessionController.reloadActivePlan(updatedPlan, resumeMs, autoPlay = wasPlaying)) {
+                        runCatchingCancellable {
+                            val fresh = sessionController.resolvePlaybackManaged(
+                                itemId = plan.itemId,
+                                mediaSourceId = plan.mediaSourceId,
+                                maxBitrateBps = resolveCellularMaxBitrateBps(bypassCellularCap = false),
+                            )
+                            val poster = fresh.posterUrl ?: plan.posterUrl ?: lookupPosterUrlForItem(fresh.itemId, fresh.seriesId)
+                            attachIsolatedLocalSubtitles(fresh).let { p ->
+                                p.copy(
+                                    posterUrl = p.posterUrl ?: poster,
+                                    rememberedSelection = updatedPlan.rememberedSelection,
+                                )
+                            }
+                        }.onSuccess { freshPlan ->
+                            if (playbackGen.get() == expectedGen &&
+                                _uiState.value.route is MobileRoute.Player &&
+                                _uiState.value.activePlan?.itemId == plan.itemId
+                            ) {
+                                _uiState.update { it.copy(activePlan = freshPlan) }
+                                sessionController.startSession(freshPlan, resumeMs, autoPlay = wasPlaying)
+                            } else {
+                                sessionController.revokeDiscardedPlan(freshPlan)
+                            }
+                        }.onFailure {
+                            playerEngine.load(updatedPlan, resumeMs, autoPlay = wasPlaying)
+                        }
+                    }
                 }
                 showToast("已导入并切换至本地字幕：${added.label}")
             }.onFailure { err ->
@@ -3740,8 +3805,37 @@ class MobileAppStateHolder(
         _uiState.update { it.copy(activePlan = stripped, playerLocalSubtitles = remaining) }
         if (_uiState.value.playingOfflineRecord != null) {
             playerEngine.load(stripped, resumeMs, autoPlay = wasPlaying)
-        } else {
-            sessionController.startSession(stripped, resumeMs, autoPlay = wasPlaying)
+        } else if (!sessionController.reloadActivePlan(stripped, resumeMs, autoPlay = wasPlaying)) {
+            val expectedGen = playbackGen.get()
+            subtitleOpJob?.cancel()
+            subtitleOpJob = scope.launch {
+                runCatchingCancellable {
+                    val fresh = sessionController.resolvePlaybackManaged(
+                        itemId = plan.itemId,
+                        mediaSourceId = plan.mediaSourceId,
+                        maxBitrateBps = resolveCellularMaxBitrateBps(bypassCellularCap = false),
+                    )
+                    val poster = fresh.posterUrl ?: plan.posterUrl ?: lookupPosterUrlForItem(fresh.itemId, fresh.seriesId)
+                    attachIsolatedLocalSubtitles(fresh).let { p ->
+                        p.copy(
+                            posterUrl = p.posterUrl ?: poster,
+                            rememberedSelection = cleanedMem,
+                        )
+                    }
+                }.onSuccess { freshPlan ->
+                    if (playbackGen.get() == expectedGen &&
+                        _uiState.value.route is MobileRoute.Player &&
+                        _uiState.value.activePlan?.itemId == plan.itemId
+                    ) {
+                        _uiState.update { it.copy(activePlan = freshPlan) }
+                        sessionController.startSession(freshPlan, resumeMs, autoPlay = wasPlaying)
+                    } else {
+                        sessionController.revokeDiscardedPlan(freshPlan)
+                    }
+                }.onFailure {
+                    playerEngine.load(stripped, resumeMs, autoPlay = wasPlaying)
+                }
+            }
         }
         showToast("已移除本地字幕")
     }
@@ -3966,16 +4060,20 @@ class MobileAppStateHolder(
     fun playEpisodePreservingOnlineEdition(episodeId: String, startFromBeginning: Boolean = false) {
         val st = _uiState.value
         val plan = st.activePlan
-        val activeEdition = if (st.playingOfflineRecord == null && plan != null && plan.mediaSources.size > 1) {
-            plan.mediaSources.firstOrNull { it.id == plan.mediaSourceId }
-        } else {
-            null
+        val offlineRec = st.playingOfflineRecord
+        val (prefName, prefBadge) = when {
+            offlineRec != null -> offlineRec.mediaSourceName to offlineRec.videoBadge
+            plan != null && plan.mediaSources.size > 1 -> {
+                val activeEdition = plan.mediaSources.firstOrNull { it.id == plan.mediaSourceId }
+                activeEdition?.name to activeEdition?.videoBadge
+            }
+            else -> null to null
         }
         playItem(
             itemId = episodeId,
             startFromBeginning = startFromBeginning,
-            preferredSourceName = activeEdition?.name,
-            preferredSourceBadge = activeEdition?.videoBadge,
+            preferredSourceName = prefName,
+            preferredSourceBadge = prefBadge,
         )
     }
 
@@ -4044,7 +4142,7 @@ class MobileAppStateHolder(
                 if (st.audioOnlyMode) {
                     MobilePlaybackServiceBridge.setKeepAliveForAudioTransition(true)
                 }
-                playItem(onlineNext.id, startFromBeginning = true)
+                playEpisodePreservingOnlineEdition(onlineNext.id, startFromBeginning = true)
                 showToast("正在连播下一集：${onlineNext.title}")
                 return
             }
@@ -5416,6 +5514,11 @@ class MobileAppStateHolder(
                         episodeContext = safeEpCtx,
                         playingOfflineRecord = null,
                         playerLocalSubtitles = localSubs,
+                        playerSeasons = emptyList(),
+                        playerSelectedSeasonId = safeEpCtx.seasonId ?: it.playerSelectedSeasonId,
+                        playerSeasonEpisodes = safeEpCtx.seasonEpisodes.ifEmpty { it.playerSeasonEpisodes },
+                        playerSeasonEpisodesLoading = false,
+                        playerSeasonEpisodesError = null,
                     )
                 }
                 sessionController.startSession(nextPlan, resumeMs, autoPlay = true)
@@ -5444,7 +5547,26 @@ class MobileAppStateHolder(
         }
     }
 
+    internal sealed interface CloudResumeState {
+        data object Unknown : CloudResumeState
+        data object Completed : CloudResumeState
+        data class InProgress(val positionMs: Long) : CloudResumeState
+    }
+
     companion object {
+        internal fun resolveOfflinePlaybackStartPositionMs(
+            startFromBeginning: Boolean,
+            localResumeMs: Long,
+            cloudState: CloudResumeState,
+        ): Long {
+            if (startFromBeginning) return 0L
+            return when (cloudState) {
+                CloudResumeState.Completed -> 0L
+                is CloudResumeState.InProgress -> maxOf(localResumeMs.coerceAtLeast(0L), cloudState.positionMs.coerceAtLeast(0L))
+                CloudResumeState.Unknown -> localResumeMs.coerceAtLeast(0L)
+            }
+        }
+
         internal fun resolveCellularResumeMediaSourceId(
             plan: PlaybackPlan?,
             fallbackSourceId: String?,

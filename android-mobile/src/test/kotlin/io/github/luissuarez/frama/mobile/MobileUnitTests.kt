@@ -1384,4 +1384,44 @@ class MobileUnitTests {
             ),
         )
     }
+
+    @Test
+    fun resolveOfflinePlaybackStartPositionMsHonorsCloudCompletedVsLocalBookmark() {
+        // Finished on living-room TV -> reset stale local 30-min offline bookmark to 0
+        assertEquals(
+            0L,
+            MobileAppStateHolder.resolveOfflinePlaybackStartPositionMs(
+                startFromBeginning = false,
+                localResumeMs = 1_800_000L,
+                cloudState = MobileAppStateHolder.CloudResumeState.Completed,
+            ),
+        )
+        // Cloud in-progress ahead of local -> merge forward
+        assertEquals(
+            2_400_000L,
+            MobileAppStateHolder.resolveOfflinePlaybackStartPositionMs(
+                startFromBeginning = false,
+                localResumeMs = 1_800_000L,
+                cloudState = MobileAppStateHolder.CloudResumeState.InProgress(2_400_000L),
+            ),
+        )
+        // Offline / unknown cloud state -> preserve local offline bookmark
+        assertEquals(
+            1_800_000L,
+            MobileAppStateHolder.resolveOfflinePlaybackStartPositionMs(
+                startFromBeginning = false,
+                localResumeMs = 1_800_000L,
+                cloudState = MobileAppStateHolder.CloudResumeState.Unknown,
+            ),
+        )
+        // Explicit restart always starts at 0
+        assertEquals(
+            0L,
+            MobileAppStateHolder.resolveOfflinePlaybackStartPositionMs(
+                startFromBeginning = true,
+                localResumeMs = 1_800_000L,
+                cloudState = MobileAppStateHolder.CloudResumeState.InProgress(2_400_000L),
+            ),
+        )
+    }
 }

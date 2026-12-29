@@ -946,7 +946,7 @@ fun MobilePlayerScreen(
                     stateHolder = stateHolder,
                     onPlayNextEpisode = {
                         uiState.episodeContext.nextEpisode?.let { nextEp ->
-                            stateHolder.playItem(nextEp.id)
+                            stateHolder.playEpisodePreservingOnlineEdition(nextEp.id)
                         }
                     },
                     modifier = Modifier.align(Alignment.BottomEnd),
@@ -1278,7 +1278,9 @@ fun MobilePlayerScreen(
                                     label = if (isTablet) "下一集" else null,
                                     contentDesc = "播放下一集",
                                     onClick = {
-                                        uiState.episodeContext.nextEpisode?.let { stateHolder.playItem(it.id) }
+                                        uiState.episodeContext.nextEpisode?.let {
+                                            stateHolder.playEpisodePreservingOnlineEdition(it.id)
+                                        }
                                     },
                                 )
                             }
@@ -1717,11 +1719,15 @@ fun MobilePlayerScreen(
                             if (activeOfflineRec != null) {
                                 stateHolder.playOfflineRecord(activeOfflineRec)
                             } else if (route != null) {
-                                val targetItemId = uiState.activePlan?.itemId?.takeIf { it.isNotBlank() } ?: route.itemId
-                                val targetSourceId = uiState.activePlan?.mediaSourceId?.takeIf { it.isNotBlank() } ?: route.mediaSourceId
-                                val resumePosMs = stateHolder.playerEngine.currentPositionMs().takeIf { it > 0L }
+                                val matchingPlan = uiState.activePlan?.takeIf { it.itemId == route.itemId }
+                                val targetSourceId = matchingPlan?.mediaSourceId?.takeIf { it.isNotBlank() } ?: route.mediaSourceId
+                                val resumePosMs = if (matchingPlan != null) {
+                                    stateHolder.playerEngine.currentPositionMs().takeIf { it > 0L }
+                                } else {
+                                    null
+                                }
                                 stateHolder.playItem(
-                                    itemId = targetItemId,
+                                    itemId = route.itemId,
                                     mediaSourceId = targetSourceId,
                                     preferOfflineCache = false,
                                     overrideResumePositionMs = resumePosMs,
@@ -2214,7 +2220,9 @@ private fun PortraitPlayerCompanionPanel(
                             hasNextEpisode = uiState.episodeContext.nextEpisode != null,
                             stateHolder = stateHolder,
                             onPlayNextEpisode = {
-                                uiState.episodeContext.nextEpisode?.let { stateHolder.playItem(it.id) }
+                                uiState.episodeContext.nextEpisode?.let {
+                                    stateHolder.playEpisodePreservingOnlineEdition(it.id)
+                                }
                             },
                         )
                     }

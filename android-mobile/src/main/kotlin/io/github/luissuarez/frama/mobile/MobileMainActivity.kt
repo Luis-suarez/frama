@@ -369,9 +369,7 @@ class MobileMainActivity : ComponentActivity() {
                     windowSizeClass = windowSizeClass,
                     onRequestToggleFullscreen = { fullscreen ->
                         if (fullscreen) {
-                            clearPortraitHoldOrientationListener()
-                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                            setImmersiveSystemBars(true)
+                            enterPhoneFullscreenHoldLandscapeUntilRotated()
                         } else {
                             exitPhoneFullscreenHoldPortraitUntilUpright()
                         }
@@ -483,6 +481,48 @@ class MobileMainActivity : ComponentActivity() {
     private fun clearPortraitHoldOrientationListener() {
         portraitHoldListener?.disable()
         portraitHoldListener = null
+    }
+
+    /**
+     * Symmetric counterpart to [exitPhoneFullscreenHoldPortraitUntilUpright]:
+     * when manually tapping Fullscreen on an auto-rotate phone, pin landscape until the user
+     * physically rotates the phone into a landscape angle (90°±28° or 270°±28°), then release
+     * back to UNSPECIFIED so rotating upright later naturally returns to portrait companion mode.
+     * When system auto-rotate is OFF, keep SENSOR_LANDSCAPE pinned until explicit exit.
+     */
+    private fun enterPhoneFullscreenHoldLandscapeUntilRotated() {
+        clearPortraitHoldOrientationListener()
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        setImmersiveSystemBars(true)
+        val systemAutoRotateEnabled = runCatching {
+            android.provider.Settings.System.getInt(
+                contentResolver,
+                android.provider.Settings.System.ACCELEROMETER_ROTATION,
+                1,
+            ) != 0
+        }.getOrDefault(true)
+        if (!systemAutoRotateEnabled) return
+        val listener = object : OrientationEventListener(this) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN) return
+                val cur = stateHolder?.uiState?.value
+                if (isDestroyed || isFinishing || cur?.route !is MobileRoute.Player) {
+                    clearPortraitHoldOrientationListener()
+                    return
+                }
+                val isLandscapeAngle = (orientation in 62..118) || (orientation in 242..298)
+                if (isLandscapeAngle && !cur.screenLocked &&
+                    requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                ) {
+                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    clearPortraitHoldOrientationListener()
+                }
+            }
+        }
+        if (listener.canDetectOrientation()) {
+            listener.enable()
+            portraitHoldListener = listener
+        }
     }
 
     /**

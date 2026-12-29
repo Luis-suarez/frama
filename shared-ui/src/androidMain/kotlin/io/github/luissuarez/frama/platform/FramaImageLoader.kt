@@ -30,6 +30,7 @@ import com.google.common.util.concurrent.SettableFuture
 import io.github.luissuarez.frama.domain.ServerAuthContext
 import io.github.luissuarez.frama.player.resolveImageMemoryCacheBytes
 import kotlinx.coroutines.runBlocking
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
 
@@ -50,6 +51,11 @@ object FramaImageLoader {
     @Volatile
     private var singleton: ImageLoader? = null
 
+    private val mediaSessionBitmapLoaders = ConcurrentHashMap<Boolean, BitmapLoader>()
+    private val mediaArtCacheExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "frama-media-art-cache").apply { isDaemon = true }
+    }
+
     fun updateActiveAuthContext(auth: ServerAuthContext?) {
         activeAuthRef.set(auth)
     }
@@ -67,47 +73,46 @@ object FramaImageLoader {
         followSystemProxy: Boolean = false,
     ): BitmapLoader {
         val appContext = context.applicationContext
-        val imageCallFactory = EmbyOriginSafeHttp.createImageCallFactory(
-            followSystemProxy = followSystemProxy,
-        ) { activeAuthRef.get() }
-        val upstreamFactory = OkHttpDataSource.Factory(imageCallFactory)
-        val executor = requireNotNull(DataSourceBitmapLoader.DEFAULT_EXECUTOR_SERVICE.get())
-        val networkDelegate = CacheBitmapLoader(DataSourceBitmapLoader(executor, upstreamFactory))
-        val cacheLookupExecutor = Executors.newSingleThreadExecutor { runnable ->
-            Thread(runnable, "frama-media-art-cache").apply { isDaemon = true }
-        }
-        return object : BitmapLoader {
-            override fun supportsMimeType(mimeType: String): Boolean =
-                networkDelegate.supportsMimeType(mimeType)
+        return mediaSessionBitmapLoaders.computeIfAbsent(followSystemProxy) { followProxy ->
+            val imageCallFactory = EmbyOriginSafeHttp.createImageCallFactory(
+                followSystemProxy = followProxy,
+            ) { activeAuthRef.get() }
+            val upstreamFactory = OkHttpDataSource.Factory(imageCallFactory)
+            val executor = requireNotNull(DataSourceBitmapLoader.DEFAULT_EXECUTOR_SERVICE.get())
+            val networkDelegate = CacheBitmapLoader(DataSourceBitmapLoader(executor, upstreamFactory))
+            object : BitmapLoader {
+                override fun supportsMimeType(mimeType: String): Boolean =
+                    networkDelegate.supportsMimeType(mimeType)
 
-            override fun decodeBitmap(data: ByteArray): ListenableFuture<Bitmap> =
-                networkDelegate.decodeBitmap(data)
+                override fun decodeBitmap(data: ByteArray): ListenableFuture<Bitmap> =
+                    networkDelegate.decodeBitmap(data)
 
-            override fun loadBitmap(uri: Uri): ListenableFuture<Bitmap> {
-                val scheme = uri.scheme
-                if (!scheme.equals("http", ignoreCase = true) && !scheme.equals("https", ignoreCase = true)) {
-                    return SettableFuture.create<Bitmap>().apply {
-                        setException(IllegalArgumentException("Unsupported MediaSession artwork URI scheme"))
+                override fun loadBitmap(uri: Uri): ListenableFuture<Bitmap> {
+                    val scheme = uri.scheme
+                    if (!scheme.equals("http", ignoreCase = true) && !scheme.equals("https", ignoreCase = true)) {
+                        return SettableFuture.create<Bitmap>().apply {
+                            setException(IllegalArgumentException("Unsupported MediaSession artwork URI scheme"))
+                        }
                     }
-                }
-                val resultFuture = SettableFuture.create<Bitmap>()
-                cacheLookupExecutor.execute {
-                    val cachedBitmap = runCatching {
-                        val loader = getOrCreate(appContext, followSystemProxy)
-                        val req = ImageRequest.Builder(appContext)
-                            .data(uri.toString())
-                            .networkCachePolicy(CachePolicy.DISABLED)
-                            .build()
-                        val res = runBlocking { loader.execute(req) }
-                        (res as? SuccessResult)?.image?.toBitmap()
-                    }.getOrNull()
-                    if (cachedBitmap != null) {
-                        resultFuture.set(cachedBitmap)
-                    } else {
-                        resultFuture.setFuture(networkDelegate.loadBitmap(uri))
+                    val resultFuture = SettableFuture.create<Bitmap>()
+                    mediaArtCacheExecutor.execute {
+                        val cachedBitmap = runCatching {
+                            val loader = getOrCreate(appContext, followProxy)
+                            val req = ImageRequest.Builder(appContext)
+                                .data(uri.toString())
+                                .networkCachePolicy(CachePolicy.DISABLED)
+                                .build()
+                            val res = runBlocking { loader.execute(req) }
+                            (res as? SuccessResult)?.image?.toBitmap()
+                        }.getOrNull()
+                        if (cachedBitmap != null) {
+                            resultFuture.set(cachedBitmap)
+                        } else {
+                            resultFuture.setFuture(networkDelegate.loadBitmap(uri))
+                        }
                     }
+                    return resultFuture
                 }
-                return resultFuture
             }
         }
     }

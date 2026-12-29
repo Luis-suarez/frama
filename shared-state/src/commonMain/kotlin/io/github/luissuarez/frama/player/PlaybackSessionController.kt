@@ -139,6 +139,31 @@ class PlaybackSessionController(
         enqueueEvent(plan, PlaybackEventKind.START, clampedStart, isPaused = !autoPlay)
     }
 
+    /**
+     * Hot-reload the native player with an updated [PlaybackPlan] (for example after attaching or
+     * removing a local external subtitle) WITHOUT finalizing the active cloud session or re-emitting
+     * a duplicate START on the same `clientSessionId`. Returns `true` when hot-reloaded in-place,
+     * or `false` if no active non-terminated session matches and the caller should resolve a fresh session.
+     */
+    fun reloadActivePlan(
+        plan: PlaybackPlan,
+        startPositionMs: Long,
+        autoPlay: Boolean = true,
+    ): Boolean {
+        val prev = activePlan ?: return false
+        if (stoppedReported) return false
+        val prevCid = prev.clientSessionId.trim()
+        val nextCid = plan.clientSessionId.trim()
+        if (prevCid.isEmpty() || prevCid != nextCid || prev.playSessionId != plan.playSessionId) {
+            return false
+        }
+        val clampedStart = startPositionMs.coerceAtLeast(0L)
+        activePlan = plan
+        lastKnownPositionMs = clampedStart
+        engine.load(plan, clampedStart, autoPlay = autoPlay)
+        return true
+    }
+
     fun reportPeriodicProgress(isPaused: Boolean) {
         val plan = activePlan ?: return
         if (stoppedReported) return

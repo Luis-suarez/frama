@@ -1661,7 +1661,9 @@ private fun AddServerSheetContent(
                     }
                 }
             }
-            FeedbackBanner(feedback)
+            if (!showManualPlexForm && serverUrl.isBlank()) {
+                FeedbackBanner(feedback)
+            }
             MobilePrimaryCtaButton(
                 text = if (busy) "正在启动 Plex 授权…" else "通过浏览器授权接入 Plex",
                 icon = MobileIcon.EXTERNAL_LINK,
