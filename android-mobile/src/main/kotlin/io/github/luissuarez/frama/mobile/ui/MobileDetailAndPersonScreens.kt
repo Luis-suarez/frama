@@ -151,8 +151,12 @@ fun MobileDetailScreen(
     val effectiveSources = remember(detail.id, uiState.selectedSeasonId, detail.mediaSources, uiState.detailPrimaryEpisodeSources) {
         detail.mediaSources.ifEmpty { uiState.detailPrimaryEpisodeSources }
     }
-    var selectedSourceId by remember(detail.id, uiState.selectedSeasonId, detail.preferredMediaSourceId, effectiveSources) {
-        mutableStateOf(detail.preferredMediaSourceId ?: effectiveSources.firstOrNull()?.id)
+    val rememberedSourceId = detail.preferredMediaSourceId ?: uiState.detailPrimaryEpisodePreferredSourceId
+    var selectedSourceId by remember(detail.id, uiState.selectedSeasonId, rememberedSourceId, effectiveSources) {
+        mutableStateOf(
+            rememberedSourceId?.takeIf { pref -> effectiveSources.any { it.id == pref } }
+                ?: effectiveSources.firstOrNull()?.id,
+        )
     }
     var showSourcePicker by remember(detail.id, uiState.selectedSeasonId) { mutableStateOf(false) }
     var userExplicitlySelectedSource by remember(detail.id, uiState.selectedSeasonId) { mutableStateOf(false) }
@@ -199,11 +203,13 @@ fun MobileDetailScreen(
         },
     )
     val itemOfflineRec = offlineRecords[exactOfflineKey]
-    // When user explicitly picks a different version of a multi-version movie/episode that is not
-    // the cached source, don't mislabel the Download button as "已缓存" — let them cache the new source.
+    val hasMultiSources = effectiveSources.size > 1
+    // When multi-version selection (explicit or remembered) differs from the cached mediaSourceId,
+    // don't mislabel the Download button as "已缓存" — let users replace/cache the selected version.
     val effectiveOfflineRecForAction = itemOfflineRec?.takeIf { rec ->
-        !userExplicitlySelectedSource ||
+        !hasMultiSources ||
             selectedSourceId.isNullOrBlank() ||
+            rec.mediaSourceId.isBlank() ||
             rec.mediaSourceId == selectedSourceId
     }
 
@@ -225,11 +231,12 @@ fun MobileDetailScreen(
         ) {
             onOpenOfflineManager()
         } else {
+            val useSelectedSource = userExplicitlySelectedSource || hasMultiSources
             onDownloadItem(
                 primaryEpisode,
-                if (userExplicitlySelectedSource) selectedSourceId else null,
-                if (userExplicitlySelectedSource) activeSource?.name else null,
-                if (userExplicitlySelectedSource) activeSource?.videoBadge else null,
+                if (useSelectedSource) selectedSourceId else null,
+                if (useSelectedSource) activeSource?.name else null,
+                if (useSelectedSource) activeSource?.videoBadge else null,
             )
         }
     }
@@ -245,10 +252,19 @@ fun MobileDetailScreen(
     }
     val handleDownloadEpisode: (EpisodeItem) -> Unit = { ep ->
         val epKey = offlineIsolationKey(profileId, serverId, seriesId.orEmpty(), ep.id)
-        val epSourceId = if (userExplicitlySelectedSource && ep.id == primaryEpisode?.id) selectedSourceId else null
+        val useSelectedSource = userExplicitlySelectedSource || hasMultiSources
+        val epSourceId = if (useSelectedSource && ep.id == primaryEpisode?.id) selectedSourceId else null
+        val prefName = if (useSelectedSource) activeSource?.name else null
+        val prefBadge = if (useSelectedSource) activeSource?.videoBadge else null
         val epRec = offlineRecords[epKey]
-        val epSameSource = epSourceId == null || epRec?.mediaSourceId == epSourceId
-        val epManageable = epSameSource && (
+        val epSwitchingSource = io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager
+            .isSwitchingOfflinePreferredVersion(
+                existing = epRec,
+                requestedSourceId = epSourceId,
+                preferredSourceName = prefName,
+                preferredSourceBadge = prefBadge,
+            )
+        val epManageable = !epSwitchingSource && (
             epRec?.status == OfflineDownloadStatus.COMPLETED ||
                 epRec?.status == OfflineDownloadStatus.DOWNLOADING ||
                 epRec?.status == OfflineDownloadStatus.QUEUED
@@ -259,17 +275,18 @@ fun MobileDetailScreen(
             onDownloadItem(
                 ep,
                 epSourceId,
-                if (userExplicitlySelectedSource) activeSource?.name else null,
-                if (userExplicitlySelectedSource) activeSource?.videoBadge else null,
+                prefName,
+                prefBadge,
             )
         }
     }
     val handleDownloadSeason: () -> Unit = {
+        val useSelectedSource = userExplicitlySelectedSource || hasMultiSources
         onDownloadSeason(
             primaryEpisode?.id,
-            if (userExplicitlySelectedSource) selectedSourceId else null,
-            if (userExplicitlySelectedSource) activeSource?.name else null,
-            if (userExplicitlySelectedSource) activeSource?.videoBadge else null,
+            if (useSelectedSource) selectedSourceId else null,
+            if (useSelectedSource) activeSource?.name else null,
+            if (useSelectedSource) activeSource?.videoBadge else null,
         )
     }
 
@@ -443,6 +460,9 @@ fun MobileDetailScreen(
                                 profileId = profileId,
                                 serverId = serverId,
                                 primaryEpisodeId = primaryEpisode?.id,
+                                selectedPrimarySourceId = if (userExplicitlySelectedSource || hasMultiSources) selectedSourceId else null,
+                                preferredSourceName = if (userExplicitlySelectedSource || hasMultiSources) activeSource?.name else null,
+                                preferredSourceBadge = if (userExplicitlySelectedSource || hasMultiSources) activeSource?.videoBadge else null,
                                 offlineRecords = offlineRecords,
                                 seasons = uiState.detailSeasons,
                                 selectedSeasonId = uiState.selectedSeasonId,
@@ -561,6 +581,9 @@ fun MobileDetailScreen(
                                 profileId = profileId,
                                 serverId = serverId,
                                 primaryEpisodeId = primaryEpisode?.id,
+                                selectedPrimarySourceId = if (userExplicitlySelectedSource || hasMultiSources) selectedSourceId else null,
+                                preferredSourceName = if (userExplicitlySelectedSource || hasMultiSources) activeSource?.name else null,
+                                preferredSourceBadge = if (userExplicitlySelectedSource || hasMultiSources) activeSource?.videoBadge else null,
                                 offlineRecords = offlineRecords,
                                 seasons = uiState.detailSeasons,
                                 selectedSeasonId = uiState.selectedSeasonId,
@@ -1020,6 +1043,9 @@ private fun DetailSeasonsSection(
     profileId: String,
     serverId: String,
     primaryEpisodeId: String? = null,
+    selectedPrimarySourceId: String? = null,
+    preferredSourceName: String? = null,
+    preferredSourceBadge: String? = null,
     offlineRecords: Map<String, OfflineDownloadRecord>,
     seasons: List<SeasonInfo>,
     selectedSeasonId: String?,
@@ -1140,7 +1166,17 @@ private fun DetailSeasonsSection(
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 episodes.forEach { ep ->
-                    val epOffline = offlineRecords[offlineIsolationKey(profileId, serverId, seriesId, ep.id)]
+                    val rawEpOffline = offlineRecords[offlineIsolationKey(profileId, serverId, seriesId, ep.id)]
+                    val epSourceId = if (ep.id == primaryEpisodeId) selectedPrimarySourceId else null
+                    val epOffline = rawEpOffline?.takeUnless { rec ->
+                        io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager
+                            .isSwitchingOfflinePreferredVersion(
+                                existing = rec,
+                                requestedSourceId = epSourceId,
+                                preferredSourceName = preferredSourceName,
+                                preferredSourceBadge = preferredSourceBadge,
+                            )
+                    }
                     EpisodeRowCard(
                         episode = ep,
                         isPrimaryNext = ep.id == primaryEpisodeId,
@@ -1320,16 +1356,12 @@ private fun EpisodeRowCard(
                     fontWeight = FontWeight.SemiBold,
                     color = MobileTokens.AccentGold,
                 )
-                OfflineDownloadStatus.PAUSED -> Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .background(Color(0x24F5C542))
-                        .border(1.dp, Color(0x66F5C542), CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    MobileVectorIcon(MobileIcon.PAUSE, MobileTokens.AccentGold, size = 13.dp)
-                }
+                OfflineDownloadStatus.PAUSED -> Text(
+                    text = "续传",
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MobileTokens.AccentGold,
+                )
                 OfflineDownloadStatus.FAILED -> Text(
                     text = "重试",
                     fontSize = 10.5.sp,

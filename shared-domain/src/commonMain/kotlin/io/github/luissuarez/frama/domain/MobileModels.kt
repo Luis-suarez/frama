@@ -108,6 +108,7 @@ data class OfflineDownloadRecord(
     val itemId: String,
     val episodeId: String?,
     val mediaSourceId: String,
+    val mediaSourceName: String? = null,
     val title: String,
     val subtitle: String?,
     val posterUrl: String?,
@@ -364,7 +365,7 @@ private val CLIPBOARD_URL_REGEX = Regex(
     RegexOption.IGNORE_CASE,
 )
 private val CLIPBOARD_BARE_HOST_PORT_REGEX = Regex(
-    "(?:^|[\\s,;，；(（:=：\\[【])((?:\\[[0-9a-fA-F:]+\\](?::\\d{2,5})?|(?:(?:\\d{1,3}\\.){3}\\d{1,3}|[a-zA-Z0-9-]+(?:\\.[a-zA-Z0-9-]+)+):\\d{2,5})(?:/[^\\s\"'<>\\u4e00-\\u9fff\\u3000-\\u303f\\uff00-\\uffef]*)?)",
+    "(?:^|[\\s,;，；(（:=：\\[【“‘「『《\\u4e00-\\u9fff])((?:\\[[0-9a-fA-F:]+\\](?::\\d{2,5})?|(?:(?:\\d{1,3}\\.){3}\\d{1,3}|[a-zA-Z0-9-]+(?:\\.[a-zA-Z0-9-]+)+):\\d{2,5})(?:/[^\\s\"'<>\\u4e00-\\u9fff\\u3000-\\u303f\\uff00-\\uffef]*)?)",
 )
 private val CLIPBOARD_USER_REGEX = Regex(
     "(?:账号|账户|用户名|user(?:name)?)\\s*[:=：]\\s*([^\\s,，;；\\n]{1,48})",
@@ -380,7 +381,7 @@ private fun trimClipboardUrlTrailingPunctuation(raw: String): String {
     while (s.isNotEmpty()) {
         val last = s.last()
         val shouldTrim = when (last) {
-            ',', ';', '.', '，', '。', '；', '、', '）', '】', '》', '”', '’', '"', '\'' -> true
+            ',', ';', '.', '，', '。', '；', '、', '）', '】', '》', '”', '’', '」', '』', '"', '\'' -> true
             ')' -> s.count { it == ')' } > s.count { it == '(' }
             ']' -> s.count { it == ']' } > s.count { it == '[' }
             else -> false

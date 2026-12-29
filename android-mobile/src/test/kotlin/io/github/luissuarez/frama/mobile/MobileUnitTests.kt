@@ -1103,5 +1103,105 @@ class MobileUnitTests {
         assertNotNull(barePortlessV6)
         assertEquals("http://[2001:db8::10]", barePortlessV6!!.serverUrl)
         assertEquals("Emby · 2001:db8::10", barePortlessV6.displayNameHint)
+
+        val cnQuotes = io.github.luissuarez.frama.domain.parseClipboardServerText("“192.168.1.10:8096”")
+        assertNotNull(cnQuotes)
+        assertEquals("http://192.168.1.10:8096", cnQuotes!!.serverUrl)
+
+        val cnCornerBracket = io.github.luissuarez.frama.domain.parseClipboardServerText("「nas.local:8096」")
+        assertNotNull(cnCornerBracket)
+        assertEquals("http://nas.local:8096", cnCornerBracket!!.serverUrl)
+
+        val adjacentCjk = io.github.luissuarez.frama.domain.parseClipboardServerText("地址192.168.1.10:8096")
+        assertNotNull(adjacentCjk)
+        assertEquals("http://192.168.1.10:8096", adjacentCjk!!.serverUrl)
+    }
+
+    @Test
+    fun shouldRebuildOnlineSessionOnSeekOrResumeGuardsEndedAndTerminatedOnlineStreams() {
+        // Terminated / ENDED online sessions MUST rebuild a fresh clientSessionId on seek or resume
+        assertTrue(
+            MobileAppStateHolder.shouldRebuildOnlineSessionOnSeekOrResume(
+                isOffline = false,
+                isSessionTerminated = true,
+                transport = io.github.luissuarez.frama.player.TransportState.ENDED,
+            ),
+        )
+        assertTrue(
+            MobileAppStateHolder.shouldRebuildOnlineSessionOnSeekOrResume(
+                isOffline = false,
+                isSessionTerminated = true,
+                transport = io.github.luissuarez.frama.player.TransportState.READY,
+            ),
+        )
+        assertTrue(
+            MobileAppStateHolder.shouldRebuildOnlineSessionOnSeekOrResume(
+                isOffline = false,
+                isSessionTerminated = false,
+                transport = io.github.luissuarez.frama.player.TransportState.ENDED,
+            ),
+        )
+        // Active online session does normal fast in-place seek
+        assertFalse(
+            MobileAppStateHolder.shouldRebuildOnlineSessionOnSeekOrResume(
+                isOffline = false,
+                isSessionTerminated = false,
+                transport = io.github.luissuarez.frama.player.TransportState.PLAYING,
+            ),
+        )
+        // Offline playback NEVER triggers online session rebuild
+        assertFalse(
+            MobileAppStateHolder.shouldRebuildOnlineSessionOnSeekOrResume(
+                isOffline = true,
+                isSessionTerminated = true,
+                transport = io.github.luissuarez.frama.player.TransportState.ENDED,
+            ),
+        )
+    }
+
+    @Test
+    fun isSwitchingOfflinePreferredVersionDetectsMultiEditionSeasonSwitch() {
+        val existing4k = OfflineDownloadRecord(
+            key = "p1::s1::show::ep1",
+            profileId = "p1",
+            serverId = "s1",
+            itemId = "show",
+            episodeId = "ep1",
+            mediaSourceId = "src-4k",
+            mediaSourceName = "4K REMUX 原盘",
+            title = "星环纪元",
+            subtitle = "S01E01",
+            posterUrl = null,
+            localFilePath = "/tmp/ep1.media",
+            videoBadge = "4K HDR10 · HEVC",
+            status = OfflineDownloadStatus.COMPLETED,
+        )
+        // Explicit source ID switch
+        assertTrue(
+            io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager.isSwitchingOfflinePreferredVersion(
+                existing = existing4k,
+                requestedSourceId = "src-1080p",
+                preferredSourceName = null,
+                preferredSourceBadge = null,
+            ),
+        )
+        // Sibling episode season cache switch via preferredSourceName / badge (no explicit epSourceId)
+        assertTrue(
+            io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager.isSwitchingOfflinePreferredVersion(
+                existing = existing4k,
+                requestedSourceId = null,
+                preferredSourceName = "移动轻量版 · 1080p",
+                preferredSourceBadge = "1080p · H264",
+            ),
+        )
+        // Same edition stays untouched
+        assertFalse(
+            io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager.isSwitchingOfflinePreferredVersion(
+                existing = existing4k,
+                requestedSourceId = null,
+                preferredSourceName = "4K REMUX 原盘",
+                preferredSourceBadge = "4K HDR10 · HEVC",
+            ),
+        )
     }
 }

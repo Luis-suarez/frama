@@ -393,12 +393,19 @@ class MobileOfflineDownloadManager(
             isWithinBaseDirForRead(existingFile)
         val requestedSourceId = mediaSourceId?.trim()?.takeIf { it.isNotEmpty() }
         val priorSourceId = existing?.mediaSourceId?.trim()?.takeIf { it.isNotEmpty() }
+        val switchingPreferredVersion = existing != null && isSwitchingOfflinePreferredVersion(
+            existing = existing,
+            requestedSourceId = requestedSourceId,
+            preferredSourceName = preferredSourceName,
+            preferredSourceBadge = preferredSourceBadge,
+        )
         val disposition = resolveExistingOfflineDownloadDisposition(
             existingStatus = existing?.status,
             existingCompletedReadable = existingCompletedReadable,
             existingActiveJob = activeJobs[key]?.isActive == true,
             existingSourceId = priorSourceId,
             requestedSourceId = requestedSourceId,
+            switchingPreferredVersion = switchingPreferredVersion,
         )
         when (disposition) {
             ExistingOfflineDisposition.ALREADY_COMPLETED -> {
@@ -449,8 +456,10 @@ class MobileOfflineDownloadManager(
         val existingPartBytes = if (switchingSource) 0L else (partFile.takeIf { it.isFile }?.length() ?: 0L)
         val safeInitialResume = initialResumePositionMs.coerceAtLeast(0L)
 
+        val cleanPreferredSourceName = preferredSourceName?.trim()?.takeIf { it.isNotEmpty() }
         val initialRecord = existing?.copy(
             mediaSourceId = if (switchingSource) requestedSourceId.orEmpty() else (requestedSourceId ?: existing.mediaSourceId),
+            mediaSourceName = cleanPreferredSourceName ?: if (switchingSource) null else existing.mediaSourceName,
             status = OfflineDownloadStatus.QUEUED,
             downloadedBytes = existingPartBytes,
             totalBytes = if (switchingSource) null else existing.totalBytes,
@@ -469,6 +478,7 @@ class MobileOfflineDownloadManager(
             itemId = itemId,
             episodeId = episodeId,
             mediaSourceId = requestedSourceId.orEmpty(),
+            mediaSourceName = cleanPreferredSourceName,
             title = title,
             subtitle = subtitle,
             posterUrl = posterUrl,
@@ -560,19 +570,38 @@ class MobileOfflineDownloadManager(
                 relayClientSessionId = plan.clientSessionId.takeIf { it.isNotBlank() }
                 // Second line of defense: if resolved plan points to a different mediaSourceId
                 // than the paused `.part` on disk (e.g. sibling preferredName matched another encode),
-                // wipe `.part` before issuing any Range request so bytes NEVER get spliced across encodes.
+                // wipe `.media`, `.part`, associated subtitles, and track memory before any Range request
+                // so bytes NEVER get spliced across encodes.
+                val resolvedSourceName = plan.mediaSources.firstOrNull { it.id == plan.mediaSourceId }
+                    ?.name?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: cleanPreferredSourceName
                 if (priorSourceId != null &&
                     plan.mediaSourceId.isNotBlank() &&
                     plan.mediaSourceId != priorSourceId
                 ) {
                     if (isWithinBaseDirForDelete(finalFile)) runCatching { finalFile.delete() }
                     if (isWithinBaseDirForDelete(partFile)) runCatching { partFile.delete() }
+                    val curSubs = _records.value[key]?.let { rec ->
+                        (rec.localSubtitlePaths + rec.localSubtitleEntries.map { it.localFilePath }).distinct()
+                    }.orEmpty()
+                    curSubs.forEach { path ->
+                        val subFile = File(path)
+                        if (isWithinBaseDirForDelete(subFile)) runCatching { subFile.delete() }
+                    }
+                    prefsStore.clearOfflineTrackSelection(key)
                     updateIfPresent(key) { cur ->
                         cur.copy(
                             mediaSourceId = plan.mediaSourceId,
+                            mediaSourceName = resolvedSourceName ?: cur.mediaSourceName,
+                            localSubtitlePaths = emptyList(),
+                            localSubtitleEntries = emptyList(),
                             downloadedBytes = 0L,
                             totalBytes = null,
                         )
+                    }
+                } else if (resolvedSourceName != null) {
+                    updateIfPresent(key, persist = false) { cur ->
+                        if (cur.mediaSourceName == resolvedSourceName) cur else cur.copy(mediaSourceName = resolvedSourceName)
                     }
                 }
                 // Abort immediately without re-inserting if user cancelled/deleted while resolve blocked.
@@ -1196,6 +1225,7 @@ class MobileOfflineDownloadManager(
                         put("itemId", rec.itemId)
                         rec.episodeId?.let { put("episodeId", it) }
                         put("mediaSourceId", rec.mediaSourceId)
+                        rec.mediaSourceName?.let { put("mediaSourceName", it) }
                         put("title", rec.title)
                         rec.subtitle?.let { put("subtitle", it) }
                         rec.posterUrl?.let { put("posterUrl", it) }
@@ -1315,6 +1345,7 @@ class MobileOfflineDownloadManager(
                             itemId = obj.optString("itemId", ""),
                             episodeId = obj.optString("episodeId").takeIf { it.isNotBlank() },
                             mediaSourceId = obj.optString("mediaSourceId", ""),
+                            mediaSourceName = obj.optString("mediaSourceName").takeIf { it.isNotBlank() },
                             title = obj.optString("title", ""),
                             subtitle = obj.optString("subtitle").takeIf { it.isNotBlank() },
                             posterUrl = obj.optString("posterUrl").takeIf { it.isNotBlank() },
@@ -1410,14 +1441,41 @@ class MobileOfflineDownloadManager(
             return prev != next
         }
 
+        internal fun isSwitchingOfflinePreferredVersion(
+            existing: OfflineDownloadRecord?,
+            requestedSourceId: String?,
+            preferredSourceName: String?,
+            preferredSourceBadge: String?,
+        ): Boolean {
+            if (existing == null) return false
+            val reqId = requestedSourceId?.trim()?.takeIf { it.isNotEmpty() }
+            if (reqId != null) {
+                return isSwitchingOfflineMediaSource(existing.mediaSourceId, reqId)
+            }
+            val prefName = preferredSourceName?.trim()?.takeIf { it.isNotEmpty() }
+            val existName = existing.mediaSourceName?.trim()?.takeIf { it.isNotEmpty() }
+            if (prefName != null && existName != null) {
+                return !prefName.equals(existName, ignoreCase = true)
+            }
+            val prefBadge = preferredSourceBadge?.trim()?.takeIf { it.isNotEmpty() }
+            val existBadge = existing.videoBadge?.trim()?.takeIf { it.isNotEmpty() }
+            if (prefBadge != null && existBadge != null) {
+                return !prefBadge.equals(existBadge, ignoreCase = true)
+            }
+            return false
+        }
+
         internal fun resolveExistingOfflineDownloadDisposition(
             existingStatus: OfflineDownloadStatus?,
             existingCompletedReadable: Boolean,
             existingActiveJob: Boolean,
             existingSourceId: String?,
             requestedSourceId: String?,
+            switchingPreferredVersion: Boolean = false,
         ): ExistingOfflineDisposition {
-            if (existingStatus != null && isSwitchingOfflineMediaSource(existingSourceId, requestedSourceId)) {
+            if (existingStatus != null &&
+                (switchingPreferredVersion || isSwitchingOfflineMediaSource(existingSourceId, requestedSourceId))
+            ) {
                 return ExistingOfflineDisposition.REPLACE_SOURCE_AND_DOWNLOAD
             }
             if (existingStatus == OfflineDownloadStatus.COMPLETED && existingCompletedReadable) {

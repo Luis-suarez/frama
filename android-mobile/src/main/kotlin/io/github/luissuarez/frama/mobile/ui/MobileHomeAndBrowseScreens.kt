@@ -344,7 +344,7 @@ fun MobileHomeScreen(
                                     minHeight = MobileTokens.MinTouchTarget,
                                 )
                                 .clip(RoundedCornerShape(999.dp))
-                                .clickable(onClick = onExitKidsMode)
+                                .clickable(role = Role.Button, onClick = onExitKidsMode)
                                 .padding(horizontal = 12.dp),
                             contentAlignment = Alignment.Center,
                         ) {

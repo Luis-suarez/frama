@@ -216,6 +216,14 @@ fun MobilePlayerScreen(
         stateHolder.playerEngine.applySubtitleAppearance(stateHolder.playerEngine.state.value.subtitleAppearance)
     }
 
+    // Automatically reveal player controls when playback reaches natural ENDED so users never stare
+    // at a silent, control-less end frame thinking the player froze.
+    LaunchedEffect(playerState.transport, uiState.screenLocked, uiState.isInPipMode) {
+        if (playerState.transport == TransportState.ENDED && !uiState.screenLocked && !uiState.isInPipMode) {
+            controlsVisible = true
+        }
+    }
+
     // Auto-hide controls after 4.5s while playing (exempt under TalkBack touch exploration)
     LaunchedEffect(controlsVisible, lastInteractionNonce, playerState.transport, activeSideSheet, touchExplorationEnabled) {
         if (!touchExplorationEnabled &&
@@ -397,9 +405,7 @@ fun MobilePlayerScreen(
     fun seekByDelta(deltaMs: Long) {
         val dur = latestDurationMs.coerceAtLeast(1L)
         val target = (stateHolder.playerEngine.currentPositionMs() + deltaMs).coerceIn(0L, dur)
-        stateHolder.playerEngine.seekTo(target)
-        stateHolder.sessionController.reportSeeked(target, isPaused = !latestPlayWhenReady)
-        stateHolder.checkpointOfflineInteraction(target)
+        stateHolder.seekActivePlayback(target)
         val side = if (deltaMs < 0) -1 else 1
         val stepSec = kotlin.math.abs(deltaMs / 1_000L).toInt().coerceAtLeast(1)
         doubleTapAccumSec = if (doubleTapSide == side) doubleTapAccumSec + stepSec else stepSec
@@ -558,12 +564,7 @@ fun MobilePlayerScreen(
                                             }
                                             if (axis == PlayerDragAxis.HORIZONTAL_SEEK && pendingSeekMs != null) {
                                                 val commitMs = pendingSeekMs!!
-                                                stateHolder.playerEngine.seekTo(commitMs)
-                                                stateHolder.sessionController.reportSeeked(
-                                                    commitMs,
-                                                    isPaused = !latestPlayWhenReady,
-                                                )
-                                                stateHolder.checkpointOfflineInteraction(commitMs)
+                                                stateHolder.seekActivePlayback(commitMs)
                                             }
                                             break
                                         }
@@ -1380,25 +1381,50 @@ fun MobilePlayerScreen(
                                     )
                                     if (plan != null) {
                                         val isOfflinePlaying = uiState.playingOfflineRecord != null
-                                        val isCached = isOfflinePlaying ||
-                                            currentDockOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED
-                                        val isDownloading = currentDockOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.DOWNLOADING
+                                        val dockStatus = currentDockOfflineRec?.status
+                                        val dockMatchesActiveSource = isOfflinePlaying ||
+                                            currentDockOfflineRec == null ||
+                                            currentDockOfflineRec.mediaSourceId.isBlank() ||
+                                            plan.mediaSourceId.isBlank() ||
+                                            currentDockOfflineRec.mediaSourceId == plan.mediaSourceId
+                                        val isCachedSameSource = isOfflinePlaying ||
+                                            (dockStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED && dockMatchesActiveSource)
+                                        val isCachedOtherSource = !isOfflinePlaying &&
+                                            dockStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED &&
+                                            !dockMatchesActiveSource
+                                        val isDownloading = dockStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.DOWNLOADING
+                                        val isQueued = dockStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.QUEUED
+                                        val isPaused = dockStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.PAUSED
+                                        val isFailed = dockStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.FAILED
                                         val offlineDockLabel = when {
-                                            isCached -> "已缓存"
+                                            isCachedSameSource -> "已缓存"
+                                            isCachedOtherSource -> "他版已存"
                                             isDownloading -> "${(currentDockOfflineRec!!.progressFraction * 100).toInt()}%"
+                                            isQueued -> "排队中"
+                                            isPaused -> "已暂停"
+                                            isFailed -> "重试"
                                             else -> "缓存"
                                         }
+                                        val offlineDockColor = when {
+                                            isCachedSameSource -> MobileTokens.Success
+                                            isFailed -> MobileTokens.Error
+                                            else -> MobileTokens.AccentGold
+                                        }
                                         PlayerDockButton(
-                                            icon = MobileIcon.DOWNLOAD,
+                                            icon = if (isCachedSameSource) MobileIcon.CHECK else MobileIcon.DOWNLOAD,
                                             label = offlineDockLabel,
                                             contentDesc = when {
                                                 isOfflinePlaying -> "当前为本地离线播放，点按打开离线缓存浮卡"
-                                                isCached -> "当前内容已离线缓存，点按打开离线缓存浮卡"
+                                                isCachedSameSource -> "当前版本已离线缓存，点按打开离线缓存浮卡"
+                                                isCachedOtherSource -> "本地已缓存其他片源版本，点按可切换播放或替换为当前版本"
                                                 isDownloading -> "正在离线缓存，点按查看进度"
+                                                isQueued -> "正在排队等待离线缓存，点按查看"
+                                                isPaused -> "离线缓存已暂停，点按继续下载"
+                                                isFailed -> "离线缓存失败，点按重试"
                                                 else -> "离线缓存当前内容"
                                             },
-                                            highlighted = isCached || isDownloading,
-                                            highlightColor = if (isCached) MobileTokens.Success else MobileTokens.AccentGold,
+                                            highlighted = isCachedSameSource || isCachedOtherSource || isDownloading || isQueued || isPaused || isFailed,
+                                            highlightColor = offlineDockColor,
                                             onClick = {
                                                 stateHolder.openSheet(MobileSheet.PLAYER_OFFLINE)
                                                 bumpControls()
@@ -1905,9 +1931,7 @@ private fun PlayerSeekBarRowLeaf(
             },
             onScrubFinished = { finalMs ->
                 scrubbing = false
-                stateHolder.playerEngine.seekTo(finalMs)
-                stateHolder.sessionController.reportSeeked(finalMs, isPaused = !playWhenReady)
-                stateHolder.checkpointOfflineInteraction(finalMs)
+                stateHolder.seekActivePlayback(finalMs)
             },
             onScrubCancel = {
                 scrubbing = false
@@ -2257,32 +2281,51 @@ private fun PortraitPlayerCompanionPanel(
                 ) {
                     if (plan != null) {
                         val isPlayingOfflineNow = uiState.playingOfflineRecord != null
+                        val curStatus = currentOfflineRec?.status
+                        val matchesActiveSource = isPlayingOfflineNow ||
+                            currentOfflineRec == null ||
+                            currentOfflineRec.mediaSourceId.isBlank() ||
+                            plan.mediaSourceId.isBlank() ||
+                            currentOfflineRec.mediaSourceId == plan.mediaSourceId
+                        val isCachedSameSource = isPlayingOfflineNow ||
+                            (curStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED && matchesActiveSource)
+                        val isCachedOtherSource = !isPlayingOfflineNow &&
+                            curStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED &&
+                            !matchesActiveSource
                         val offlineLabel = when {
                             isPlayingOfflineNow -> "本地播"
-                            currentOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED -> "已缓存"
-                            currentOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.DOWNLOADING ->
+                            isCachedSameSource -> "已缓存"
+                            isCachedOtherSource -> "他版缓存"
+                            curStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.DOWNLOADING ->
                                 "${(currentOfflineRec.progressFraction * 100f).toInt().coerceIn(0, 99)}%"
-                            currentOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.QUEUED -> "排队中"
-                            currentOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.PAUSED -> "已暂停"
+                            curStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.QUEUED -> "排队中"
+                            curStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.PAUSED -> "已暂停"
+                            curStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.FAILED -> "重试缓存"
                             else -> "离线缓存"
                         }
                         val offlineHighlight = when {
-                            isPlayingOfflineNow ||
-                                currentOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED ->
-                                MobileTokens.Success
-                            currentOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.DOWNLOADING ||
-                                currentOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.QUEUED ||
-                                currentOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.PAUSED ->
+                            isCachedSameSource -> MobileTokens.Success
+                            curStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.FAILED -> MobileTokens.Error
+                            isCachedOtherSource ||
+                                curStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.DOWNLOADING ||
+                                curStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.QUEUED ||
+                                curStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.PAUSED ->
                                 MobileTokens.AccentGold
                             else -> null
                         }
-                        val offlineBg = if (offlineHighlight == MobileTokens.Success) Color(0x244ADE80) else null
-                        val offlineBorder = if (offlineHighlight == MobileTokens.Success) Color(0x6B4ADE80) else null
+                        val offlineBg = when (offlineHighlight) {
+                            MobileTokens.Success -> Color(0x244ADE80)
+                            MobileTokens.Error -> Color(0x1FFF6B6B)
+                            else -> null
+                        }
+                        val offlineBorder = when (offlineHighlight) {
+                            MobileTokens.Success -> Color(0x6B4ADE80)
+                            MobileTokens.Error -> Color(0x66FF6B6B)
+                            else -> null
+                        }
                         PortraitActionGridTile(
                             text = offlineLabel,
-                            icon = if (isPlayingOfflineNow ||
-                                currentOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED
-                            ) MobileIcon.CHECK else MobileIcon.DOWNLOAD,
+                            icon = if (isCachedSameSource) MobileIcon.CHECK else MobileIcon.DOWNLOAD,
                             activeColor = offlineHighlight,
                             activeBg = offlineBg,
                             activeBorder = offlineBorder,
@@ -2475,7 +2518,7 @@ private fun PortraitPlayerCompanionPanel(
                                     modifier = Modifier
                                         .width(64.dp)
                                         .clip(RoundedCornerShape(10.dp))
-                                        .clickable { stateHolder.openPerson(person.id, person.name) }
+                                        .clickable(role = Role.Button) { stateHolder.openPerson(person.id, person.name) }
                                         .padding(vertical = 2.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -3479,6 +3522,13 @@ private fun PlayerSideFloatingCard(
                     }
                     val rec = uiState.playingOfflineRecord ?: currentKey?.let { allOffline[it] }
                     val isPlayingLocal = uiState.playingOfflineRecord != null
+                    val recMatchesActiveSource = rec != null && (
+                        isPlayingLocal ||
+                            plan == null ||
+                            rec.mediaSourceId.isBlank() ||
+                            plan.mediaSourceId.isBlank() ||
+                            rec.mediaSourceId == plan.mediaSourceId
+                        )
                     val wifiOnly = uiState.mobileSettings.wifiOnlyDownload
                     val profileCachedCount = remember(allOffline, isoProf) {
                         allOffline.values.count { it.profileId == isoProf }
@@ -3512,11 +3562,15 @@ private fun PlayerSideFloatingCard(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        val cachedSpecHint = rec?.mediaSourceName?.takeIf { it.isNotBlank() }
+                            ?: rec?.videoBadge?.takeIf { it.isNotBlank() }
                         val statusText = when {
                             isPlayingLocal -> "当前正在本地离线直读（零流量消耗）"
                             rec == null -> "尚未缓存到本地，支持断点续传与通勤无网播放"
+                            rec.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED && !recMatchesActiveSource ->
+                                "本地已缓存其他版本${cachedSpecHint?.let { "（$it）" }.orEmpty()}，当前在线版本尚未缓存"
                             rec.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED ->
-                                "已完整缓存（${formatByteSize(rec.totalBytes ?: rec.downloadedBytes)}）"
+                                "已完整缓存当前版本（${formatByteSize(rec.totalBytes ?: rec.downloadedBytes)}）"
                             rec.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.DOWNLOADING ->
                                 "正在缓存 ${(rec.progressFraction * 100).toInt()}%（${formatByteSize(rec.downloadedBytes)}）"
                             rec.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.PAUSED ->
@@ -3529,7 +3583,8 @@ private fun PlayerSideFloatingCard(
                             text = statusText,
                             fontSize = 11.5.sp,
                             color = when {
-                                isPlayingLocal || rec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED -> MobileTokens.Success
+                                isPlayingLocal || (rec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED && recMatchesActiveSource) -> MobileTokens.Success
+                                rec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED && !recMatchesActiveSource -> MobileTokens.AccentGold
                                 rec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.FAILED -> MobileTokens.Error
                                 else -> MobileTokens.TextSecondary
                             },
@@ -3572,6 +3627,34 @@ private fun PlayerSideFloatingCard(
                                 text = "离线缓存当前内容",
                                 icon = MobileIcon.DOWNLOAD,
                                 onClick = { stateHolder.downloadActivePlayingItem() },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        rec.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED && !recMatchesActiveSource -> {
+                            MobilePrimaryCtaButton(
+                                text = "缓存当前版本（替换）",
+                                icon = MobileIcon.DOWNLOAD,
+                                onClick = { stateHolder.downloadActivePlayingItem() },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            MobileTonalButton(
+                                text = "切换已缓存版本播放",
+                                icon = MobileIcon.PLAY,
+                                onClick = {
+                                    val pos = stateHolder.playerEngine.currentPositionMs()
+                                    stateHolder.offlineManager.updatePlaybackProgress(rec.key, pos)
+                                    onClose()
+                                    stateHolder.playOfflineRecord(
+                                        rec.copy(lastPositionMs = pos),
+                                        overrideResumePositionMs = pos,
+                                    )
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            MobileTonalButton(
+                                text = "删除旧离线缓存",
+                                icon = MobileIcon.TRASH,
+                                onClick = { stateHolder.requestDeleteOfflineRecord(rec.key) },
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }

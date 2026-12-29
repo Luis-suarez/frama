@@ -270,7 +270,7 @@ fun FramaMobileApp(
                             if (uiState.toastIsError) MobileTokens.Error.copy(alpha = 0.65f) else MobileTokens.Hairline,
                             RoundedCornerShape(999.dp),
                         )
-                        .clickable { stateHolder.dismissToast() }
+                        .clickable(onClickLabel = "关闭提示") { stateHolder.dismissToast() }
                         .padding(
                             start = 16.dp,
                             end = if (uiState.toastActionLabel != null) 8.dp else 16.dp,

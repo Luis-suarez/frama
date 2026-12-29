@@ -617,7 +617,7 @@ private fun RouteTile(
                 if (active) Color(0x6B4ADE80) else MobileTokens.HairlineSubtle,
                 RoundedCornerShape(12.dp),
             )
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
             .padding(start = 12.dp, end = if (onDelete != null) 4.dp else 12.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1190,7 +1190,9 @@ private fun ServerSwitcherSheetContent(
                             if (uiState.kidsBorrowingPersonalServer) {
                                 Modifier
                             } else {
-                                Modifier.clickable { stateHolder.switchServer(srv.id) }
+                                Modifier
+                                    .clickable(role = Role.RadioButton) { stateHolder.switchServer(srv.id) }
+                                    .semantics { this.selected = selected }
                             },
                         )
                         .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -1513,7 +1515,7 @@ private fun AddServerSheetContent(
                         .clip(RoundedCornerShape(12.dp))
                         .background(MobileTokens.SurfaceElevated)
                         .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(12.dp))
-                        .clickable {
+                        .clickable(role = Role.Button) {
                             if (activeImportDraft != null &&
                                 (lan.serverKind != activeImportDraft?.serverKind ||
                                     !lan.url.trimEnd('/').equals(activeImportDraft?.baseUrl?.trimEnd('/'), ignoreCase = true))
@@ -1621,7 +1623,7 @@ private fun AddServerSheetContent(
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(MobileTokens.Surface)
                                 .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(12.dp))
-                                .clickable(enabled = !busy) {
+                                .clickable(enabled = !busy, role = Role.Button) {
                                     val tok = plexDiscoveredToken ?: return@clickable
                                     busy = true
                                     feedback = null
@@ -2495,7 +2497,7 @@ private fun PushToTvSheetLayout(
                         stateHolder.pushServerToTv(
                             pairUrl = tvPairUrl,
                             serverKind = serverKind,
-                            serverUrl = serverUrl,
+                            serverUrl = if (canReuseActivePlexToken && active != null) active.baseUrl else serverUrl,
                             username = username.ifBlank { if (serverKind == ServerKind.PLEX) "Plex" else "" },
                             password = password,
                             displayName = displayName,

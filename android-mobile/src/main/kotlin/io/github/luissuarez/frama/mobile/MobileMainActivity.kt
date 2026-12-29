@@ -150,16 +150,26 @@ class MobileMainActivity : ComponentActivity() {
                 ACTION_PIP_REWIND_10 -> {
                     val dur = engine.progress.value.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
                     val target = (engine.currentPositionMs() - 10_000L).coerceIn(0L, dur)
-                    engine.seekTo(target)
-                    sessionController?.reportSeeked(target, isPaused = !engine.state.value.playWhenReady)
-                    stateHolder?.checkpointOfflineInteraction(target)
+                    val holder = stateHolder
+                    if (holder != null) {
+                        holder.seekActivePlayback(target)
+                    } else {
+                        engine.seekTo(target)
+                        sessionController?.reportSeeked(target, isPaused = !engine.state.value.playWhenReady)
+                    }
+                    updatePipParams()
                 }
                 ACTION_PIP_FORWARD_10 -> {
                     val dur = engine.progress.value.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
                     val target = (engine.currentPositionMs() + 10_000L).coerceIn(0L, dur)
-                    engine.seekTo(target)
-                    sessionController?.reportSeeked(target, isPaused = !engine.state.value.playWhenReady)
-                    stateHolder?.checkpointOfflineInteraction(target)
+                    val holder = stateHolder
+                    if (holder != null) {
+                        holder.seekActivePlayback(target)
+                    } else {
+                        engine.seekTo(target)
+                        sessionController?.reportSeeked(target, isPaused = !engine.state.value.playWhenReady)
+                    }
+                    updatePipParams()
                 }
             }
         }

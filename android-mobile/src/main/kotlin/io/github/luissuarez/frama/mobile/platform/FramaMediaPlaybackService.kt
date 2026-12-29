@@ -226,7 +226,10 @@ class FramaMediaPlaybackService : MediaSessionService() {
     }
 
     fun bindPlayer(player: ExoPlayer) {
-        if (boundPlayer === player && mediaSession != null) return
+        if (boundPlayer === player && mediaSession != null) {
+            cancelFallbackNotification()
+            return
+        }
         val existingSession = mediaSession
         if (existingSession != null) {
             // Atomically swap ExoPlayer inside the existing MediaSession when possible so
@@ -236,7 +239,10 @@ class FramaMediaPlaybackService : MediaSessionService() {
                 boundPlayer = player
                 true
             }.getOrDefault(false)
-            if (swapped) return
+            if (swapped) {
+                cancelFallbackNotification()
+                return
+            }
             runCatching { removeSession(existingSession) }
             runCatching { existingSession.release() }
         }

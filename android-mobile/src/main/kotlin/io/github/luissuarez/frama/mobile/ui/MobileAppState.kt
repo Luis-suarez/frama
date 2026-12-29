@@ -189,6 +189,7 @@ data class MobileUiState(
     val detail: ItemDetail? = null,
     val detailError: String? = null,
     val detailPrimaryEpisodeSources: List<MediaSourceSummary> = emptyList(),
+    val detailPrimaryEpisodePreferredSourceId: String? = null,
     val detailSeasons: List<SeasonInfo> = emptyList(),
     val selectedSeasonId: String? = null,
     val detailEpisodes: List<EpisodeItem> = emptyList(),
@@ -414,10 +415,60 @@ class MobileAppStateHolder(
             playerEngine.externalControlEvents.collect { evt ->
                 when (evt) {
                     is io.github.luissuarez.frama.player.ExternalPlayerControlEvent.PlayPauseChanged -> {
+                        val stNow = _uiState.value
+                        val isOffline = stNow.playingOfflineRecord != null
+                        if (!evt.isPaused) {
+                            lastHandledEndedSessionId = null
+                            if (shouldRebuildOnlineSessionOnSeekOrResume(
+                                    isOffline = isOffline,
+                                    isSessionTerminated = sessionController.isSessionTerminated(),
+                                    transport = playerEngine.state.value.transport,
+                                )
+                            ) {
+                                val targetItemId = stNow.activePlan?.itemId ?: (stNow.route as? MobileRoute.Player)?.itemId
+                                val targetSourceId = stNow.activePlan?.mediaSourceId ?: (stNow.route as? MobileRoute.Player)?.mediaSourceId
+                                if (!targetItemId.isNullOrBlank()) {
+                                    val pos = playerEngine.currentPositionMs().coerceAtLeast(0L)
+                                    val dur = playerEngine.state.value.durationMs.takeIf { it > 0L } ?: stNow.activePlan?.durationMs ?: 0L
+                                    val restartFromZero = pos <= 1_000L || (dur > 0L && pos >= dur - 2_000L)
+                                    playItem(
+                                        itemId = targetItemId,
+                                        mediaSourceId = targetSourceId,
+                                        startFromBeginning = restartFromZero,
+                                        preferOfflineCache = false,
+                                        overrideResumePositionMs = if (restartFromZero) 0L else pos,
+                                    )
+                                    return@collect
+                                }
+                            }
+                        }
                         sessionController.reportPaused(evt.isPaused)
                         checkpointOfflineInteraction()
                     }
                     is io.github.luissuarez.frama.player.ExternalPlayerControlEvent.Seeked -> {
+                        val stNow = _uiState.value
+                        val isOffline = stNow.playingOfflineRecord != null
+                        lastHandledEndedSessionId = null
+                        if (shouldRebuildOnlineSessionOnSeekOrResume(
+                                isOffline = isOffline,
+                                isSessionTerminated = sessionController.isSessionTerminated(),
+                                transport = playerEngine.state.value.transport,
+                            )
+                        ) {
+                            val targetItemId = stNow.activePlan?.itemId ?: (stNow.route as? MobileRoute.Player)?.itemId
+                            val targetSourceId = stNow.activePlan?.mediaSourceId ?: (stNow.route as? MobileRoute.Player)?.mediaSourceId
+                            if (!targetItemId.isNullOrBlank()) {
+                                val safePos = evt.positionMs.coerceAtLeast(0L)
+                                playItem(
+                                    itemId = targetItemId,
+                                    mediaSourceId = targetSourceId,
+                                    startFromBeginning = safePos <= 1_000L,
+                                    preferOfflineCache = false,
+                                    overrideResumePositionMs = safePos,
+                                )
+                                return@collect
+                            }
+                        }
                         sessionController.reportSeeked(evt.positionMs, evt.isPaused)
                         checkpointOfflineInteraction(evt.positionMs)
                     }
@@ -1818,6 +1869,7 @@ class MobileAppStateHolder(
                     detailLoading = true,
                     detailError = null,
                     detailPrimaryEpisodeSources = emptyList(),
+                    detailPrimaryEpisodePreferredSourceId = null,
                     detailSeasons = emptyList(),
                     selectedSeasonId = null,
                     detailEpisodes = emptyList(),
@@ -1845,20 +1897,23 @@ class MobileAppStateHolder(
                     null
                 }
                 // On-demand single-episode spec lookup for Series detail so users can inspect video/audio
-                // specs and switch multi-version sources BEFORE pressing Play (1 request, zero bulk scan).
-                val primaryEpSources = if (item.itemType.equals("Series", ignoreCase = true) &&
-                    item.mediaSources.isEmpty() &&
-                    resolved?.targetEpisode != null
-                ) {
-                    runCatchingCancellable {
-                        repository.getItemDetail(resolved.targetEpisode.id).mediaSources
-                    }.getOrDefault(emptyList())
-                } else {
-                    emptyList()
-                }
-                Pair(Triple(item, seasons, resolved), primaryEpSources)
-            }.onSuccess { (triple, primaryEpSources) ->
+                // specs and remembered multi-version preference BEFORE pressing Play (1 request, zero bulk scan).
+                val primaryEpSpec: Pair<List<MediaSourceSummary>, String?> =
+                    if (item.itemType.equals("Series", ignoreCase = true) &&
+                        item.mediaSources.isEmpty() &&
+                        resolved?.targetEpisode != null
+                    ) {
+                        runCatchingCancellable {
+                            val epDet = repository.getItemDetail(resolved.targetEpisode.id)
+                            epDet.mediaSources to epDet.preferredMediaSourceId
+                        }.getOrDefault(emptyList<MediaSourceSummary>() to null)
+                    } else {
+                        emptyList<MediaSourceSummary>() to null
+                    }
+                Pair(Triple(item, seasons, resolved), primaryEpSpec)
+            }.onSuccess { (triple, primaryEpSpec) ->
                 val (rawItem, seasons, resolved) = triple
+                val (primaryEpSources, primaryEpPreferredSourceId) = primaryEpSpec
                 if (detailGen.get() != gen) return@launch
                 val borrowingKids = _uiState.value.kidsModeActive && _uiState.value.kidsBorrowingPersonalServer
                 val item = if (borrowingKids) sanitizeDetailForKidsBorrow(rawItem) else rawItem
@@ -1872,6 +1927,7 @@ class MobileAppStateHolder(
                         detailLoading = false,
                         detail = item,
                         detailPrimaryEpisodeSources = primaryEpSources,
+                        detailPrimaryEpisodePreferredSourceId = primaryEpPreferredSourceId,
                         detailSeasons = orderedSeasons,
                         selectedSeasonId = initialSeasonId,
                         detailEpisodes = initialEpisodes,
@@ -1900,6 +1956,7 @@ class MobileAppStateHolder(
                 // Immediately clear prior season's episode media sources so a cross-season switch
                 // can NEVER pass Season 1's mediaSourceId into Season 2 playback or offline cache.
                 detailPrimaryEpisodeSources = emptyList(),
+                detailPrimaryEpisodePreferredSourceId = null,
                 detailEpisodes = emptyList(),
                 detailEpisodesLoading = true,
                 detailEpisodesError = null,
@@ -1910,21 +1967,24 @@ class MobileAppStateHolder(
                 val rawEps = repository.getEpisodes(seriesId, seasonId)
                 val eps = if (borrowingKids) rawEps.map(::sanitizeEpisodeForKidsBorrow) else rawEps
                 val primaryEp = pickBestEpisodeFromList(eps)
-                val primarySources = if (primaryEp != null) {
+                val primarySpec: Pair<List<MediaSourceSummary>, String?> = if (primaryEp != null) {
                     runCatchingCancellable {
-                        repository.getItemDetail(primaryEp.id).mediaSources
-                    }.getOrDefault(emptyList())
+                        val epDet = repository.getItemDetail(primaryEp.id)
+                        epDet.mediaSources to epDet.preferredMediaSourceId
+                    }.getOrDefault(emptyList<MediaSourceSummary>() to null)
                 } else {
-                    emptyList()
+                    emptyList<MediaSourceSummary>() to null
                 }
-                eps to primarySources
-            }.onSuccess { (eps, primarySources) ->
+                eps to primarySpec
+            }.onSuccess { (eps, primarySpec) ->
+                val (primarySources, primaryPreferredId) = primarySpec
                 if (seasonGen.get() == gen) {
                     _uiState.update {
                         it.copy(
                             detailEpisodesLoading = false,
                             detailEpisodes = eps,
                             detailPrimaryEpisodeSources = primarySources,
+                            detailPrimaryEpisodePreferredSourceId = primaryPreferredId,
                             detailEpisodesError = null,
                         )
                     }
@@ -2377,6 +2437,20 @@ class MobileAppStateHolder(
         source: MediaSourceSummary,
     ) {
         if (_uiState.value.kidsBorrowingPersonalServer || _uiState.value.activeServer == null) return
+        _uiState.update { st ->
+            val curDet = st.detail
+            val updatedDet = if (curDet != null && curDet.id == itemId && curDet.mediaSources.any { it.id == source.id }) {
+                curDet.copy(preferredMediaSourceId = source.id)
+            } else {
+                curDet
+            }
+            val updatedPrimaryPref = if (st.detailPrimaryEpisodeSources.any { it.id == source.id }) {
+                source.id
+            } else {
+                st.detailPrimaryEpisodePreferredSourceId
+            }
+            st.copy(detail = updatedDet, detailPrimaryEpisodePreferredSourceId = updatedPrimaryPref)
+        }
         scope.launch {
             runCatchingCancellable {
                 repository.savePlaybackSelection(
@@ -2545,9 +2619,13 @@ class MobileAppStateHolder(
                 val e = ep.episodeNumber ?: 1
                 val epSourceId = if (ep.id == primaryEpisodeId) selectedMediaSourceId?.takeIf { it.isNotBlank() } else null
                 val existing = offlineManager.findRecord(profileId, server.id, seriesId, ep.id)
-                val sameSourceOrUnspecified = epSourceId == null ||
-                    !MobileOfflineDownloadManager.isSwitchingOfflineMediaSource(existing?.mediaSourceId, epSourceId)
-                if (sameSourceOrUnspecified && (
+                val switchingVersion = MobileOfflineDownloadManager.isSwitchingOfflinePreferredVersion(
+                    existing = existing,
+                    requestedSourceId = epSourceId,
+                    preferredSourceName = preferredSourceName,
+                    preferredSourceBadge = preferredSourceBadge,
+                )
+                if (!switchingVersion && (
                         existing?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED ||
                             existing?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.DOWNLOADING ||
                             existing?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.QUEUED
@@ -3204,6 +3282,8 @@ class MobileAppStateHolder(
             "${formatSeasonEpisodeCode(it.seasonNumber, it.episodeNumber)} · ${it.title}"
         }
         onRequestNotificationPermissionCallback()
+        val activeSourceName = plan.mediaSources.firstOrNull { it.id == plan.mediaSourceId }
+            ?.name?.takeIf { it.isNotBlank() }
         val outcome = offlineManager.enqueueOrResumeDownload(
             profileId = profileId,
             serverId = srvId,
@@ -3217,6 +3297,7 @@ class MobileAppStateHolder(
             seasonNumber = curEp?.seasonNumber,
             episodeNumber = curEp?.episodeNumber,
             initialResumePositionMs = playerEngine.currentPositionMs().coerceAtLeast(0L),
+            preferredSourceName = activeSourceName,
             preferredSourceBadge = plan.videoBadge,
         )
         when (outcome.status) {
@@ -3235,15 +3316,19 @@ class MobileAppStateHolder(
 
     fun switchPlaybackSource(mediaSourceId: String, bypassCellularCap: Boolean = false) {
         val plan = _uiState.value.activePlan ?: return
-        if (plan.mediaSourceId == mediaSourceId && !bypassCellularCap) return
+        if (_uiState.value.playingOfflineRecord == null && plan.mediaSourceId == mediaSourceId && !bypassCellularCap) return
+        if (_uiState.value.playingOfflineRecord != null) {
+            checkpointActiveOfflineProgress(markStopped = true, flushIfOnline = true)
+        }
         if (bypassCellularCap) {
             _uiState.value.activeServer?.id?.let { sessionCellularBypassServerIds += it }
         }
         val resumeMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
         val gen = playbackGen.incrementAndGet()
+        lastHandledEndedSessionId = null
         subtitleOpJob?.cancel()
         subtitleOpJob = null
-        _uiState.update { it.copy(playerLoading = true, activeSheet = null) }
+        _uiState.update { it.copy(playerLoading = true, activeSheet = null, playingOfflineRecord = null) }
         scope.launch {
             runCatchingCancellable {
                 val next = sessionController.resolvePlaybackManaged(
@@ -3262,6 +3347,7 @@ class MobileAppStateHolder(
                     it.copy(
                         playerLoading = false,
                         activePlan = nextPlan,
+                        playingOfflineRecord = null,
                         playerLocalSubtitles = localSubs,
                     )
                 }
@@ -3600,6 +3686,52 @@ class MobileAppStateHolder(
                 showToast("定时关闭已触发，已停止播放并保存进度")
             }
         }
+    }
+
+    /**
+     * Unified seek entry point for seek bar, ±10s buttons, double-tap, horizontal swipe gesture,
+     * and PiP rewind/forward controls. Automatically rebuilds a fresh online `clientSessionId` /
+     * `PlaySessionId` when seeking back out of a naturally ended (`STOPPED`) online session so
+     * HLS transcode streams never 404 and subsequent heartbeats/STOPPED checkpoints remain alive.
+     */
+    fun seekActivePlayback(targetPositionMs: Long) {
+        val st = _uiState.value
+        val pState = playerEngine.state.value
+        val dur = pState.durationMs.takeIf { it > 0L }
+            ?: st.activePlan?.durationMs?.takeIf { it > 0L }
+            ?: Long.MAX_VALUE
+        val clamped = targetPositionMs.coerceIn(0L, dur)
+        val isOffline = st.playingOfflineRecord != null
+        val wasEnded = pState.transport == TransportState.ENDED
+        if (wasEnded) {
+            lastHandledEndedSessionId = null
+        }
+        if (shouldRebuildOnlineSessionOnSeekOrResume(
+                isOffline = isOffline,
+                isSessionTerminated = sessionController.isSessionTerminated(),
+                transport = pState.transport,
+            )
+        ) {
+            lastHandledEndedSessionId = null
+            val targetItemId = st.activePlan?.itemId ?: (st.route as? MobileRoute.Player)?.itemId
+            val targetSourceId = st.activePlan?.mediaSourceId ?: (st.route as? MobileRoute.Player)?.mediaSourceId
+            if (!targetItemId.isNullOrBlank()) {
+                playItem(
+                    itemId = targetItemId,
+                    mediaSourceId = targetSourceId,
+                    startFromBeginning = clamped <= 1_000L,
+                    preferOfflineCache = false,
+                    overrideResumePositionMs = clamped,
+                )
+                return
+            }
+        }
+        playerEngine.seekTo(clamped)
+        if (wasEnded && isOffline) {
+            playerEngine.play()
+        }
+        sessionController.reportSeeked(clamped, isPaused = !pState.playWhenReady && !wasEnded)
+        checkpointOfflineInteraction(clamped)
     }
 
     /**
@@ -4295,17 +4427,20 @@ class MobileAppStateHolder(
             showToast("儿童只读模式下已锁定服务器修改", isError = true)
             return
         }
-        val wasActiveServer = _uiState.value.activeServer?.id == serverId
+        val prevActiveServerId = _uiState.value.activeServer?.id
+        val wasActiveServer = prevActiveServerId == serverId
         if (wasActiveServer && _uiState.value.route is MobileRoute.Player) {
             exitPlayer()
         }
         offlineManager.pauseDownloadsForServer(serverId)
         sessionCellularBypassServerIds.remove(serverId)
-        serverSwitchGen.incrementAndGet()
-        endpointGen.incrementAndGet()
-        searchGen.incrementAndGet()
-        searchDebounceJob?.cancel()
-        searchDebounceJob = null
+        if (wasActiveServer) {
+            serverSwitchGen.incrementAndGet()
+            endpointGen.incrementAndGet()
+            searchGen.incrementAndGet()
+            searchDebounceJob?.cancel()
+            searchDebounceJob = null
+        }
         scope.launch {
             runCatchingCancellable {
                 repository.removeServer(serverId)
@@ -4328,6 +4463,17 @@ class MobileAppStateHolder(
                     prefsStore.setPreKidsPersonalServerId(null)
                 }
                 val nextActive = remaining.firstOrNull { it.isActive } ?: remaining.firstOrNull()
+                val activeUnchanged = !wasActiveServer &&
+                    remaining.isNotEmpty() &&
+                    prevActiveServerId != null &&
+                    nextActive?.id == prevActiveServerId
+                if (activeUnchanged) {
+                    // Deleting an inactive backup server must NEVER wipe the active server's
+                    // Detail / Library / Person / Home views (especially on Tablet with persistent rail).
+                    _uiState.update { it.copy(servers = remaining) }
+                    showToast("已移除服务器")
+                    return@onSuccess
+                }
                 val caps = nextActive?.let { repository.getBackendCapabilities(it.serverKind) }
                     ?: BackendCapabilities()
                 homeGen.incrementAndGet()
@@ -4362,6 +4508,8 @@ class MobileAppStateHolder(
                         searchResults = emptyList(),
                         searchError = null,
                         detail = null,
+                        detailPrimaryEpisodeSources = emptyList(),
+                        detailPrimaryEpisodePreferredSourceId = null,
                         detailSeasons = emptyList(),
                         selectedSeasonId = null,
                         detailEpisodes = emptyList(),
@@ -5327,6 +5475,12 @@ class MobileAppStateHolder(
             }
             return false
         }
+
+        internal fun shouldRebuildOnlineSessionOnSeekOrResume(
+            isOffline: Boolean,
+            isSessionTerminated: Boolean,
+            transport: TransportState,
+        ): Boolean = !isOffline && (isSessionTerminated || transport == TransportState.ENDED)
 
         internal fun isCellularBitrateCapError(err: Throwable, isOnline: Boolean): Boolean {
             if (!isOnline) return false
