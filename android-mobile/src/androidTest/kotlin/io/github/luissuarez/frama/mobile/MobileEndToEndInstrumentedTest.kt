@@ -458,8 +458,14 @@ class MobileEndToEndInstrumentedTest {
             engine.currentPositionMs() >= posBeforeDoubleTap + 6_500L
         }
 
-        // Seek back to 6s and wait 2.7s so a dense 2.5s ASS cue is guaranteed on screen
+        // Seek back to 6s and advance Compose test clock so double-tap +10s ripple dismisses cleanly
         composeRule.runOnUiThread { engine.seekTo(6_000L) }
+        composeRule.mainClock.advanceTimeBy(800L)
+        composeRule.waitForIdle()
+        assertTrue(
+            "Double-tap +10s ripple MUST auto-dismiss after 650ms",
+            composeRule.onAllNodesWithTag("player_double_tap_ripple").fetchSemanticsNodes().isEmpty(),
+        )
         Thread.sleep(2_700L)
 
         // Ensure bright-scene translucent HUD is visible & verify TalkBack ProgressBarRangeInfo on CinemaSeekBar
@@ -524,6 +530,22 @@ class MobileEndToEndInstrumentedTest {
             holder.saveTrackMemory(subtitleTrackId = memSrtTrack.id)
         }
         Thread.sleep(600L)
+
+        // Verify Audio-Only background listening stays alive even while paused (A-P1-5 regression guard)
+        composeRule.runOnUiThread {
+            holder.toggleAudioOnlyMode()
+            engine.pause()
+        }
+        waitUntil(4_000L) { holder.uiState.value.audioOnlyMode && !engine.state.value.playWhenReady }
+        assertTrue(
+            "Paused audio-only listening session MUST remain alive across Activity reclamation",
+            holder.shouldKeepAudioPlaybackAliveInBackground(),
+        )
+        composeRule.runOnUiThread {
+            holder.toggleAudioOnlyMode()
+            engine.play()
+        }
+        Thread.sleep(300L)
 
         // Exit player and verify decoder + ExoPlayer instance completely released (zero leaks)
         composeRule.runOnUiThread {
@@ -657,6 +679,14 @@ class MobileEndToEndInstrumentedTest {
                 "Changing fontScale must NOT destroy/recreate MobileMainActivity",
                 activityIdBefore,
                 System.identityHashCode(composeRule.activity),
+            )
+            // Verify bottom navigation bar retains safe bottom gesture inset after hot 1.3x font scale (B-P1-2)
+            composeRule.waitForIdle()
+            val navHomeBounds = composeRule.onNodeWithTag("nav_tab_home").getUnclippedBoundsInRoot()
+            val rootHeightDp = composeRule.activity.window.decorView.height / composeRule.density.density
+            assertTrue(
+                "Bottom nav tab must stay >= 18dp clear above screen bottom edge at 1.3x font (bottom=${navHomeBounds.bottom.value}, rootH=$rootHeightDp)",
+                rootHeightDp - navHomeBounds.bottom.value >= 18f,
             )
             captureStage("phone_14_font_130_home", settleMs = 900L)
 

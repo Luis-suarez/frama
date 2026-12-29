@@ -7,16 +7,23 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -58,6 +65,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -74,7 +82,7 @@ import coil3.compose.AsyncImage
 import io.github.luissuarez.frama.domain.MediaCard
 import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MobileHomeScreen(
     uiState: MobileUiState,
@@ -91,8 +99,11 @@ fun MobileHomeScreen(
     onRetryHome: () -> Unit,
 ) {
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    val horizontalPad = if (isTablet) 28.dp else 16.dp
+    val navBottom = WindowInsets.navigationBarsIgnoringVisibility.asPaddingValues().calculateBottomPadding()
+    val layoutDir = LocalLayoutDirection.current
+    val cutoutPad = WindowInsets.displayCutout.asPaddingValues()
+    val horizontalPad = (if (isTablet) 28.dp else 16.dp) +
+        maxOf(cutoutPad.calculateStartPadding(layoutDir), cutoutPad.calculateEndPadding(layoutDir))
 
     if (uiState.activeServer == null && !uiState.isLoadingBootstrap) {
         Box(
@@ -417,6 +428,23 @@ fun MobileHomeScreen(
                     ),
             )
         }
+
+        // Tablet subtle bottom Taskbar fade guard so scrolling shelves never harshly collide with OS icons
+        if (isTablet && navBottom > 0.dp) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(navBottom + 16.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to Color.Transparent,
+                            0.65f to Color(0xCC070709),
+                            1.0f to MobileTokens.Bg,
+                        ),
+                    ),
+            )
+        }
     }
 }
 
@@ -484,6 +512,22 @@ private fun HomeHeroStage(
                     ),
                 ),
         )
+
+        // Tablet left-side horizontal scrim aligned with android-mobile.html (.hero-scrim-left)
+        if (isTablet) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.horizontalGradient(
+                            0.0f to Color(0xE0070709),
+                            0.44f to Color(0x85070709),
+                            0.76f to Color(0x0F070709),
+                            1.0f to Color.Transparent,
+                        ),
+                    ),
+            )
+        }
 
         // Bottom 5-stop smooth obsidian merge
         Box(
@@ -782,16 +826,38 @@ private fun PosterShelfSection(
             onActionClick = onActionClick,
             horizontalPad = horizontalPad,
         )
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = horizontalPad),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            items(items, key = { "shelf_${title}_${it.id}" }) { card ->
-                MobilePosterCard(
-                    item = card,
-                    onClick = { onOpenDetail(card.id) },
-                    modifier = Modifier.width(if (isTablet) 144.dp else 112.dp),
-                )
+        if (isTablet) {
+            // Align tablet Home shelves with the exact 5-column Library grid scale (`android-mobile.html`)
+            val shown = items.take(MobileTokens.TabletPosterColumns)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = horizontalPad),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                shown.forEach { card ->
+                    MobilePosterCard(
+                        item = card,
+                        onClick = { onOpenDetail(card.id) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                repeat((MobileTokens.TabletPosterColumns - shown.size).coerceAtLeast(0)) {
+                    Spacer(Modifier.weight(1f))
+                }
+            }
+        } else {
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = horizontalPad),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                items(items, key = { "shelf_${title}_${it.id}" }) { card ->
+                    MobilePosterCard(
+                        item = card,
+                        onClick = { onOpenDetail(card.id) },
+                        modifier = Modifier.width(112.dp),
+                    )
+                }
             }
         }
     }
@@ -799,7 +865,7 @@ private fun PosterShelfSection(
 
 // ======================== Library Screen (3-col Phone / 5-col Tablet) ========================
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MobileLibraryScreen(
     uiState: MobileUiState,
@@ -816,8 +882,11 @@ fun MobileLibraryScreen(
     onOpenDetail: (String) -> Unit,
 ) {
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    val horizontalPad = if (isTablet) 28.dp else 16.dp
+    val navBottom = WindowInsets.navigationBarsIgnoringVisibility.asPaddingValues().calculateBottomPadding()
+    val layoutDir = LocalLayoutDirection.current
+    val cutoutPad = WindowInsets.displayCutout.asPaddingValues()
+    val horizontalPad = (if (isTablet) 28.dp else 16.dp) +
+        maxOf(cutoutPad.calculateStartPadding(layoutDir), cutoutPad.calculateEndPadding(layoutDir))
     val columns = if (isTablet) MobileTokens.TabletPosterColumns else MobileTokens.PhonePosterColumns
     val libraries = uiState.homeData?.libraries.orEmpty()
     val gridState = rememberLazyGridState()
@@ -886,12 +955,12 @@ fun MobileLibraryScreen(
         // Filter & Sort row with subtle right-edge scroll hint fade
         Spacer(Modifier.height(6.dp))
         val filterScrollState = rememberScrollState()
-        Box(modifier = Modifier.fillMaxWidth()) {
+        Box(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(filterScrollState)
-                    .padding(horizontal = horizontalPad),
+                    .padding(start = horizontalPad, end = horizontalPad + 24.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 LibrarySortOption.entries.forEach { sort ->
@@ -965,12 +1034,12 @@ fun MobileLibraryScreen(
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
-                        .width(28.dp)
-                        .height(48.dp)
+                        .width(36.dp)
+                        .fillMaxHeight()
                         .background(
                             Brush.horizontalGradient(
                                 0.0f to Color.Transparent,
-                                0.72f to MobileTokens.Bg.copy(alpha = 0.92f),
+                                0.58f to MobileTokens.Bg.copy(alpha = 0.78f),
                                 1.0f to MobileTokens.Bg,
                             ),
                         ),
@@ -1144,6 +1213,7 @@ private fun RecentSearchActionChip(
 
 // ======================== Search Screen ========================
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MobileSearchScreen(
     uiState: MobileUiState,
@@ -1154,8 +1224,11 @@ fun MobileSearchScreen(
     onOpenDetail: (String) -> Unit,
 ) {
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    val horizontalPad = if (isTablet) 28.dp else 16.dp
+    val navBottom = WindowInsets.navigationBarsIgnoringVisibility.asPaddingValues().calculateBottomPadding()
+    val layoutDir = LocalLayoutDirection.current
+    val cutoutPad = WindowInsets.displayCutout.asPaddingValues()
+    val horizontalPad = (if (isTablet) 28.dp else 16.dp) +
+        maxOf(cutoutPad.calculateStartPadding(layoutDir), cutoutPad.calculateEndPadding(layoutDir))
     val columns = if (isTablet) MobileTokens.TabletPosterColumns else MobileTokens.PhonePosterColumns
 
     Column(

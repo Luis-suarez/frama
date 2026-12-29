@@ -43,6 +43,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -80,6 +81,7 @@ class MobileMainActivity : ComponentActivity() {
     private var appUpdater: AndroidAppUpdater? = null
     private var lanDiscovery: LanServerDiscoveryManager? = null
     private var stateHolder: MobileAppStateHolder? = null
+    private var orientationBeforeScreenLock: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
 
     internal fun inspectPlayerEngineForTest(): Media3PlayerEngine? = playerEngine
     internal fun inspectStateHolderForTest(): MobileAppStateHolder? = stateHolder
@@ -230,14 +232,17 @@ class MobileMainActivity : ComponentActivity() {
                         updater = updater,
                     )
                     holder.attachActivityCallbacks(
+                        ownerToken = this@MobileMainActivity,
                         onPlaybackExitSync = {
                             // Synchronously disable auto-PiP and restore system screen brightness
                             // before exitPlayer() finishes so Home/Detail never inherit player overrides.
                             MobilePlaybackServiceBridge.setKeepAliveForAudioTransition(false)
                             updatePipParams(forceDisable = true)
                             resetWindowBrightnessToSystem()
+                            orientationBeforeScreenLock = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                             setImmersiveSystemBars(false)
+                            ViewCompat.requestApplyInsets(window.decorView)
                         },
                         onRequestNotificationPermission = {
                             requestNotificationPermissionIfNeeded()
@@ -283,16 +288,28 @@ class MobileMainActivity : ComponentActivity() {
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     }
                     if (uiState.route is MobileRoute.Player) {
+                        val isLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
                         if (uiState.screenLocked) {
-                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
+                            if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_LOCKED) {
+                                orientationBeforeScreenLock = if (
+                                    requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED && isLand
+                                ) {
+                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                } else {
+                                    requestedOrientation
+                                }
+                                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
+                            }
                         } else if (requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_LOCKED) {
-                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                            // Restore the pre-lock orientation (e.g. SENSOR_LANDSCAPE) so unlocking
+                            // while lying on side with system portrait-lock enabled NEVER snaps back to portrait.
+                            requestedOrientation = orientationBeforeScreenLock
                         }
                         val isTabletExpanded = windowSizeClass.widthSizeClass == WindowWidthSizeClass.Expanded &&
                             windowSizeClass.heightSizeClass != WindowHeightSizeClass.Compact
-                        val isLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
                         setImmersiveSystemBars(isTabletExpanded || isLand)
                     } else {
+                        orientationBeforeScreenLock = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                         setImmersiveSystemBars(false)
                     }
@@ -340,6 +357,7 @@ class MobileMainActivity : ComponentActivity() {
         val inPlayer = stateHolder?.uiState?.value?.route is MobileRoute.Player
         val isLargeScreen = newConfig.smallestScreenWidthDp >= 600
         setImmersiveSystemBars(inPlayer && (isLargeScreen || newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE))
+        ViewCompat.requestApplyInsets(window.decorView)
     }
 
     override fun onUserLeaveHint() {
@@ -389,7 +407,11 @@ class MobileMainActivity : ComponentActivity() {
                     stateHolder?.exitPlayer()
                 } else {
                     playerEngine?.pause()
-                    sessionController?.reportPaused(isPaused = true)
+                    if (st.playingOfflineRecord != null) {
+                        stateHolder?.checkpointActiveOfflineProgress(markStopped = true)
+                    } else {
+                        sessionController?.reportPaused(isPaused = true)
+                    }
                 }
             }
         }
@@ -404,7 +426,7 @@ class MobileMainActivity : ComponentActivity() {
         lanDiscovery = null
 
         val holder = stateHolder
-        holder?.detachActivityCallbacks()
+        holder?.detachActivityCallbacks(this)
 
         val keepAudioAlive = !isChangingConfigurations &&
             holder?.shouldKeepAudioPlaybackAliveInBackground() == true

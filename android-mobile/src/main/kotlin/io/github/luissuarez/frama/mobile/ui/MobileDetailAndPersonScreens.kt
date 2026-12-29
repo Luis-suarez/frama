@@ -15,12 +15,16 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -51,6 +55,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -73,9 +78,11 @@ import io.github.luissuarez.frama.domain.offlineIsolationKey
 import io.github.luissuarez.frama.platform.formatByteSize
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MobileDetailScreen(
     uiState: MobileUiState,
+    isolationProfileId: String,
     offlineRecords: Map<String, OfflineDownloadRecord>,
     isTablet: Boolean,
     onBack: () -> Unit,
@@ -83,13 +90,17 @@ fun MobileDetailScreen(
     onToggleFavorite: () -> Unit,
     onTogglePlayed: () -> Unit,
     onDownloadItem: (EpisodeItem?, String?) -> Unit,
+    onDownloadSeason: () -> Unit,
     onOpenOfflineManager: () -> Unit,
     onSelectSeason: (seriesId: String, seasonId: String) -> Unit,
     onRetryDetail: () -> Unit,
     onOpenPerson: (personId: String, personName: String) -> Unit,
 ) {
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val navBottom = WindowInsets.navigationBarsIgnoringVisibility.asPaddingValues().calculateBottomPadding()
+    val layoutDir = LocalLayoutDirection.current
+    val cutoutPad = WindowInsets.displayCutout.asPaddingValues()
+    val cutoutHorizontal = maxOf(cutoutPad.calculateStartPadding(layoutDir), cutoutPad.calculateEndPadding(layoutDir))
     val detail = uiState.detail
 
     if (uiState.detailLoading && detail == null) {
@@ -146,9 +157,7 @@ fun MobileDetailScreen(
     val isSeries = isSeriesObject || uiState.detailSeasons.isNotEmpty()
     val seriesId = if (isSeriesObject) detail.id else detail.seriesId
     val primaryEpisode: EpisodeItem? = if (isSeriesObject) {
-        uiState.detailEpisodes.firstOrNull { it.resumePositionMs > 5_000L }
-            ?: uiState.detailEpisodes.firstOrNull { (it.playedPercentage ?: 0.0) < 95.0 }
-            ?: uiState.detailEpisodes.firstOrNull()
+        MobileAppStateHolder.pickBestEpisodeFromList(uiState.detailEpisodes)
     } else {
         null
     }
@@ -156,7 +165,7 @@ fun MobileDetailScreen(
 
     // Exact offline isolation key matching: normalize Episode details to (seriesId, episodeId)
     // and never mark an entire series "已缓存" when only another episode is cached.
-    val profileId = uiState.activeProfile.id
+    val profileId = isolationProfileId
     val serverId = uiState.activeServer?.id.orEmpty()
     val isEpisodeDetail = detail.itemType.equals("Episode", ignoreCase = true) && !detail.seriesId.isNullOrBlank()
     val exactOfflineKey = offlineIsolationKey(
@@ -231,7 +240,12 @@ fun MobileDetailScreen(
                                 maxLines = 3,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            DetailMetaLine(detail = detail, activeSource = activeSource)
+                            DetailMetaLine(
+                                detail = detail,
+                                activeSource = activeSource,
+                                seasonCount = uiState.detailSeasons.size,
+                                episodeCount = uiState.detailEpisodes.size,
+                            )
                         }
                     }
 
@@ -350,6 +364,7 @@ fun MobileDetailScreen(
                                         onDownloadItem(ep, null)
                                     }
                                 },
+                                onDownloadSeason = onDownloadSeason,
                             )
                         }
                     }
@@ -418,7 +433,7 @@ fun MobileDetailScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .offset(y = (-42).dp)
-                            .padding(horizontal = 16.dp),
+                            .padding(horizontal = 16.dp + cutoutHorizontal),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
                         Text(
@@ -428,7 +443,12 @@ fun MobileDetailScreen(
                             fontWeight = FontWeight.Bold,
                             color = MobileTokens.TextPrimary,
                         )
-                        DetailMetaLine(detail = detail, activeSource = activeSource)
+                        DetailMetaLine(
+                            detail = detail,
+                            activeSource = activeSource,
+                            seasonCount = uiState.detailSeasons.size,
+                            episodeCount = uiState.detailEpisodes.size,
+                        )
                         DetailCoreActions(
                             detail = detail,
                             primaryEpisode = primaryEpisode,
@@ -486,6 +506,7 @@ fun MobileDetailScreen(
                                         onDownloadItem(ep, null)
                                     }
                                 },
+                                onDownloadSeason = onDownloadSeason,
                             )
                         }
 
@@ -513,8 +534,8 @@ fun MobileDetailScreen(
                         .padding(
                             top = statusTop + 8.dp,
                             bottom = 8.dp,
-                            start = 16.dp,
-                            end = 16.dp,
+                            start = 16.dp + cutoutHorizontal,
+                            end = 16.dp + cutoutHorizontal,
                         ),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -561,12 +582,33 @@ fun MobileDetailScreen(
                     ),
             )
         }
+        if (isTablet && navBottom > 0.dp) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(navBottom + 16.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to Color.Transparent,
+                            0.65f to Color(0xCC070709),
+                            1.0f to MobileTokens.Bg,
+                        ),
+                    ),
+            )
+        }
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DetailMetaLine(detail: ItemDetail, activeSource: MediaSourceSummary?) {
+private fun DetailMetaLine(
+    detail: ItemDetail,
+    activeSource: MediaSourceSummary?,
+    seasonCount: Int = 0,
+    episodeCount: Int = 0,
+) {
+    val isSeriesContainer = detail.itemType.equals("Series", ignoreCase = true)
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -587,24 +629,36 @@ private fun DetailMetaLine(detail: ItemDetail, activeSource: MediaSourceSummary?
                 }
             }
             detail.year?.let { Text(it.toString(), fontSize = 13.sp, color = MobileTokens.TextSecondary) }
-            val dur = formatDurationBadge(detail.durationMs)
-            if (dur.isNotEmpty()) {
-                Text(dur, fontSize = 13.sp, color = MobileTokens.TextSecondary)
+            if (isSeriesContainer) {
+                val seriesSummary = buildList {
+                    if (seasonCount > 0) add("共 $seasonCount 季")
+                    if (episodeCount > 0) add("本季 $episodeCount 集")
+                }.joinToString(" · ")
+                if (seriesSummary.isNotEmpty()) {
+                    Text(seriesSummary, fontSize = 13.sp, color = MobileTokens.TextSecondary)
+                }
+            } else {
+                val dur = formatDurationBadge(detail.durationMs)
+                if (dur.isNotEmpty()) {
+                    Text(dur, fontSize = 13.sp, color = MobileTokens.TextSecondary)
+                }
             }
         }
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            activeSource?.videoBadge?.takeIf { it.isNotBlank() }?.let { badge ->
-                MobileSpecPill(
-                    text = badge,
-                    textColor = MobileTokens.AccentGold,
-                    borderColor = Color(0x78F5C542),
-                )
-            }
-            activeSource?.container?.takeIf { it.isNotBlank() }?.let { c ->
-                MobileSpecPill(text = "${c.uppercase(Locale.ROOT)} · 原画直出")
+        if (!isSeriesContainer) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                activeSource?.videoBadge?.takeIf { it.isNotBlank() }?.let { badge ->
+                    MobileSpecPill(
+                        text = badge,
+                        textColor = MobileTokens.AccentGold,
+                        borderColor = Color(0x78F5C542),
+                    )
+                }
+                activeSource?.container?.takeIf { it.isNotBlank() }?.let { c ->
+                    MobileSpecPill(text = "${c.uppercase(Locale.ROOT)} · 原画直出")
+                }
             }
         }
     }
@@ -840,9 +894,38 @@ private fun DetailSeasonsSection(
     onSelectSeason: (seriesId: String, seasonId: String) -> Unit,
     onPlayEpisode: (EpisodeItem) -> Unit,
     onDownloadEpisode: (EpisodeItem) -> Unit,
+    onDownloadSeason: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("剧集选集", style = MaterialTheme.typography.titleMedium, color = MobileTokens.TextPrimary)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("剧集选集", style = MaterialTheme.typography.titleMedium, color = MobileTokens.TextPrimary)
+            if (episodes.size > 1) {
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                        .clickable(onClick = onDownloadSeason)
+                        .semantics { contentDescription = "一键离线缓存当前季全部分集" },
+                    contentAlignment = Alignment.CenterEnd,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(MobileTokens.Surface)
+                            .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(999.dp))
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        MobileVectorIcon(MobileIcon.DOWNLOAD, MobileTokens.AccentGold, size = 13.dp)
+                        Text("缓存本季", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = MobileTokens.TextPrimary)
+                    }
+                }
+            }
+        }
         if (seasons.size > 1) {
             Row(
                 modifier = Modifier
@@ -1187,6 +1270,7 @@ private fun TechSpecLine(key: String, value: String) {
 
 // ======================== Person Credits Screen ========================
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MobilePersonScreen(
     uiState: MobileUiState,
@@ -1195,8 +1279,11 @@ fun MobilePersonScreen(
     onOpenDetail: (String) -> Unit,
 ) {
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    val horizontalPad = if (isTablet) 28.dp else 16.dp
+    val navBottom = WindowInsets.navigationBarsIgnoringVisibility.asPaddingValues().calculateBottomPadding()
+    val layoutDir = LocalLayoutDirection.current
+    val cutoutPad = WindowInsets.displayCutout.asPaddingValues()
+    val horizontalPad = (if (isTablet) 28.dp else 16.dp) +
+        maxOf(cutoutPad.calculateStartPadding(layoutDir), cutoutPad.calculateEndPadding(layoutDir))
     val columns = if (isTablet) MobileTokens.TabletPosterColumns else MobileTokens.PhonePosterColumns
 
     Column(

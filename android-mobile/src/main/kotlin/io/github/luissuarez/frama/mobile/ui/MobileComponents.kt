@@ -462,14 +462,14 @@ fun MobileTonalButton(
     iconSpacing: Dp = 6.dp,
     modifier: Modifier = Modifier,
 ) {
-    val bg = activeBg ?: Color(0x1CFFFFFF)
-    val border = activeBorder ?: MobileTokens.Hairline
-    val fg = activeColor ?: MobileTokens.TextPrimary
+    val bg = if (enabled) (activeBg ?: Color(0x1CFFFFFF)) else Color(0x0DF4F4F8)
+    val border = if (enabled) (activeBorder ?: MobileTokens.Hairline) else Color(0x12FFFFFF)
+    val fg = if (enabled) (activeColor ?: MobileTokens.TextPrimary) else Color(0x52F4F4F8)
     Row(
         modifier = modifier
             .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
             .clip(RoundedCornerShape(999.dp))
-            .background(if (enabled) bg else Color(0x0DFFFFFF))
+            .background(bg)
             .border(1.dp, border, RoundedCornerShape(999.dp))
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = horizontalPadding, vertical = 10.dp),

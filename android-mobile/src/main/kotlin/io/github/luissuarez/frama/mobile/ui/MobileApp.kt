@@ -7,16 +7,21 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -45,6 +50,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -78,8 +84,9 @@ fun FramaMobileApp(
         windowSizeClass.heightSizeClass != WindowHeightSizeClass.Compact
     val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
     val isPlayerRoute = uiState.route is MobileRoute.Player
+    val isolationProfileId = stateHolder.activeIsolationProfileId()
     val profileOfflineList = allOffline.values
-        .filter { it.profileId == uiState.activeProfile.id }
+        .filter { it.profileId == isolationProfileId }
         .sortedByDescending { it.createdAtMs }
 
     val showBottomNav = !isTablet && !isPlayerRoute && uiState.route is MobileRoute.Tab
@@ -423,6 +430,7 @@ private fun MobileRouteContent(
 
         is MobileRoute.Detail -> MobileDetailScreen(
             uiState = uiState,
+            isolationProfileId = stateHolder.activeIsolationProfileId(),
             offlineRecords = allOffline,
             isTablet = isTablet,
             onBack = { stateHolder.navigateBack() },
@@ -430,6 +438,7 @@ private fun MobileRouteContent(
             onToggleFavorite = stateHolder::toggleDetailFavorite,
             onTogglePlayed = stateHolder::toggleDetailPlayed,
             onDownloadItem = { ep, sourceId -> stateHolder.startOfflineDownloadForDetail(ep, sourceId) },
+            onDownloadSeason = stateHolder::startOfflineDownloadForSeason,
             onOpenOfflineManager = { stateHolder.openSheet(MobileSheet.OFFLINE_MANAGER) },
             onSelectSeason = stateHolder::selectDetailSeason,
             onRetryDetail = { stateHolder.loadDetail(route.itemId) },
@@ -454,25 +463,41 @@ private fun MobileRouteContent(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PhoneBottomNavigationBar(
     currentTab: MobileTopTab,
     hasUpdateDot: Boolean,
     onSelectTab: (MobileTopTab) -> Unit,
 ) {
-    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val navBottom = WindowInsets.navigationBarsIgnoringVisibility.asPaddingValues().calculateBottomPadding()
+    val safeNavBottom = maxOf(navBottom, 16.dp)
+    val layoutDir = LocalLayoutDirection.current
+    val cutoutPad = WindowInsets.displayCutout.asPaddingValues()
+    val startCutout = cutoutPad.calculateStartPadding(layoutDir)
+    val endCutout = cutoutPad.calculateEndPadding(layoutDir)
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(Color(0xF5111116))
-            .border(0.5.dp, MobileTokens.HairlineSubtle)
-            .padding(top = 6.dp, bottom = navBottom + 4.dp),
+            .background(Color(0xF5111116)),
     ) {
+        // Single crisp 1dp top hairline divider (replaces 4-sided closed border)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(MobileTokens.HairlineSubtle),
+        )
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .defaultMinSize(minHeight = 60.dp)
-                .padding(horizontal = 8.dp, vertical = 2.dp),
+                .padding(
+                    start = 8.dp + startCutout,
+                    end = 8.dp + endCutout,
+                    top = 6.dp,
+                    bottom = safeNavBottom + 6.dp,
+                ),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             MobileTopTab.entries.forEach { tab ->
@@ -531,6 +556,7 @@ private fun PhoneBottomNavigationBar(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TabletNavigationRail(
     uiState: MobileUiState,
@@ -539,16 +565,16 @@ private fun TabletNavigationRail(
     onToggleKidsMode: () -> Unit,
 ) {
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val navBottom = WindowInsets.navigationBarsIgnoringVisibility.asPaddingValues().calculateBottomPadding()
     val currentTab = (uiState.route as? MobileRoute.Tab)?.tab
     val serverColor = uiState.activeServer?.let { mobileServerAccent(it.serverKind) } ?: MobileTokens.Emby
 
+    Row(modifier = Modifier.fillMaxHeight()) {
     Column(
         modifier = Modifier
             .width(MobileTokens.TabletNavRailWidth)
             .fillMaxHeight()
             .background(MobileTokens.Surface)
-            .border(0.5.dp, MobileTokens.HairlineSubtle)
             .padding(top = statusTop + 14.dp, bottom = navBottom + 16.dp, start = 8.dp, end = 8.dp)
             .testTag("tablet_nav_rail"),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -651,6 +677,13 @@ private fun TabletNavigationRail(
                 maxLines = 1,
             )
         }
+    }
+    Box(
+        modifier = Modifier
+            .width(1.dp)
+            .fillMaxHeight()
+            .background(MobileTokens.HairlineSubtle),
+    )
     }
 }
 

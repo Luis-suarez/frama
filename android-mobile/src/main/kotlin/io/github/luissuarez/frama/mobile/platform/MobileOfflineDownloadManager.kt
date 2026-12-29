@@ -17,12 +17,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Request
 import org.json.JSONArray
@@ -59,7 +61,15 @@ class MobileOfflineDownloadManager(
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val activeCalls = ConcurrentHashMap<String, Call>()
 
-    private fun isWithinBaseDir(file: File): Boolean {
+    internal fun isWithinBaseDirForRead(file: File): Boolean {
+        val canonical = runCatching { file.canonicalPath }.getOrNull() ?: return false
+        if (!canonical.startsWith(baseDirCanonicalPrefix)) return false
+        val name = File(canonical).name.lowercase(Locale.ROOT)
+        if (name.endsWith(".json") || name.endsWith(".tmp") || name.endsWith(".part")) return false
+        return File(canonical).isFile
+    }
+
+    private fun isWithinBaseDirForDelete(file: File): Boolean {
         val canonical = runCatching { file.canonicalPath }.getOrNull() ?: return false
         if (!canonical.startsWith(baseDirCanonicalPrefix)) return false
         val name = File(canonical).name.lowercase(Locale.ROOT)
@@ -86,7 +96,7 @@ class MobileOfflineDownloadManager(
         val key = offlineIsolationKey(profileId, serverId, itemId, episodeId)
         val rec = _records.value[key] ?: return null
         val file = File(rec.localFilePath)
-        if (rec.status == OfflineDownloadStatus.COMPLETED && (!isWithinBaseDir(file) || !file.isFile)) {
+        if (rec.status == OfflineDownloadStatus.COMPLETED && !isWithinBaseDirForRead(file)) {
             return rec.copy(status = OfflineDownloadStatus.FAILED, errorMessage = "本地缓存文件已丢失")
         }
         return rec
@@ -114,19 +124,34 @@ class MobileOfflineDownloadManager(
                 return@firstOrNull false
             }
             val file = File(rec.localFilePath)
-            isWithinBaseDir(file) && file.isFile && file.length() > 0L
+            isWithinBaseDirForRead(file) && file.length() > 0L
         }
     }
 
-    fun resumeWifiPausedDownloads(): Int {
+    /**
+     * Resume Wi-Fi-paused downloads strictly scoped to the active profile (and optionally active
+     * server) so restoring Wi-Fi while inside Kids Mode NEVER attempts to resolve Personal Space
+     * downloads (which Rust Core would reject and flip to FAILED).
+     */
+    fun resumeWifiPausedDownloads(
+        activeProfileId: String? = null,
+        activeServerId: String? = null,
+    ): Int {
         if (prefsStore.settings.value.wifiOnlyDownload &&
             MobileNetworkHelper.isOnMeteredCellular(appContext)
         ) {
             return 0
         }
+        val cleanProfile = activeProfileId?.trim()?.takeIf { it.isNotEmpty() } ?: return 0
+        val cleanServer = activeServerId?.trim()?.takeIf { it.isNotEmpty() }
         var resumed = 0
         _records.value.values
-            .filter { it.status == OfflineDownloadStatus.PAUSED && it.pausedByWifiPolicy }
+            .filter {
+                it.status == OfflineDownloadStatus.PAUSED &&
+                    it.pausedByWifiPolicy &&
+                    it.profileId == cleanProfile &&
+                    (cleanServer == null || it.serverId == cleanServer)
+            }
             .forEach { rec ->
                 val blocked = startOrResumeDownload(
                     profileId = rec.profileId,
@@ -192,8 +217,7 @@ class MobileOfflineDownloadManager(
         val existingFile = existing?.localFilePath?.let(::File)
         if (existing?.status == OfflineDownloadStatus.COMPLETED &&
             existingFile != null &&
-            isWithinBaseDir(existingFile) &&
-            existingFile.isFile
+            isWithinBaseDirForRead(existingFile)
         ) {
             if (initialResumePositionMs > existing.lastPositionMs) {
                 updatePlaybackProgress(key, initialResumePositionMs)
@@ -459,11 +483,11 @@ class MobileOfflineDownloadManager(
                 httpHandle?.close()
                 notifyActiveDownloads()
                 relayClientSessionId?.let { cid ->
-                    try {
-                        repository.revokePlaybackRelay(cid)
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Throwable) {
+                    withContext(NonCancellable) {
+                        try {
+                            repository.revokePlaybackRelay(cid)
+                        } catch (_: Throwable) {
+                        }
                     }
                 }
             }
@@ -495,12 +519,12 @@ class MobileOfflineDownloadManager(
         val existing = _records.value[key]
         if (existing != null) {
             val mediaFile = File(existing.localFilePath)
-            if (isWithinBaseDir(mediaFile)) runCatching { mediaFile.delete() }
+            if (isWithinBaseDirForDelete(mediaFile)) runCatching { mediaFile.delete() }
             val partFile = File("${existing.localFilePath}.part")
-            if (isWithinBaseDir(partFile)) runCatching { partFile.delete() }
+            if (isWithinBaseDirForDelete(partFile)) runCatching { partFile.delete() }
             existing.localSubtitlePaths.forEach { path ->
                 val subFile = File(path)
-                if (isWithinBaseDir(subFile)) runCatching { subFile.delete() }
+                if (isWithinBaseDirForDelete(subFile)) runCatching { subFile.delete() }
             }
         }
         _records.update { it - key }
@@ -520,11 +544,11 @@ class MobileOfflineDownloadManager(
         overrideResumePositionMs: Long? = null,
     ): PlaybackPlan? {
         val mediaFile = File(record.localFilePath)
-        if (!isWithinBaseDir(mediaFile) || !mediaFile.isFile || mediaFile.length() <= 0L) return null
+        if (!isWithinBaseDirForRead(mediaFile) || mediaFile.length() <= 0L) return null
         val subMetaByPath = record.localSubtitleEntries.associateBy { it.localFilePath }
         val externalSubs = record.localSubtitlePaths.mapIndexedNotNull { idx, path ->
             val subFile = File(path)
-            if (!isWithinBaseDir(subFile) || !subFile.isFile) return@mapIndexedNotNull null
+            if (!isWithinBaseDirForRead(subFile)) return@mapIndexedNotNull null
             val meta = subMetaByPath[path]
             val ext = (meta?.format ?: subFile.extension).lowercase(Locale.ROOT)
             val mime = when (ext) {
@@ -715,10 +739,11 @@ class MobileOfflineDownloadManager(
                     val obj = arr.optJSONObject(i) ?: continue
                     val key = obj.optString("key").takeIf { it.isNotBlank() } ?: continue
                     val localPath = obj.optString("localFilePath", "")
-                    if (localPath.isBlank() || !isWithinBaseDir(File(localPath))) continue
+                    if (localPath.isBlank() || !isWithinBaseDirForDelete(File(localPath))) continue
                     val rawStatus = obj.optString("status", OfflineDownloadStatus.PAUSED.name)
                     val parsedStatus = runCatching { OfflineDownloadStatus.valueOf(rawStatus) }
                         .getOrDefault(OfflineDownloadStatus.PAUSED)
+                    if (parsedStatus == OfflineDownloadStatus.COMPLETED && !isWithinBaseDirForRead(File(localPath))) continue
                     // Interrupted downloads across app restart resume as PAUSED with partial bytes intact.
                     val restoredStatus = if (parsedStatus == OfflineDownloadStatus.DOWNLOADING ||
                         parsedStatus == OfflineDownloadStatus.QUEUED
@@ -732,7 +757,7 @@ class MobileOfflineDownloadManager(
                         if (subsArr != null) {
                             for (sIdx in 0 until subsArr.length()) {
                                 subsArr.optString(sIdx)
-                                    .takeIf { it.isNotBlank() && isWithinBaseDir(File(it)) }
+                                    .takeIf { it.isNotBlank() && isWithinBaseDirForRead(File(it)) }
                                     ?.let(::add)
                             }
                         }
@@ -743,7 +768,7 @@ class MobileOfflineDownloadManager(
                             for (eIdx in 0 until entriesArr.length()) {
                                 val eObj = entriesArr.optJSONObject(eIdx) ?: continue
                                 val p = eObj.optString("localFilePath")
-                                if (p.isBlank() || !isWithinBaseDir(File(p))) continue
+                                if (p.isBlank() || !isWithinBaseDirForRead(File(p))) continue
                                 add(
                                     OfflineSubtitleEntry(
                                         localFilePath = p,

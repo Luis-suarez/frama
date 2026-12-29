@@ -183,7 +183,7 @@ jobs:
             # Verify 16 KB alignment & APK signature without echoing full subject DN into public logs.
             "${ZIPALIGN}" -c -P 16 4 "${out}"
             CERT_INFO="$("${APKSIGNER}" verify --print-certs "${out}")"
-            if printf '%s\n' "${CERT_INFO}" | grep -q "CN=Android Debug"; then
+            if [[ "${CERT_INFO}" == *"CN=Android Debug"* ]]; then
               echo "::error::Refusing to publish debug-signed APK: ${out}"
               exit 1
             fi

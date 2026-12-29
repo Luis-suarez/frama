@@ -8,6 +8,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import io.github.luissuarez.frama.mobile.FramaMobileApplication
 import io.github.luissuarez.frama.mobile.MobileMainActivity
 
 /**
@@ -195,6 +196,7 @@ class FramaMediaPlaybackService : MediaSessionService() {
         val player = boundPlayer
         if (player == null || !player.playWhenReady) {
             unbindAndStop()
+            (applicationContext as? FramaMobileApplication)?.releaseSharedPlayerResources()
         }
         super.onTaskRemoved(rootIntent)
     }

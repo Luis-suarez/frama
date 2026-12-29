@@ -7,11 +7,15 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -19,6 +23,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -51,6 +56,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -58,6 +64,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -67,7 +74,9 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.horizontalScroll
 import io.github.luissuarez.frama.domain.CellularQualityTier
+import io.github.luissuarez.frama.domain.ImportedServerHint
 import io.github.luissuarez.frama.domain.OfflineDownloadRecord
 import io.github.luissuarez.frama.domain.OfflineDownloadStatus
 import io.github.luissuarez.frama.domain.ServerKind
@@ -95,6 +104,7 @@ private enum class SettingsTabGroup(val label: String, val icon: MobileIcon) {
  * - Multi-route speed test + 4-bar signal strength, Offline Cache manager, 5G cellular quality 3-tier,
  *   LAN TV QR push wizard, encrypted FRAMA-CFG-V1 transfer, and dual-channel APK OTA.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MobileSettingsScreen(
     uiState: MobileUiState,
@@ -103,8 +113,11 @@ fun MobileSettingsScreen(
     stateHolder: MobileAppStateHolder,
 ) {
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    val horizontalPad = if (isTablet) 28.dp else 16.dp
+    val navBottom = WindowInsets.navigationBarsIgnoringVisibility.asPaddingValues().calculateBottomPadding()
+    val layoutDir = LocalLayoutDirection.current
+    val cutoutPad = WindowInsets.displayCutout.asPaddingValues()
+    val horizontalPad = (if (isTablet) 28.dp else 16.dp) +
+        maxOf(cutoutPad.calculateStartPadding(layoutDir), cutoutPad.calculateEndPadding(layoutDir))
     var activeGroup by remember { mutableStateOf(SettingsTabGroup.SERVER) }
 
     Column(
@@ -258,38 +271,45 @@ private fun SettingsActionRow(
     onClick: () -> Unit,
     testTagName: String? = null,
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(if (testTagName != null) Modifier.testTag(testTagName) else Modifier)
-            .border(0.5.dp, MobileTokens.HairlineSubtle)
-            .defaultMinSize(minHeight = 60.dp)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
+    Column(modifier = Modifier.fillMaxWidth()) {
         Box(
             modifier = Modifier
-                .size(36.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(MobileTokens.SurfaceElevated)
-                .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(10.dp)),
-            contentAlignment = Alignment.Center,
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(MobileTokens.HairlineSubtle),
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (testTagName != null) Modifier.testTag(testTagName) else Modifier)
+                .defaultMinSize(minHeight = 60.dp)
+                .clickable(onClick = onClick)
+                .padding(horizontal = 16.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            MobileVectorIcon(icon, iconTint, size = 18.dp)
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MobileTokens.SurfaceElevated)
+                    .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(10.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                MobileVectorIcon(icon, iconTint, size = 18.dp)
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(text = title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = MobileTokens.TextPrimary)
+                Text(
+                    text = subtitle,
+                    fontSize = 12.sp,
+                    color = MobileTokens.TextMuted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            MobileVectorIcon(MobileIcon.CHEVRON_RIGHT, MobileTokens.TextSecondary, size = 17.dp)
         }
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(text = title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = MobileTokens.TextPrimary)
-            Text(
-                text = subtitle,
-                fontSize = 12.sp,
-                color = MobileTokens.TextMuted,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        MobileVectorIcon(MobileIcon.CHEVRON_RIGHT, MobileTokens.TextSecondary, size = 17.dp)
     }
 }
 
@@ -300,20 +320,27 @@ private fun SettingsSwitchRow(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(0.5.dp, MobileTokens.HairlineSubtle)
-            .defaultMinSize(minHeight = 60.dp)
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(text = title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = MobileTokens.TextPrimary)
-            Text(text = subtitle, fontSize = 12.sp, color = MobileTokens.TextMuted)
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(MobileTokens.HairlineSubtle),
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 60.dp)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(text = title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = MobileTokens.TextPrimary)
+                Text(text = subtitle, fontSize = 12.sp, color = MobileTokens.TextMuted)
+            }
+            MobileToggleSwitch(checked = checked, onCheckedChange = onCheckedChange, label = title)
         }
-        MobileToggleSwitch(checked = checked, onCheckedChange = onCheckedChange, label = title)
     }
 }
 
@@ -615,10 +642,15 @@ private fun SettingsOfflineAndCellularCard(
             checked = uiState.mobileSettings.wifiOnlyDownload,
             onCheckedChange = stateHolder::updateWifiOnlyDownload,
         )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(MobileTokens.HairlineSubtle),
+        )
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .border(0.5.dp, MobileTokens.HairlineSubtle)
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -1191,6 +1223,13 @@ private fun AddServerSheetContent(
     var plexPinCode by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
+        stateHolder.consumePendingAddServerDraft()?.let { draft ->
+            selectedKind = draft.serverKind
+            displayName = draft.name
+            serverUrl = draft.baseUrl
+            username = draft.username
+            feedback = true to "已从加密配置包带入「${draft.name}」，请输入密码完成登录"
+        }
         lanDiscovery.startScan()
     }
     DisposableEffect(Unit) {
@@ -1500,13 +1539,18 @@ private fun OfflineManagerSheetContent(
     records: List<OfflineDownloadRecord>,
     stateHolder: MobileAppStateHolder,
 ) {
+    val totalUsedBytes = remember(records) { records.sumOf { it.downloadedBytes.coerceAtLeast(0L) } }
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Text(
-            text = "共 ${records.size} 项离线缓存（空间已隔离）",
+            text = if (totalUsedBytes > 0L) {
+                "共 ${records.size} 项 · 已占 ${formatByteSize(totalUsedBytes)}"
+            } else {
+                "共 ${records.size} 项离线缓存（空间已隔离）"
+            },
             fontSize = 12.5.sp,
             color = MobileTokens.TextSecondary,
         )
@@ -1656,11 +1700,13 @@ private fun PushToTvSheetLayout(
     maxContentHeight: androidx.compose.ui.unit.Dp,
 ) {
     val active = uiState.activeServer
+    var selectedSourceServerId by remember(active?.id) { mutableStateOf(active?.id) }
     var tvPairUrl by remember { mutableStateOf("") }
     var serverKind by remember(active?.id) { mutableStateOf(active?.serverKind ?: ServerKind.EMBY) }
     var serverUrl by remember(active?.id) { mutableStateOf(active?.baseUrl.orEmpty()) }
     var username by remember(active?.id) { mutableStateOf(active?.username.orEmpty()) }
     var password by remember { mutableStateOf("") }
+    var allowEmptyPassword by remember { mutableStateOf(false) }
     var displayName by remember(active?.id) { mutableStateOf(active?.name.orEmpty()) }
     var includeTvProxy by remember { mutableStateOf(false) }
     var tvProxyDraft by remember { mutableStateOf("") }
@@ -1679,6 +1725,9 @@ private fun PushToTvSheetLayout(
             active.serverKind == ServerKind.PLEX &&
             active.baseUrl.trim().trimEnd('/').equals(serverUrl.trim().trimEnd('/'), ignoreCase = true)
     }
+    val needsPasswordBeforePush = !canReuseActivePlexToken &&
+        password.isEmpty() &&
+        !allowEmptyPassword
 
     Column(
         modifier = Modifier
@@ -1733,6 +1782,42 @@ private fun PushToTvSheetLayout(
                     color = MobileTokens.TextMuted,
                 )
 
+                if (uiState.servers.size > 1) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        uiState.servers.forEach { srv ->
+                            val picked = srv.id == selectedSourceServerId
+                            Box(
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                                    .clickable {
+                                        selectedSourceServerId = srv.id
+                                        serverKind = srv.serverKind
+                                        serverUrl = srv.baseUrl
+                                        username = srv.username
+                                        displayName = srv.name
+                                        password = ""
+                                    }
+                                    .semantics {
+                                        role = Role.RadioButton
+                                        this.selected = picked
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                MobileSpecPill(
+                                    text = srv.name,
+                                    textColor = if (picked) MobileTokens.AccentGold else MobileTokens.TextSecondary,
+                                    borderColor = if (picked) Color(0x88F5C542) else MobileTokens.HairlineSubtle,
+                                )
+                            }
+                        }
+                    }
+                }
+
                 ProtocolKindSelector(
                     selectedKind = serverKind,
                     onSelect = { serverKind = it },
@@ -1770,6 +1855,31 @@ private fun PushToTvSheetLayout(
                     },
                     isPassword = true,
                 )
+                if (!canReuseActivePlexToken && serverKind != ServerKind.PLEX) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                            .clickable { allowEmptyPassword = !allowEmptyPassword }
+                            .semantics {
+                                role = Role.Checkbox
+                                stateDescription = if (allowEmptyPassword) "已勾选无密码账号" else "未勾选无密码账号"
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "该账号无登录密码（允许空密码推送）",
+                            fontSize = 12.5.sp,
+                            color = MobileTokens.TextSecondary,
+                        )
+                        MobileToggleSwitch(
+                            checked = allowEmptyPassword,
+                            onCheckedChange = { allowEmptyPassword = it },
+                            label = "允许空密码推送",
+                        )
+                    }
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1812,19 +1922,35 @@ private fun PushToTvSheetLayout(
             }
         }
 
-        // Sticky footer so primary submit CTA is ALWAYS visible and never clipped below fold
-        Box(
+        // Sticky footer so primary submit CTA is ALWAYS visible and guards against silent empty-password push
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Color(0xFA111218))
-                .border(0.5.dp, MobileTokens.HairlineSubtle)
-                .padding(horizontal = 18.dp, vertical = 10.dp),
+                .padding(bottom = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(MobileTokens.HairlineSubtle),
+            )
+            if (tvPairUrl.isNotBlank() && needsPasswordBeforePush) {
+                Text(
+                    text = "请向下滚动填写服务器密码（或勾选无密码账号）后再推送",
+                    fontSize = 11.5.sp,
+                    color = MobileTokens.AccentGold,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp),
+                )
+            }
+            Box(modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp)) {
             MobilePrimaryCtaButton(
                 text = if (pushing) "正在推送至客厅电视…" else "一键推送配置给客厅电视",
                 icon = MobileIcon.SHARE,
                 enabled = !pushing && tvPairUrl.isNotBlank() && serverUrl.isNotBlank() &&
-                    (username.isNotBlank() || canReuseActivePlexToken),
+                    (username.isNotBlank() || canReuseActivePlexToken) &&
+                    !needsPasswordBeforePush,
                 onClick = {
                     pushing = true
                     feedback = null
@@ -1853,6 +1979,7 @@ private fun PushToTvSheetLayout(
                     .fillMaxWidth()
                     .testTag("btn_push_tv_submit"),
             )
+            }
         }
     }
 }
@@ -1911,6 +2038,7 @@ private fun ConfigTransferSheetContent(stateHolder: MobileAppStateHolder) {
     var importPayload by remember { mutableStateOf("") }
     var importPass by remember { mutableStateOf("") }
     var feedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    var importedPendingServers by remember { mutableStateOf<List<ImportedServerHint>>(emptyList()) }
 
     Text(
         text = "可导出或导入加密配置包（不含账号密码）。若包含电视专用代理，导入手机时将自动移除并沿用系统网络。",
@@ -1961,6 +2089,7 @@ private fun ConfigTransferSheetContent(stateHolder: MobileAppStateHolder) {
         onClick = {
             stateHolder.launchAction {
                 stateHolder.importEncryptedConfigStripTvProxies(importPayload, importPass).onSuccess { report ->
+                    importedPendingServers = report.pendingServers
                     val strippedNote = if (report.strippedTvProxyCount > 0) {
                         "；已自动移除 ${report.strippedTvProxyCount} 条电视代理"
                     } else {
@@ -1974,6 +2103,50 @@ private fun ConfigTransferSheetContent(stateHolder: MobileAppStateHolder) {
         },
         modifier = Modifier.fillMaxWidth(),
     )
+
+    if (importedPendingServers.isNotEmpty()) {
+        Text(
+            text = "待完成登录的导入服务器（已剥离电视代理）",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = MobileTokens.AccentGold,
+        )
+        importedPendingServers.forEach { hint ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MobileTokens.SurfaceElevated)
+                    .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "${hint.name}（${hint.serverKind.shortBadge}）",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MobileTokens.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "${hint.username} · ${hint.baseUrl}",
+                        fontSize = 11.5.sp,
+                        color = MobileTokens.TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                MobileTonalButton(
+                    text = "去登录",
+                    activeColor = MobileTokens.AccentGold,
+                    onClick = { stateHolder.prefillAddServerFromImport(hint) },
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -2260,6 +2433,10 @@ private fun KidsLibraryAuthSheetContent(
                         )
                         .clickable {
                             selectedIds = if (checked) selectedIds - lib.id else selectedIds + lib.id
+                        }
+                        .semantics {
+                            role = Role.Checkbox
+                            stateDescription = if (checked) "已授权" else "未授权"
                         }
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,

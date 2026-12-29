@@ -19,6 +19,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -164,7 +166,7 @@ fun MobilePlayerScreen(
     var gestureSeekDeltaMs by remember { mutableLongStateOf(0L) }
     var activeGestureDragging by remember { mutableStateOf(false) }
     var doubleTapSide by remember { mutableStateOf<Int?>(null) } // -1 left, +1 right
-    var doubleTapClearJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    val doubleTapClearJobHolder = remember { arrayOfNulls<kotlinx.coroutines.Job>(1) }
     var stageSize by remember { mutableStateOf(IntSize.Zero) }
 
     // Auto-skip intro one-shot guard per playback plan
@@ -200,8 +202,8 @@ fun MobilePlayerScreen(
     // Clean up pending double-tap ripple timer on dispose
     DisposableEffect(Unit) {
         onDispose {
-            doubleTapClearJob?.cancel()
-            doubleTapClearJob = null
+            doubleTapClearJobHolder[0]?.cancel()
+            doubleTapClearJobHolder[0] = null
         }
     }
 
@@ -239,7 +241,7 @@ fun MobilePlayerScreen(
     LaunchedEffect(controlsVisible, activeSideSheet, isFullCinemaStage) {
         val lift = when {
             controlsVisible && activeSideSheet == null && isFullCinemaStage -> 0.24f
-            controlsVisible && activeSideSheet == null && !isFullCinemaStage -> 0.50f
+            controlsVisible && activeSideSheet == null && !isFullCinemaStage -> 0.36f
             else -> 0.05f
         }
         stateHolder.playerEngine.setSubtitleOverlayLift(lift)
@@ -262,8 +264,9 @@ fun MobilePlayerScreen(
         val h = parts?.getOrNull(1)?.trim()?.toFloatOrNull()
         if (w != null && h != null && w > 0f && h > 0f) w / h else (16f / 9f)
     }
-    // Exact dynamic letterbox bar height (e.g. 40.dp on 16:10 tablet playing 16:9) so top/bottom
-    // cinema gradients, chrome bars, and skip-intro cues stay 100% inside the active video frame.
+    // Exact dynamic letterbox & pillarbox bar dimensions (e.g. 40.dp top/bottom on 16:10 tablet,
+    // 91.4dp left/right on 20:9 landscape phone) so gradients, chrome bars, icon circles, and
+    // skip-intro cues stay 100% inside the active video frame with zero cross-seam color splits.
     val verticalLetterboxDp = remember(stageSize, videoAspectRatio, uiState.aspectMode, isFullCinemaStage, density) {
         if (!isFullCinemaStage || uiState.aspectMode == VideoAspectMode.FILL || stageSize.width <= 0 || stageSize.height <= 0) {
             0.dp
@@ -273,9 +276,31 @@ fun MobilePlayerScreen(
             with(density) { barPx.toDp() }
         }
     }
+    val horizontalPillarboxDp = remember(stageSize, videoAspectRatio, uiState.aspectMode, isFullCinemaStage, density) {
+        if (!isFullCinemaStage || uiState.aspectMode == VideoAspectMode.FILL || stageSize.width <= 0 || stageSize.height <= 0) {
+            0.dp
+        } else {
+            val videoW = stageSize.height.toFloat() * videoAspectRatio
+            val barPx = ((stageSize.width.toFloat() - videoW) / 2f).coerceAtLeast(0f)
+            with(density) { barPx.toDp() }
+        }
+    }
     val topChromeInset = if (isFullCinemaStage) maxOf(verticalLetterboxDp + 8.dp, statusTop + 8.dp) else 6.dp
     val bottomChromeInset = if (isFullCinemaStage) maxOf(verticalLetterboxDp + 8.dp, navBottom + 8.dp) else 4.dp
     val layoutDirection = LocalLayoutDirection.current
+    val cutoutInsets = WindowInsets.displayCutout.asPaddingValues()
+    val horizontalChromeStart = if (isFullCinemaStage) {
+        val baseMargin = if (isTablet) 26.dp else 14.dp
+        maxOf(horizontalPillarboxDp + baseMargin, cutoutInsets.calculateStartPadding(layoutDirection) + 14.dp)
+    } else {
+        14.dp
+    }
+    val horizontalChromeEnd = if (isFullCinemaStage) {
+        val baseMargin = if (isTablet) 26.dp else 14.dp
+        maxOf(horizontalPillarboxDp + baseMargin, cutoutInsets.calculateEndPadding(layoutDirection) + 14.dp)
+    } else {
+        14.dp
+    }
     val systemGestureInsets = WindowInsets.systemGestures.asPaddingValues()
     val leftEdgeGuardPx = with(density) {
         maxOf(systemGestureInsets.calculateStartPadding(layoutDirection), 28.dp).toPx()
@@ -298,8 +323,8 @@ fun MobilePlayerScreen(
         stateHolder.playerEngine.seekTo(target)
         stateHolder.sessionController.reportSeeked(target, isPaused = !latestPlayWhenReady)
         doubleTapSide = if (deltaMs < 0) -1 else 1
-        doubleTapClearJob?.cancel()
-        doubleTapClearJob = gestureScope.launch {
+        doubleTapClearJobHolder[0]?.cancel()
+        doubleTapClearJobHolder[0] = gestureScope.launch {
             delay(650L)
             doubleTapSide = null
         }
@@ -337,12 +362,12 @@ fun MobilePlayerScreen(
                 .onSizeChanged { stageSize = it }
                 .testTag("player_video_stage"),
         ) {
-            // Background video + gesture + chrome container (hidden from TalkBack while side floating card is open)
+            // Background video + gesture + chrome container (hidden from TalkBack while side floating card or error overlay is open)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .then(
-                        if (activeSideSheet != null) {
+                        if (activeSideSheet != null || (errText != null && !uiState.isInPipMode)) {
                             Modifier.clearAndSetSemantics { hideFromAccessibility() }
                         } else {
                             Modifier
@@ -691,17 +716,22 @@ fun MobilePlayerScreen(
                 }
             }
 
-            // Double-tap ±10s ripple (strictly hidden whenever a side floating card is open)
+            // Double-tap ±10s ripple (strictly hidden whenever a side floating card is open;
+            // anchored inside horizontalPillarboxDp with 100% opaque obsidian fill to prevent seam splits).
             if (activeSideSheet == null) {
                 doubleTapSide?.let { side ->
                     Column(
                         modifier = Modifier
                             .align(if (side < 0) Alignment.CenterStart else Alignment.CenterEnd)
-                            .padding(horizontal = 36.dp)
+                            .padding(
+                                start = if (side < 0) horizontalChromeStart + 22.dp else 0.dp,
+                                end = if (side > 0) horizontalChromeEnd + 22.dp else 0.dp,
+                            )
                             .size(88.dp)
                             .clip(CircleShape)
-                            .background(Color(0xF5121218))
-                            .border(1.dp, Color(0x33FFFFFF), CircleShape),
+                            .background(Color(0xFF14141C))
+                            .border(1.dp, Color(0xFF383846), CircleShape)
+                            .testTag("player_double_tap_ripple"),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
                     ) {
@@ -758,6 +788,7 @@ fun MobilePlayerScreen(
                     isFullCinemaStage = isFullCinemaStage,
                     controlsVisible = controlsVisible,
                     verticalLetterboxDp = verticalLetterboxDp,
+                    horizontalChromeEnd = horizontalChromeEnd,
                     bottomChromeInset = bottomChromeInset,
                     navBottom = navBottom,
                     stateHolder = stateHolder,
@@ -775,16 +806,15 @@ fun MobilePlayerScreen(
                 Row(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
-                        .displayCutoutPadding()
                         .padding(
-                            start = 18.dp,
+                            start = horizontalChromeStart,
                             bottom = if (controlsVisible) bottomChromeInset + 102.dp else maxOf(verticalLetterboxDp, navBottom) + 18.dp,
                         )
                         .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
                         .testTag("btn_undo_intro_skip")
                         .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0xFF12121A))
-                        .border(1.dp, Color(0x94F5C542), RoundedCornerShape(999.dp))
+                        .background(Color(0xFF14141C))
+                        .border(1.dp, Color(0x99F5C542), RoundedCornerShape(999.dp))
                         .clickable(onClick = stateHolder::undoIntroSkip)
                         .padding(horizontal = 15.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -803,14 +833,35 @@ fun MobilePlayerScreen(
                 )
             }
 
+            // Subtle 20dp permanent bottom feather in portrait idle state so bright frames blend smoothly into #070709
+            if (!isFullCinemaStage && !controlsVisible && !uiState.isInPipMode && errText == null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(20.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                0.0f to Color.Transparent,
+                                0.65f to Color(0x47070709),
+                                1.0f to Color(0xCC070709),
+                            ),
+                        ),
+                )
+            }
+
             // Light-translucent player chrome (CENTER 60%-70% COMPLETELY CLEAR, ZERO SCRIM!)
             if (controlsVisible && !uiState.screenLocked && !uiState.isInPipMode && activeSideSheet == null && errText == null) {
-                // Top soft exponential gradient ONLY in top band (pure black base so letterbox stays true #000000;
-                // height keeps >=61% center view 100% scrim-free on landscape phone & >=73% on tablet).
+                // Top soft exponential gradient ONLY in top band (pure black base aligned inside both
+                // verticalLetterboxDp and horizontalPillarboxDp so side/top black bars stay true #000000).
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(top = verticalLetterboxDp)
+                        .padding(
+                            top = verticalLetterboxDp,
+                            start = horizontalPillarboxDp,
+                            end = horizontalPillarboxDp,
+                        )
                         .fillMaxWidth()
                         .height(if (isTablet) 76.dp else if (isFullCinemaStage) 64.dp else 56.dp)
                         .background(
@@ -822,16 +873,14 @@ fun MobilePlayerScreen(
                         ),
                 )
 
-                // Top bar cleanly anchored inside the active video frame with high-opacity obsidian icon pills
-                // so circular buttons never split across letterbox / pillarbox seams.
+                // Top bar cleanly anchored 100% inside the active video frame with opaque obsidian icon pills
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
-                        .then(if (isFullCinemaStage) Modifier.displayCutoutPadding() else Modifier)
                         .padding(
-                            start = if (isTablet) 26.dp else 14.dp,
-                            end = if (isTablet) 26.dp else 14.dp,
+                            start = horizontalChromeStart,
+                            end = horizontalChromeEnd,
                             top = topChromeInset,
                             bottom = 6.dp,
                         ),
@@ -854,8 +903,8 @@ fun MobilePlayerScreen(
                                     stateHolder.exitPlayer()
                                 }
                             },
-                            containerColor = Color(0xF5121218),
-                            borderColor = Color(0x33FFFFFF),
+                            containerColor = Color(0xFF14141C),
+                            borderColor = Color(0xFF383846),
                             size = 48.dp,
                             iconSize = 19.dp,
                             modifier = Modifier.testTag("btn_player_back"),
@@ -876,7 +925,7 @@ fun MobilePlayerScreen(
                                     MobileSpecPill(
                                         text = badge,
                                         textColor = MobileTokens.AccentGold,
-                                        backgroundColor = Color(0xD90A0A0E),
+                                        backgroundColor = Color(0xFF12121A),
                                         borderColor = Color(0x88F5C542),
                                     )
                                 }
@@ -907,8 +956,8 @@ fun MobilePlayerScreen(
                                 contentDescription = "后台仅音频听剧",
                                 onClick = stateHolder::toggleAudioOnlyMode,
                                 tint = if (uiState.audioOnlyMode) MobileTokens.AccentGold else Color.White,
-                                containerColor = Color(0xF5121218),
-                                borderColor = Color(0x33FFFFFF),
+                                containerColor = Color(0xFF14141C),
+                                borderColor = Color(0xFF383846),
                                 size = 48.dp,
                                 iconSize = 18.dp,
                             )
@@ -916,8 +965,8 @@ fun MobilePlayerScreen(
                                 icon = MobileIcon.PIP,
                                 contentDescription = "画中画小窗",
                                 onClick = onRequestEnterPip,
-                                containerColor = Color(0xF5121218),
-                                borderColor = Color(0x33FFFFFF),
+                                containerColor = Color(0xFF14141C),
+                                borderColor = Color(0xFF383846),
                                 size = 48.dp,
                                 iconSize = 18.dp,
                             )
@@ -928,8 +977,8 @@ fun MobilePlayerScreen(
                                     stateHolder.toggleScreenLock()
                                     unlockHintVisible = true
                                 },
-                                containerColor = Color(0xF5121218),
-                                borderColor = Color(0x33FFFFFF),
+                                containerColor = Color(0xFF14141C),
+                                borderColor = Color(0xFF383846),
                                 size = 48.dp,
                                 iconSize = 18.dp,
                                 modifier = Modifier.testTag("btn_player_lock"),
@@ -939,8 +988,8 @@ fun MobilePlayerScreen(
                                 icon = MobileIcon.PIP,
                                 contentDescription = "画中画小窗",
                                 onClick = onRequestEnterPip,
-                                containerColor = Color(0xF5121218),
-                                borderColor = Color(0x33FFFFFF),
+                                containerColor = Color(0xFF14141C),
+                                borderColor = Color(0xFF383846),
                                 size = 48.dp,
                                 iconSize = 18.dp,
                             )
@@ -949,12 +998,16 @@ fun MobilePlayerScreen(
                 }
 
                 // Bottom soft gradient ONLY in bottom dock:
-                // - Full cinema: pure black base aligned on exact verticalLetterboxDp, keeping >=61% center 0% scrim.
-                // - Portrait 16:9: 84dp height smoothly blending into #070709 companion panel below (zero hard cut).
+                // - Full cinema: pure black base aligned inside exact verticalLetterboxDp & horizontalPillarboxDp.
+                // - Portrait 16:9: 84dp height smoothly blending into #070709 companion panel below.
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(bottom = verticalLetterboxDp)
+                        .padding(
+                            bottom = verticalLetterboxDp,
+                            start = horizontalPillarboxDp,
+                            end = horizontalPillarboxDp,
+                        )
                         .fillMaxWidth()
                         .height(if (isTablet) 112.dp else if (isFullCinemaStage) 96.dp else 84.dp)
                         .background(
@@ -975,16 +1028,15 @@ fun MobilePlayerScreen(
                         ),
                 )
 
-                // Bottom progress & control dock cleanly anchored inside active video frame
+                // Bottom progress & control dock cleanly anchored 100% inside active video frame
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .testTag("player_landscape_controls")
-                        .then(if (isFullCinemaStage) Modifier.displayCutoutPadding() else Modifier)
                         .padding(
-                            start = if (isTablet) 26.dp else 14.dp,
-                            end = if (isTablet) 26.dp else 14.dp,
+                            start = horizontalChromeStart,
+                            end = horizontalChromeEnd,
                             bottom = bottomChromeInset,
                         ),
                 ) {
@@ -1339,6 +1391,7 @@ private fun PlayerSkipCueLeaf(
     isFullCinemaStage: Boolean,
     controlsVisible: Boolean,
     verticalLetterboxDp: androidx.compose.ui.unit.Dp,
+    horizontalChromeEnd: androidx.compose.ui.unit.Dp,
     bottomChromeInset: androidx.compose.ui.unit.Dp,
     navBottom: androidx.compose.ui.unit.Dp,
     stateHolder: MobileAppStateHolder,
@@ -1370,9 +1423,8 @@ private fun PlayerSkipCueLeaf(
     if (skipCue != null && visible) {
         Box(
             modifier = modifier
-                .then(if (isFullCinemaStage) Modifier.displayCutoutPadding() else Modifier)
                 .padding(
-                    end = if (isFullCinemaStage) 20.dp else 10.dp,
+                    end = if (isFullCinemaStage) horizontalChromeEnd else 10.dp,
                     top = if (isFullCinemaStage) 0.dp else if (controlsVisible) 52.dp else 8.dp,
                     bottom = if (isFullCinemaStage) {
                         if (controlsVisible) bottomChromeInset + 102.dp else maxOf(verticalLetterboxDp, navBottom) + 18.dp
@@ -1676,10 +1728,10 @@ private fun PortraitPlayerCompanionPanel(
         }
 
         item(key = "portrait_quick_actions") {
-            Box(modifier = Modifier.fillMaxWidth()) {
+            Box(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
                 LazyRow(
                     modifier = Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 32.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 36.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     item(key = "act_tracks") {
@@ -1735,12 +1787,12 @@ private fun PortraitPlayerCompanionPanel(
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
-                        .width(24.dp)
-                        .height(52.dp)
+                        .width(36.dp)
+                        .fillMaxHeight()
                         .background(
                             Brush.horizontalGradient(
                                 0.0f to Color.Transparent,
-                                0.72f to MobileTokens.Bg.copy(alpha = 0.92f),
+                                0.58f to MobileTokens.Bg.copy(alpha = 0.78f),
                                 1.0f to MobileTokens.Bg,
                             ),
                         ),
@@ -1870,13 +1922,14 @@ private fun PlayerSideFloatingCard(
     modifier: Modifier = Modifier,
 ) {
     var trackTab by remember(sheet) { mutableStateOf(TrackSideTab.AUDIO) }
+    var remoteSubLang by remember { mutableStateOf("chi") }
     val plan = uiState.activePlan
 
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(MobileTokens.LandscapeSideCardCorner))
             .background(MobileTokens.PlayerCardGlass)
-            .border(1.dp, Color(0x29FFFFFF), RoundedCornerShape(MobileTokens.LandscapeSideCardCorner))
+            .border(1.dp, Color(0xFF2E2E3A), RoundedCornerShape(MobileTokens.LandscapeSideCardCorner))
             .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
@@ -2172,6 +2225,21 @@ private fun PlayerSideFloatingCard(
                                 }
                             }
 
+                            if (uiState.capabilities.supportsRemoteSubtitleSearch && uiState.playingOfflineRecord == null) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    listOf("chi" to "中文", "eng" to "英文", "jpn" to "日文").forEach { (code, lb) ->
+                                        SideGridTile(
+                                            label = lb,
+                                            selected = remoteSubLang == code,
+                                            onClick = { remoteSubLang = code },
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                }
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2188,7 +2256,7 @@ private fun PlayerSideFloatingCard(
                                     MobileTonalButton(
                                         text = if (uiState.remoteSubtitleSearching) "搜索中…" else "在线搜字幕",
                                         icon = MobileIcon.SEARCH,
-                                        onClick = { stateHolder.searchRemoteSubtitles() },
+                                        onClick = { stateHolder.searchRemoteSubtitles(remoteSubLang) },
                                         horizontalPadding = 8.dp,
                                         iconSpacing = 5.dp,
                                         modifier = Modifier.weight(1f),
@@ -2197,11 +2265,18 @@ private fun PlayerSideFloatingCard(
                             }
 
                             if (uiState.remoteSubtitleCandidates.isNotEmpty()) {
-                                Text("在线候选字幕", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextMuted)
-                                uiState.remoteSubtitleCandidates.take(6).forEach { cand ->
+                                Text("在线候选字幕（共 ${uiState.remoteSubtitleCandidates.size} 条）", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextMuted)
+                                uiState.remoteSubtitleCandidates.take(12).forEach { cand ->
+                                    val subMeta = buildList {
+                                        if (cand.isHashMatch) add("精准匹配")
+                                        cand.providerName?.takeIf { it.isNotBlank() }?.let(::add)
+                                        cand.format?.takeIf { it.isNotBlank() }?.let(::add)
+                                        cand.language?.takeIf { it.isNotBlank() }?.let(::add)
+                                        cand.downloadCount?.takeIf { it > 0L }?.let { add("${it}次下载") }
+                                    }.joinToString(" · ")
                                     SideOptionTile(
                                         title = cand.name,
-                                        subtitle = listOfNotNull(cand.providerName, cand.format, cand.language).joinToString(" · "),
+                                        subtitle = subMeta,
                                         selected = false,
                                         onClick = { stateHolder.downloadAndReloadRemoteSubtitle(cand) },
                                     )
@@ -2243,6 +2318,15 @@ private fun PlayerSideFloatingCard(
                                 )
                             }
                             Text("标准字幕外观与字号", fontSize = 11.sp, color = MobileTokens.TextMuted)
+                            val activeAssNative = playerState.assLibassEnabled &&
+                                tracks.subtitleTracks.any { it.isSelected && it.isAssSubtitle }
+                            if (activeAssNative) {
+                                Text(
+                                    text = "当前 ASS 字幕按内封特效原样渲染；下方预设仅作用于 SRT/VTT 标准字幕。",
+                                    fontSize = 10.5.sp,
+                                    color = MobileTokens.AccentGold,
+                                )
+                            }
                             Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
                                 SubtitleStylePreset.entries.forEach { preset ->
                                     val selected = playerState.subtitleAppearance.stylePreset == preset
@@ -2319,6 +2403,54 @@ private fun PlayerSideFloatingCard(
                                 modifier = Modifier.weight(1f),
                             )
                         }
+                    }
+
+                    val activeSeriesId = plan?.seriesId ?: uiState.episodeContext.seriesId
+                    if (!activeSeriesId.isNullOrBlank()) {
+                        val initIntroSec = ((plan?.introEndMs ?: 0L) / 1_000L).toInt().coerceIn(0, 300)
+                        val initOutroSec = if (plan?.outroStartMs != null && plan.durationMs != null && plan.durationMs!! > plan.outroStartMs!!) {
+                            ((plan.durationMs!! - plan.outroStartMs!!) / 1_000L).toInt().coerceIn(0, 300)
+                        } else {
+                            0
+                        }
+                        var customIntroSec by remember(activeSeriesId, initIntroSec) { mutableIntStateOf(initIntroSec) }
+                        var customOutroSec by remember(activeSeriesId, initOutroSec) { mutableIntStateOf(initOutroSec) }
+                        OffsetStepperCard(
+                            title = "自定义片头跳过",
+                            valueLabel = if (customIntroSec > 0) "${customIntroSec} 秒" else "关",
+                            leftLabel = "-15s",
+                            rightLabel = "+15s",
+                            onLeft = {
+                                customIntroSec = (customIntroSec - 15).coerceAtLeast(0)
+                                stateHolder.saveCustomSkipPreference(customIntroSec.takeIf { it > 0 }, customOutroSec.takeIf { it > 0 })
+                            },
+                            onReset = {
+                                customIntroSec = 0
+                                stateHolder.saveCustomSkipPreference(null, customOutroSec.takeIf { it > 0 })
+                            },
+                            onRight = {
+                                customIntroSec = (customIntroSec + 15).coerceAtMost(300)
+                                stateHolder.saveCustomSkipPreference(customIntroSec, customOutroSec.takeIf { it > 0 })
+                            },
+                        )
+                        OffsetStepperCard(
+                            title = "自定义片尾提前",
+                            valueLabel = if (customOutroSec > 0) "剩 ${customOutroSec} 秒" else "关",
+                            leftLabel = "-15s",
+                            rightLabel = "+15s",
+                            onLeft = {
+                                customOutroSec = (customOutroSec - 15).coerceAtLeast(0)
+                                stateHolder.saveCustomSkipPreference(customIntroSec.takeIf { it > 0 }, customOutroSec.takeIf { it > 0 })
+                            },
+                            onReset = {
+                                customOutroSec = 0
+                                stateHolder.saveCustomSkipPreference(customIntroSec.takeIf { it > 0 }, null)
+                            },
+                            onRight = {
+                                customOutroSec = (customOutroSec + 15).coerceAtMost(300)
+                                stateHolder.saveCustomSkipPreference(customIntroSec.takeIf { it > 0 }, customOutroSec)
+                            },
+                        )
                     }
 
                     MobileTonalButton(
@@ -2510,7 +2642,10 @@ private fun SideOptionTile(
                 RoundedCornerShape(11.dp),
             )
             .clickable(onClick = onClick)
-            .semantics { this.selected = selected }
+            .semantics {
+                role = Role.RadioButton
+                this.selected = selected
+            }
             .padding(horizontal = 10.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -2540,6 +2675,7 @@ private fun SideGridTile(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
+    selectable: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     Box(
@@ -2553,7 +2689,14 @@ private fun SideGridTile(
                 RoundedCornerShape(10.dp),
             )
             .clickable(onClick = onClick)
-            .semantics { this.selected = selected }
+            .semantics {
+                if (selectable) {
+                    role = Role.RadioButton
+                    this.selected = selected
+                } else {
+                    role = Role.Button
+                }
+            }
             .padding(horizontal = 4.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -2594,9 +2737,9 @@ private fun OffsetStepperCard(
             Text(valueLabel, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = MobileTokens.AccentGold)
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-            SideGridTile(label = leftLabel, selected = false, onClick = onLeft, modifier = Modifier.weight(1f))
-            SideGridTile(label = "归零", selected = false, onClick = onReset, modifier = Modifier.weight(0.8f))
-            SideGridTile(label = rightLabel, selected = false, onClick = onRight, modifier = Modifier.weight(1f))
+            SideGridTile(label = leftLabel, selected = false, selectable = false, onClick = onLeft, modifier = Modifier.weight(1f))
+            SideGridTile(label = "归零", selected = false, selectable = false, onClick = onReset, modifier = Modifier.weight(0.8f))
+            SideGridTile(label = rightLabel, selected = false, selectable = false, onClick = onRight, modifier = Modifier.weight(1f))
         }
     }
 }

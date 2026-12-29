@@ -241,13 +241,29 @@ class FramaMobileApplication : Application() {
                             } catch (_: Throwable) {
                             }
                         }
-                        val resumed = offline.resumeWifiPausedDownloads()
+                        val holder = sharedStateHolder
+                        val resumed = if (holder != null) {
+                            offline.resumeWifiPausedDownloads(
+                                activeProfileId = holder.activeIsolationProfileId(),
+                                activeServerId = holder.uiState.value.activeServer?.id,
+                            )
+                        } else {
+                            0
+                        }
                         applicationMainScope.launch {
                             uiNetworkRestoredListener?.invoke(resumed)
                         }
                     },
                     onUnmeteredNetworkAvailable = {
-                        val resumed = offline.resumeWifiPausedDownloads()
+                        val holder = sharedStateHolder
+                        val resumed = if (holder != null) {
+                            offline.resumeWifiPausedDownloads(
+                                activeProfileId = holder.activeIsolationProfileId(),
+                                activeServerId = holder.uiState.value.activeServer?.id,
+                            )
+                        } else {
+                            0
+                        }
                         if (resumed > 0) {
                             applicationMainScope.launch {
                                 uiNetworkRestoredListener?.invoke(resumed)

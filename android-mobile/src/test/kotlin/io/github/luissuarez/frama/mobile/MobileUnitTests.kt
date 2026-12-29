@@ -1,7 +1,10 @@
 package io.github.luissuarez.frama.mobile
 
+import io.github.luissuarez.frama.domain.EpisodeItem
+import io.github.luissuarez.frama.domain.FramaError
 import io.github.luissuarez.frama.domain.OfflineDownloadRecord
 import io.github.luissuarez.frama.domain.OfflineDownloadStatus
+import io.github.luissuarez.frama.domain.SeasonInfo
 import io.github.luissuarez.frama.domain.ServerKind
 import io.github.luissuarez.frama.domain.offlineIsolationKey
 import io.github.luissuarez.frama.mobile.platform.LanServerDiscoveryManager
@@ -9,6 +12,7 @@ import io.github.luissuarez.frama.mobile.platform.LocalSubtitleStore
 import io.github.luissuarez.frama.domain.sortOfflineEpisodeRecords
 import io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager
 import io.github.luissuarez.frama.mobile.platform.MobilePreferencesStore
+import io.github.luissuarez.frama.mobile.ui.MobileAppStateHolder
 import io.github.luissuarez.frama.mobile.ui.MobileTokens
 import io.github.luissuarez.frama.mobile.ui.ParentalGateAction
 import io.github.luissuarez.frama.mobile.ui.ParentalGateState
@@ -231,5 +235,59 @@ class MobileUnitTests {
         assertEquals(64, h1.length)
         assertEquals(h1, h2)
         assertTrue(h1 != h3)
+    }
+
+    @Test
+    fun cellularBitrateCapErrorDistinguishesNetworkOutagesFromUnsupportedMedia() {
+        // Offline / tunnel loss MUST NEVER show Original-Quality bypass (keeps auto-resume intact)
+        assertFalse(
+            MobileAppStateHolder.isCellularBitrateCapError(
+                FramaError.UnsupportedMedia("服务器不支持转码"),
+                isOnline = false,
+            ),
+        )
+        assertFalse(
+            MobileAppStateHolder.isCellularBitrateCapError(
+                FramaError.Network("连接超时: timeout while contacting server"),
+                isOnline = true,
+            ),
+        )
+        assertFalse(
+            MobileAppStateHolder.isCellularBitrateCapError(
+                RuntimeException("HTTP 502 Bad Gateway"),
+                isOnline = true,
+            ),
+        )
+        // Genuine direct-play bitrate cap while online MUST expose Original-Quality bypass
+        assertTrue(
+            MobileAppStateHolder.isCellularBitrateCapError(
+                FramaError.UnsupportedMedia("当前服务器未开启转码，无法在 8 Mbps 限码下播放"),
+                isOnline = true,
+            ),
+        )
+        assertTrue(
+            MobileAppStateHolder.isCellularBitrateCapError(
+                IllegalStateException("超过 5G 限码码率限制，请切换原画直出"),
+                isOnline = true,
+            ),
+        )
+    }
+
+    @Test
+    fun multiSeasonOrderingSkipsSeasonZeroSpecialsAndPicksActiveEpisode() {
+        val rawSeasons = listOf(
+            SeasonInfo(id = "s0", title = "特别篇", seasonNumber = 0, posterUrl = null),
+            SeasonInfo(id = "s2", title = "第 2 季", seasonNumber = 2, posterUrl = null),
+            SeasonInfo(id = "s1", title = "第 1 季", seasonNumber = 1, posterUrl = null),
+        )
+        val ordered = MobileAppStateHolder.orderSeasonsForResume(rawSeasons)
+        assertEquals(listOf("s1", "s2", "s0"), ordered.map { it.id })
+
+        val s2Eps = listOf(
+            EpisodeItem("s2e1", "Ep 1", 2, 1, null, null, 2_400_000L, 0L, 100.0),
+            EpisodeItem("s2e2", "Ep 2", 2, 2, null, null, 2_400_000L, 620_000L, 25.8),
+            EpisodeItem("s2e3", "Ep 3", 2, 3, null, null, 2_400_000L, 0L, 0.0),
+        )
+        assertEquals("s2e2", MobileAppStateHolder.pickBestEpisodeFromList(s2Eps)?.id)
     }
 }
