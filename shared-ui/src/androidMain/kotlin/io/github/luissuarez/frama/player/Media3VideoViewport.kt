@@ -125,7 +125,9 @@ fun Media3VideoViewport(
                     holder.aspectFrame.setAspectRatio(naturalAspectRatio)
                 }
                 VideoAspectMode.RATIO_16_9 -> {
-                    holder.aspectFrame.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
+                    // RESIZE_MODE_FIT constrains aspectFrame strictly to 16:9 (whereas RESIZE_MODE_FILL
+                    // ignores setAspectRatio and stretches to 20:9 / 16:10 full screen).
+                    holder.aspectFrame.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                     holder.aspectFrame.setAspectRatio(16f / 9f)
                 }
             }

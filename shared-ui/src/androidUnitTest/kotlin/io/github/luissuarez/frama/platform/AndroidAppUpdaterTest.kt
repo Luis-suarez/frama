@@ -265,6 +265,13 @@ class AndroidAppUpdaterTest {
         kotlin.test.assertFalse(isAllowedOtaDownloadUrl("https://[febf::abcd]/meta"))
         kotlin.test.assertFalse(isAllowedOtaDownloadUrl("https://[::ffff:169.254.169.254]/meta"))
         kotlin.test.assertFalse(isAllowedOtaDownloadUrl("https://[::ffff:100.100.100.200]/meta"))
+        kotlin.test.assertFalse(isAllowedOtaDownloadUrl("https://[::ffff:a9fe:a9fe]/meta"))
+        kotlin.test.assertFalse(isAllowedOtaDownloadUrl("https://[::ffff:6464:64c8]/meta"))
+        kotlin.test.assertFalse(isAllowedOtaDownloadUrl("https://[0:0:0:0:0:ffff:a9fe:a9fe]/meta"))
+        kotlin.test.assertFalse(isAllowedOtaDownloadUrl("https://[fd00:ec2::254]/latest/meta-data/"))
+        kotlin.test.assertFalse(isAllowedOtaDownloadUrl("https://2852039166/meta"))
         kotlin.test.assertFalse(isAllowedOtaDownloadUrl("file:///sdcard/app.apk"))
+        // Legitimate domain containing digits should NOT be falsely blocked by substring match
+        assertTrue(isAllowedOtaDownloadUrl("https://release-169.254.example.com/frama.apk"))
     }
 }

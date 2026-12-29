@@ -1124,6 +1124,8 @@ class MobileAppStateHolder(
                                         title.equals("Latest $cleanLib", ignoreCase = true)
                                 }
                             }
+                        }.map { sec ->
+                            sec.copy(items = sec.items.map(::sanitizeCardForKidsBorrow))
                         },
                     )
                 } else {
@@ -1188,12 +1190,27 @@ class MobileAppStateHolder(
     }
 
     fun toggleLibraryUnplayed() {
+        if (_uiState.value.kidsBorrowingPersonalServer) return
         _uiState.update { it.copy(libraryUnplayedOnly = !it.libraryUnplayedOnly) }
         loadLibraryItems(reset = true)
     }
 
     fun toggleLibraryFavorites() {
+        if (_uiState.value.kidsBorrowingPersonalServer) return
         _uiState.update { it.copy(libraryFavoritesOnly = !it.libraryFavoritesOnly) }
+        loadLibraryItems(reset = true)
+    }
+
+    fun resetLibraryFilters() {
+        _uiState.update {
+            it.copy(
+                libraryUnplayedOnly = false,
+                libraryFavoritesOnly = false,
+                libraryMinYear = null,
+                libraryMaxYear = null,
+                librarySelectedGenre = null,
+            )
+        }
         loadLibraryItems(reset = true)
     }
 
@@ -1249,8 +1266,8 @@ class MobileAppStateHolder(
         scope.launch {
             _uiState.update { it.copy(libraryLoading = true, libraryError = null) }
             val filterList = buildList {
-                if (st.libraryUnplayedOnly) add("IsUnplayed")
-                if (st.libraryFavoritesOnly) add("IsFavorite")
+                if (!borrowingKids && st.libraryUnplayedOnly) add("IsUnplayed")
+                if (!borrowingKids && st.libraryFavoritesOnly) add("IsFavorite")
             }.joinToString(",").takeIf { it.isNotEmpty() }
 
             if (libId == ALL_LIBRARIES_SENTINEL) {
@@ -1313,9 +1330,10 @@ class MobileAppStateHolder(
                     allLibsCursorOffsets = cursors.first
                     allLibsTotalCounts = cursors.second
                     allLibsExhausted = cursors.third
+                    val sanitizedBatch = if (borrowingKids) batch.map(::sanitizeCardForKidsBorrow) else batch
                     val base = if (reset) emptyList() else st.libraryItems
                     val merged = sortMergedLibraryItems(
-                        items = (base + batch).distinctBy { it.id },
+                        items = (base + sanitizedBatch).distinctBy { it.id },
                         sort = st.librarySort,
                         ascending = st.librarySortAscending,
                     )
@@ -1365,7 +1383,8 @@ class MobileAppStateHolder(
                 )
             }.onSuccess { paged ->
                 if (libraryGen.get() != gen) return@launch
-                val merged = if (reset) paged.items else (st.libraryItems + paged.items).distinctBy { it.id }
+                val items = if (borrowingKids) paged.items.map(::sanitizeCardForKidsBorrow) else paged.items
+                val merged = if (reset) items else (st.libraryItems + items).distinctBy { it.id }
                 val genres = if (st.librarySelectedGenre == null) {
                     extractAvailableGenres(merged, fallback = st.libraryAvailableGenres)
                 } else {
@@ -1432,7 +1451,7 @@ class MobileAppStateHolder(
                             }
                         }
                     }
-                    scoped.distinctBy { it.id }.take(36)
+                    scoped.distinctBy { it.id }.take(36).map(::sanitizeCardForKidsBorrow)
                 } else {
                     repository.searchItems(trimmed, limit = 36)
                 }
@@ -1569,11 +1588,15 @@ class MobileAppStateHolder(
                 }
                 Pair(Triple(item, seasons, resolved), primaryEpSources)
             }.onSuccess { (triple, primaryEpSources) ->
-                val (item, seasons, resolved) = triple
+                val (rawItem, seasons, resolved) = triple
                 if (detailGen.get() != gen) return@launch
+                val borrowingKids = _uiState.value.kidsModeActive && _uiState.value.kidsBorrowingPersonalServer
+                val item = if (borrowingKids) sanitizeDetailForKidsBorrow(rawItem) else rawItem
                 val orderedSeasons = orderSeasonsForResume(seasons)
                 val initialSeasonId = resolved?.seasonId ?: orderedSeasons.firstOrNull()?.id
-                val initialEpisodes = resolved?.episodes.orEmpty()
+                val initialEpisodes = resolved?.episodes.orEmpty().let { eps ->
+                    if (borrowingKids) eps.map(::sanitizeEpisodeForKidsBorrow) else eps
+                }
                 _uiState.update {
                     it.copy(
                         detailLoading = false,
@@ -1600,9 +1623,13 @@ class MobileAppStateHolder(
 
     fun selectDetailSeason(seriesId: String, seasonId: String) {
         val gen = seasonGen.incrementAndGet()
+        val borrowingKids = _uiState.value.kidsModeActive && _uiState.value.kidsBorrowingPersonalServer
         _uiState.update {
             it.copy(
                 selectedSeasonId = seasonId,
+                // Immediately clear prior season's episode media sources so a cross-season switch
+                // can NEVER pass Season 1's mediaSourceId into Season 2 playback or offline cache.
+                detailPrimaryEpisodeSources = emptyList(),
                 detailEpisodes = emptyList(),
                 detailEpisodesLoading = true,
                 detailEpisodesError = null,
@@ -1610,13 +1637,24 @@ class MobileAppStateHolder(
         }
         scope.launch {
             runCatchingCancellable {
-                repository.getEpisodes(seriesId, seasonId)
-            }.onSuccess { eps ->
+                val rawEps = repository.getEpisodes(seriesId, seasonId)
+                val eps = if (borrowingKids) rawEps.map(::sanitizeEpisodeForKidsBorrow) else rawEps
+                val primaryEp = pickBestEpisodeFromList(eps)
+                val primarySources = if (primaryEp != null) {
+                    runCatchingCancellable {
+                        repository.getItemDetail(primaryEp.id).mediaSources
+                    }.getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
+                eps to primarySources
+            }.onSuccess { (eps, primarySources) ->
                 if (seasonGen.get() == gen) {
                     _uiState.update {
                         it.copy(
                             detailEpisodesLoading = false,
                             detailEpisodes = eps,
+                            detailPrimaryEpisodeSources = primarySources,
                             detailEpisodesError = null,
                         )
                     }
@@ -1993,7 +2031,7 @@ class MobileAppStateHolder(
             effectiveEpisode != null -> {
                 val s = effectiveEpisode.seasonNumber ?: 1
                 val e = effectiveEpisode.episodeNumber ?: 1
-                "S${s}E${e} · ${effectiveEpisode.title}"
+                "${formatSeasonEpisodeCode(s, e)} · ${effectiveEpisode.title}"
             }
             else -> null
         }
@@ -2066,7 +2104,7 @@ class MobileAppStateHolder(
                 episodeId = ep.id,
                 mediaSourceId = epSourceId,
                 title = det.title,
-                subtitle = "S${s}E${e} · ${ep.title}",
+                subtitle = "${formatSeasonEpisodeCode(s, e)} · ${ep.title}",
                 posterUrl = ep.posterUrl ?: det.posterUrl,
                 durationMs = ep.durationMs,
                 seasonNumber = ep.seasonNumber,
@@ -2204,6 +2242,7 @@ class MobileAppStateHolder(
 
     private fun lookupCloudResumePositionMs(itemId: String): Long {
         val st = _uiState.value
+        if (st.kidsBorrowingPersonalServer) return 0L
         val fromDetail = st.detail?.takeIf { it.id == itemId && !it.isPlayed }?.resumePositionMs ?: 0L
         val fromDetailEp = st.detailEpisodes.firstOrNull {
             it.id == itemId && (it.playedPercentage ?: 0.0) < 95.0
@@ -2325,23 +2364,29 @@ class MobileAppStateHolder(
                     return@launch
                 }
                 MobilePlaybackServiceBridge.setKeepAliveForAudioTransition(false)
+                val effectiveStartFromBeginning = startFromBeginning || _uiState.value.kidsBorrowingPersonalServer
                 val startPos = when {
-                    startFromBeginning -> 0L
+                    effectiveStartFromBeginning -> 0L
                     overrideResumePositionMs != null -> overrideResumePositionMs.coerceAtLeast(0L)
                     else -> plan.resumePositionMs
                 }
                 val localSubs = queryLocalSubtitlesForPlan(plan)
+                val safeEpCtx = if (_uiState.value.kidsBorrowingPersonalServer) {
+                    epCtx.copy(seasonEpisodes = epCtx.seasonEpisodes.map(::sanitizeEpisodeForKidsBorrow))
+                } else {
+                    epCtx
+                }
                 _uiState.update {
                     it.copy(
                         playerLoading = false,
                         playerError = null,
                         playerErrorCanBypassCellularCap = false,
                         activePlan = plan,
-                        episodeContext = epCtx,
+                        episodeContext = safeEpCtx,
                         playerLocalSubtitles = localSubs,
                         playerSeasons = emptyList(),
-                        playerSelectedSeasonId = epCtx.seasonId,
-                        playerSeasonEpisodes = epCtx.seasonEpisodes,
+                        playerSelectedSeasonId = safeEpCtx.seasonId,
+                        playerSeasonEpisodes = safeEpCtx.seasonEpisodes,
                         playerSeasonEpisodesLoading = false,
                         playerSeasonEpisodesError = null,
                     )
@@ -2362,10 +2407,18 @@ class MobileAppStateHolder(
                         err = err,
                         isOnline = MobileNetworkHelper.isNetworkConnected(appContext),
                     )
+                val rawErrMsg = err.message ?: "无法解析播放地址"
+                val friendlyErr = if (rawErrMsg.contains("requested media source", ignoreCase = true) &&
+                    rawErrMsg.contains("not found", ignoreCase = true)
+                ) {
+                    "当前分集不存在所选片源版本，请切换默认版本重试"
+                } else {
+                    redactSensitiveText(rawErrMsg)
+                }
                 _uiState.update {
                     it.copy(
                         playerLoading = false,
-                        playerError = redactSensitiveText(err.message ?: "无法解析播放地址"),
+                        playerError = friendlyErr,
                         playerErrorCanBypassCellularCap = canBypass,
                     )
                 }
@@ -2442,7 +2495,10 @@ class MobileAppStateHolder(
         lastHandledEndedSessionId = null
         subtitleOpJob?.cancel()
         subtitleOpJob = null
-        val enriched = attachIsolatedLocalSubtitles(plan)
+        val offlineTrackMem = prefsStore.getOfflineTrackSelection(latestRecord.key)
+        val enriched = attachIsolatedLocalSubtitles(plan).let { p ->
+            if (offlineTrackMem != null) p.copy(rememberedSelection = offlineTrackMem) else p
+        }
         val localSubs = queryLocalSubtitlesForPlan(enriched)
 
         // Preserve full series/episode binge-watching experience even during local offline playback:
@@ -2657,7 +2713,11 @@ class MobileAppStateHolder(
                 )
                 val localSubs = queryLocalSubtitlesForPlan(updatedPlan)
                 _uiState.update { it.copy(activePlan = updatedPlan, playerLocalSubtitles = localSubs) }
-                if (_uiState.value.playingOfflineRecord != null) {
+                val activeOffline = _uiState.value.playingOfflineRecord
+                if (activeOffline != null) {
+                    updatedPlan.rememberedSelection?.let { mem ->
+                        prefsStore.saveOfflineTrackSelection(activeOffline.key, mem)
+                    }
                     playerEngine.load(updatedPlan, resumeMs, autoPlay = wasPlaying)
                 } else {
                     sessionController.startSession(updatedPlan, resumeMs, autoPlay = wasPlaying)
@@ -2994,11 +3054,55 @@ class MobileAppStateHolder(
     }
 
     fun saveTrackMemory(audioTrackId: String? = null, subtitleTrackId: String? = null, subtitleOff: Boolean = false) {
-        val plan = _uiState.value.activePlan ?: return
-        if (_uiState.value.activeServer == null) return
+        val st = _uiState.value
+        val plan = st.activePlan ?: return
         val catalog = playerEngine.tracks.value
         val audio = audioTrackId?.let { id -> catalog.audioTracks.firstOrNull { it.id == id } }
         val sub = subtitleTrackId?.let { id -> catalog.subtitleTracks.firstOrNull { it.id == id } }
+        val offlineRec = st.playingOfflineRecord
+        if (offlineRec != null) {
+            val prev = prefsStore.getOfflineTrackSelection(offlineRec.key) ?: plan.rememberedSelection
+            val updatedMem = RememberedTrackSelection(
+                exactSourceMatch = true,
+                audioLanguage = if (audio != null) audio.language else prev?.audioLanguage,
+                audioLabel = if (audio != null) audio.label else prev?.audioLabel,
+                audioCodec = if (audio != null) audio.codec else prev?.audioCodec,
+                audioTrackIndex = if (audio != null) audio.streamIndex else prev?.audioTrackIndex,
+                subtitleMode = when {
+                    subtitleOff -> "off"
+                    sub != null -> "track"
+                    else -> prev?.subtitleMode
+                },
+                subtitleLanguage = when {
+                    subtitleOff -> null
+                    sub != null -> sub.language
+                    else -> prev?.subtitleLanguage
+                },
+                subtitleLabel = when {
+                    subtitleOff -> null
+                    sub != null -> sub.label
+                    else -> prev?.subtitleLabel
+                },
+                subtitleCodec = when {
+                    subtitleOff -> null
+                    sub != null -> sub.codec
+                    else -> prev?.subtitleCodec
+                },
+                subtitleTrackIndex = when {
+                    subtitleOff -> null
+                    sub != null -> sub.streamIndex
+                    else -> prev?.subtitleTrackIndex
+                },
+                subtitleExternalId = when {
+                    subtitleOff -> null
+                    sub != null -> io.github.luissuarez.frama.player.normalizeSubtitleExternalId(sub.formatId)
+                    else -> prev?.subtitleExternalId
+                },
+            )
+            prefsStore.saveOfflineTrackSelection(offlineRec.key, updatedMem)
+            return
+        }
+        if (st.activeServer == null || st.kidsBorrowingPersonalServer) return
         scope.launch {
             runCatchingCancellable {
                 repository.savePlaybackSelection(
@@ -3016,7 +3120,7 @@ class MobileAppStateHolder(
                         subtitleLabel = sub?.label,
                         subtitleCodec = sub?.codec,
                         subtitleTrackIndex = sub?.streamIndex,
-                        subtitleExternalId = sub?.formatId,
+                        subtitleExternalId = io.github.luissuarez.frama.player.normalizeSubtitleExternalId(sub?.formatId),
                     ),
                 )
             }
@@ -3336,6 +3440,8 @@ class MobileAppStateHolder(
             showToast("儿童只读模式下已锁定服务器修改", isError = true)
             return
         }
+        offlineManager.pauseDownloadsForServer(serverId)
+        sessionCellularBypassServerIds.remove(serverId)
         serverSwitchGen.incrementAndGet()
         endpointGen.incrementAndGet()
         scope.launch {
@@ -3866,6 +3972,22 @@ class MobileAppStateHolder(
         }
     }
 
+    private fun sanitizeCardForKidsBorrow(card: MediaCard): MediaCard = card.copy(
+        resumePositionMs = 0L,
+        playedPercentage = null,
+    )
+
+    private fun sanitizeDetailForKidsBorrow(detail: ItemDetail): ItemDetail = detail.copy(
+        resumePositionMs = 0L,
+        isPlayed = false,
+        isFavorite = false,
+    )
+
+    private fun sanitizeEpisodeForKidsBorrow(ep: EpisodeItem): EpisodeItem = ep.copy(
+        resumePositionMs = 0L,
+        playedPercentage = null,
+    )
+
     private fun isKidsProfile(profile: UserProfile): Boolean {
         val savedId = prefsStore.getKidsProfileId()
         if (savedId != null) return profile.id == savedId
@@ -3980,6 +4102,12 @@ class MobileAppStateHolder(
         private const val KIDS_PROFILE_NAME = "儿童模式"
         private const val GITHUB_DIRECT_RELEASE_URL =
             "https://api.github.com/repos/Luis-suarez/frama/releases/latest"
+
+        internal fun formatSeasonEpisodeCode(seasonNumber: Int?, episodeNumber: Int?): String {
+            val s = (seasonNumber ?: 1).coerceAtLeast(0)
+            val e = (episodeNumber ?: 1).coerceAtLeast(0)
+            return "S${s.toString().padStart(2, '0')}E${e.toString().padStart(2, '0')}"
+        }
 
         /**
          * Global merge-sort for cross-library (`ALL_LIBRARIES_SENTINEL`) views so ratings, years,

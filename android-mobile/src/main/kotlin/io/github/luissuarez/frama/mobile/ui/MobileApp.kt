@@ -433,6 +433,7 @@ private fun MobileRouteContent(
                 onToggleFavorites = stateHolder::toggleLibraryFavorites,
                 onSelectYearRange = stateHolder::updateLibraryYearRange,
                 onSelectGenre = stateHolder::updateLibraryGenre,
+                onResetFilters = stateHolder::resetLibraryFilters,
                 onLoadMore = { stateHolder.loadLibraryItems(reset = false) },
                 onRefresh = { stateHolder.loadLibraryItems(reset = true) },
                 onOpenOfflineManager = { stateHolder.openSheet(MobileSheet.OFFLINE_MANAGER) },
@@ -606,7 +607,9 @@ private fun TabletNavigationRail(
             .width(MobileTokens.TabletNavRailWidth)
             .fillMaxHeight()
             .background(MobileTokens.Surface)
-            .padding(top = statusTop + 14.dp, bottom = navBottom + 16.dp, start = 8.dp, end = 8.dp)
+            // 7dp + (48dp - 34dp)/2 = 14dp visual top edge, aligning the brand mark precisely
+            // with the statusTop + 14dp header baseline across all tablet routes.
+            .padding(top = statusTop + 7.dp, bottom = navBottom + 16.dp, start = 8.dp, end = 8.dp)
             .testTag("tablet_nav_rail"),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween,

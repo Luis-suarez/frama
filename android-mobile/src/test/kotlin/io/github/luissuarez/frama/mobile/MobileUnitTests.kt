@@ -381,4 +381,62 @@ class MobileUnitTests {
         assertFalse(isValidTvPairQrUrl("http://192.168.1.25:8080/pair/abc/extra"))
         assertFalse(isValidTvPairQrUrl("not a url /pair/123456"))
     }
+
+    @Test
+    fun mergingMediaPeriodPrefixedExternalSubtitleWinsOverEmbeddedChineseTrack() {
+        val tracks = listOf(
+            TrackInfo(
+                id = "t-emb-zh",
+                label = "简英双语特效字幕 (ASS) · ZH · ASS",
+                language = "zh",
+                codec = "text/x-ssa",
+                isSelected = true,
+                formatId = "0:4",
+                isAssSubtitle = true,
+            ),
+            TrackInfo(
+                id = "t-local-und",
+                label = "S01E02.ass (ASS · 本地) · UND · ASS",
+                language = "und",
+                codec = "text/x-ssa",
+                isSelected = false,
+                formatId = "1:local-sub-42",
+                isAssSubtitle = true,
+            ),
+            TrackInfo(
+                id = "t-remote-zh",
+                label = "极地雪峰简中精校 · ZH · SRT",
+                language = "zh",
+                codec = "application/x-subrip",
+                isSelected = false,
+                formatId = "2:ext-99",
+            ),
+        )
+        // Media3 MergingMediaPeriod rewrites external Format.id to "<periodIndex>:<id>"
+        val rememberedLocal = RememberedTrackSelection(
+            exactSourceMatch = true,
+            subtitleMode = "track",
+            subtitleLabel = "S01E02.ass",
+            subtitleLanguage = "und",
+            subtitleExternalId = "local-sub-42",
+        )
+        assertEquals(
+            SubtitleTrackResolution.Select("t-local-und", exactMatch = true),
+            resolveInitialSubtitleTrack(tracks, rememberedLocal, fallbackLanguage = "chi"),
+        )
+
+        val rememberedRemote = RememberedTrackSelection(
+            exactSourceMatch = true,
+            subtitleMode = "track",
+            subtitleLabel = "极地雪峰简中精校",
+            subtitleLanguage = "zh",
+            subtitleExternalId = "ext-99",
+        )
+        assertEquals(
+            SubtitleTrackResolution.Select("t-remote-zh", exactMatch = true),
+            resolveInitialSubtitleTrack(tracks, rememberedRemote, fallbackLanguage = "chi"),
+        )
+        assertEquals("S01E02", MobileAppStateHolder.formatSeasonEpisodeCode(1, 2))
+        assertEquals("S12E10", MobileAppStateHolder.formatSeasonEpisodeCode(12, 10))
+    }
 }

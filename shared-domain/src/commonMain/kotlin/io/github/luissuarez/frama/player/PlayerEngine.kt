@@ -807,9 +807,27 @@ fun resolveInitialAudioTrackId(
 }
 
 /**
+ * Strip Media3 `MergingMediaPeriod`'s leading `"<periodIndex>:"` prefix (e.g. `"1:local-abc"` ->
+ * `"local-abc"`, `"2:ext-6"` -> `"ext-6"`) so remembered external/local subtitle IDs match
+ * reliably across multi-source Media3 periods.
+ */
+fun normalizeSubtitleExternalId(raw: String?): String? {
+    val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val colonIdx = trimmed.indexOf(':')
+    if (colonIdx > 0 && colonIdx < trimmed.lastIndex) {
+        val prefix = trimmed.substring(0, colonIdx)
+        if (prefix.all { it.isDigit() }) {
+            return trimmed.substring(colonIdx + 1).trim().takeIf { it.isNotEmpty() } ?: trimmed
+        }
+    }
+    return trimmed
+}
+
+/**
  * Resolve the initial subtitle track (or explicit OFF state) to activate on playback start:
  * 1) Explicit remembered OFF -> always Disable (never auto-re-enable Chinese subtitles).
- * 2) Remembered TRACK -> external ID -> same-source streamIndex -> exact label -> trait/language/codec score.
+ * 2) Remembered TRACK -> external ID (MergingMediaPeriod-prefix-safe) -> same-source streamIndex
+ *    -> exact/prefix label -> trait/language/codec score.
  * 3) Fallback server preferredSubtitleLanguage policy.
  */
 fun resolveInitialSubtitleTrack(
@@ -827,8 +845,12 @@ fun resolveInitialSubtitleTrack(
 
     if (mode == "track") {
         val targetExtId = remembered.subtitleExternalId?.trim()?.takeIf { it.isNotEmpty() }
-        if (remembered.exactSourceMatch && targetExtId != null) {
-            subtitleTracks.firstOrNull { it.formatId == targetExtId }?.let {
+        val normalizedTargetExtId = normalizeSubtitleExternalId(targetExtId)
+        if (remembered.exactSourceMatch && normalizedTargetExtId != null) {
+            subtitleTracks.firstOrNull { track ->
+                track.formatId == targetExtId ||
+                    normalizeSubtitleExternalId(track.formatId).equals(normalizedTargetExtId, ignoreCase = true)
+            }?.let {
                 return SubtitleTrackResolution.Select(it.id, exactMatch = true)
             }
         }
@@ -847,6 +869,16 @@ fun resolveInitialSubtitleTrack(
         val targetLabel = remembered.subtitleLabel?.trim()?.takeIf { it.isNotEmpty() }
         if (targetLabel != null) {
             subtitleTracks.firstOrNull { it.label.trim().equals(targetLabel, ignoreCase = true) }?.let {
+                return SubtitleTrackResolution.Select(it.id, exactMatch = true)
+            }
+            // Match labels decorated by LocalSubtitleStore ("<name> (ASS · 本地)") or buildTrackCatalog ("<name> · ZH · ASS")
+            subtitleTracks.firstOrNull { track ->
+                val cand = track.label.trim()
+                cand.startsWith("$targetLabel (", ignoreCase = true) ||
+                    cand.startsWith("$targetLabel ·", ignoreCase = true) ||
+                    targetLabel.startsWith("$cand (", ignoreCase = true) ||
+                    targetLabel.startsWith("$cand ·", ignoreCase = true)
+            }?.let {
                 return SubtitleTrackResolution.Select(it.id, exactMatch = true)
             }
         }

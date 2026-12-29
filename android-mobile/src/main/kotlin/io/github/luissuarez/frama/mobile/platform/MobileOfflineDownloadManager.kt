@@ -186,6 +186,69 @@ class MobileOfflineDownloadManager(
         return resumed
     }
 
+    fun pauseDownloadsForWifiPolicy(reason: String = "已切换移动网络，自动暂停离线缓存（仅 Wi-Fi 保护）"): Int {
+        val targets = _records.value.values
+            .filter { it.status == OfflineDownloadStatus.DOWNLOADING || it.status == OfflineDownloadStatus.QUEUED }
+            .map { it.key }
+        targets.forEach { key ->
+            val cur = _records.value[key] ?: return@forEach
+            val partLen = File("${cur.localFilePath}.part").takeIf { it.isFile }?.length() ?: 0L
+            val nextBytes = maxOf(cur.downloadedBytes, partLen).let { b ->
+                cur.totalBytes?.takeIf { it > 0L }?.let { total -> b.coerceAtMost(total) } ?: b
+            }
+            upsertRecord(
+                cur.copy(
+                    status = OfflineDownloadStatus.PAUSED,
+                    downloadedBytes = nextBytes,
+                    pausedByWifiPolicy = true,
+                    errorMessage = reason,
+                ),
+                persist = false,
+            )
+            activeCalls.remove(key)?.cancel()
+            activeJobs.remove(key)?.cancel()
+        }
+        if (targets.isNotEmpty()) {
+            persistIndexSync()
+        }
+        notifyActiveDownloads()
+        return targets.size
+    }
+
+    fun pauseDownloadsForServer(serverId: String, reason: String = "所属服务器已移除，已暂停未完成缓存"): Int {
+        val clean = serverId.trim()
+        if (clean.isEmpty()) return 0
+        val targets = _records.value.values
+            .filter {
+                it.serverId == clean &&
+                    (it.status == OfflineDownloadStatus.DOWNLOADING || it.status == OfflineDownloadStatus.QUEUED)
+            }
+            .map { it.key }
+        targets.forEach { key ->
+            val cur = _records.value[key] ?: return@forEach
+            val partLen = File("${cur.localFilePath}.part").takeIf { it.isFile }?.length() ?: 0L
+            val nextBytes = maxOf(cur.downloadedBytes, partLen).let { b ->
+                cur.totalBytes?.takeIf { it > 0L }?.let { total -> b.coerceAtMost(total) } ?: b
+            }
+            upsertRecord(
+                cur.copy(
+                    status = OfflineDownloadStatus.PAUSED,
+                    downloadedBytes = nextBytes,
+                    pausedByWifiPolicy = false,
+                    errorMessage = reason,
+                ),
+                persist = false,
+            )
+            activeCalls.remove(key)?.cancel()
+            activeJobs.remove(key)?.cancel()
+        }
+        if (targets.isNotEmpty()) {
+            persistIndexSync()
+        }
+        notifyActiveDownloads()
+        return targets.size
+    }
+
     fun pauseAllActiveDownloads(reason: String = "已暂停（保留断点）") {
         val activeKeys = _records.value.values
             .filter { it.status == OfflineDownloadStatus.DOWNLOADING || it.status == OfflineDownloadStatus.QUEUED }
@@ -296,6 +359,19 @@ class MobileOfflineDownloadManager(
                 coroutineContext.ensureActive()
                 val preStatus = _records.value[key]?.status
                 if (preStatus != OfflineDownloadStatus.QUEUED && preStatus != OfflineDownloadStatus.DOWNLOADING) {
+                    return@withPermit
+                }
+                // Re-check Wi-Fi-only policy AFTER acquiring semaphore permit so queued "Cache Season"
+                // jobs NEVER issue resolveOfflineDownload or OkHttp range requests after switching to 5G.
+                if (prefsStore.settings.value.wifiOnlyDownload && MobileNetworkHelper.isOnMeteredCellular(appContext)) {
+                    updateIfPresent(key) {
+                        it.copy(
+                            status = OfflineDownloadStatus.PAUSED,
+                            pausedByWifiPolicy = true,
+                            errorMessage = "当前为移动蜂窝网络，已暂停等待 Wi-Fi 恢复",
+                        )
+                    }
+                    notifyActiveDownloads()
                     return@withPermit
                 }
                 updateIfPresent(key) { it.copy(status = OfflineDownloadStatus.DOWNLOADING) }
@@ -484,8 +560,11 @@ class MobileOfflineDownloadManager(
                     }
                     if (!finalized) {
                         // Record was deleted while external subtitles were downloading: purge orphaned files.
-                        runCatching { finalFile.delete() }
-                        savedSubEntries.forEach { entry -> runCatching { File(entry.localFilePath).delete() } }
+                        if (isWithinBaseDirForDelete(finalFile)) runCatching { finalFile.delete() }
+                        savedSubEntries.forEach { entry ->
+                            val f = File(entry.localFilePath)
+                            if (isWithinBaseDirForDelete(f)) runCatching { f.delete() }
+                        }
                     }
                 }
                 } // end downloadSemaphore.withPermit

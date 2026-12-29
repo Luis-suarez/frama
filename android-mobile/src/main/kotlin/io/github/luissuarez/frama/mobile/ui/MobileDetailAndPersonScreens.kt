@@ -146,14 +146,14 @@ fun MobileDetailScreen(
         return
     }
 
-    val effectiveSources = remember(detail.id, detail.mediaSources, uiState.detailPrimaryEpisodeSources) {
+    val effectiveSources = remember(detail.id, uiState.selectedSeasonId, detail.mediaSources, uiState.detailPrimaryEpisodeSources) {
         detail.mediaSources.ifEmpty { uiState.detailPrimaryEpisodeSources }
     }
-    var selectedSourceId by remember(detail.id, detail.preferredMediaSourceId, effectiveSources) {
+    var selectedSourceId by remember(detail.id, uiState.selectedSeasonId, detail.preferredMediaSourceId, effectiveSources) {
         mutableStateOf(detail.preferredMediaSourceId ?: effectiveSources.firstOrNull()?.id)
     }
-    var showSourcePicker by remember(detail.id) { mutableStateOf(false) }
-    var userExplicitlySelectedSource by remember(detail.id) { mutableStateOf(false) }
+    var showSourcePicker by remember(detail.id, uiState.selectedSeasonId) { mutableStateOf(false) }
+    var userExplicitlySelectedSource by remember(detail.id, uiState.selectedSeasonId) { mutableStateOf(false) }
 
     val activeSource: MediaSourceSummary? = effectiveSources.firstOrNull { it.id == selectedSourceId }
         ?: effectiveSources.firstOrNull()
@@ -422,12 +422,6 @@ fun MobileDetailScreen(
                             DetailCastSection(detail.people, onOpenPerson)
                         }
                     }
-
-                    if (activeSource != null) {
-                        item(key = "tech_spec") {
-                            DetailTechSpecBand(activeSource, totalSources = effectiveSources.size)
-                        }
-                    }
                 }
             }
         } else {
@@ -543,10 +537,6 @@ fun MobileDetailScreen(
 
                         if (detail.people.isNotEmpty() && uiState.capabilities.supportsPersonCredits && !uiState.kidsBorrowingPersonalServer) {
                             DetailCastSection(detail.people, onOpenPerson)
-                        }
-
-                        if (activeSource != null) {
-                            DetailTechSpecBand(activeSource, totalSources = effectiveSources.size)
                         }
                     }
                 }
@@ -695,8 +685,12 @@ private fun DetailCoreActions(
     onDownload: () -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        val isSeriesContext = primaryEpisode != null
         val playLabel = if (primaryEpisode != null) {
-            val epTag = "S${primaryEpisode.seasonNumber ?: 1}E${primaryEpisode.episodeNumber ?: 1}"
+            val epTag = MobileAppStateHolder.formatSeasonEpisodeCode(
+                primaryEpisode.seasonNumber,
+                primaryEpisode.episodeNumber,
+            )
             if (primaryEpisode.resumePositionMs > 5_000L && (primaryEpisode.playedPercentage ?: 0.0) < 95.0) {
                 "继续播放 $epTag · ${formatMobileTimeMs(primaryEpisode.resumePositionMs)}"
             } else {
@@ -736,8 +730,14 @@ private fun DetailCoreActions(
                 )
             }
             if (canMarkPlayed) {
+                val playedText = when {
+                    isSeriesContext && detail.isPlayed -> "全剧已看"
+                    isSeriesContext -> "全剧标已看"
+                    detail.isPlayed -> "已观看"
+                    else -> "标已看"
+                }
                 MobileTonalButton(
-                    text = if (detail.isPlayed) "已观看" else "标已看",
+                    text = playedText,
                     icon = MobileIcon.CHECK,
                     activeColor = if (detail.isPlayed) MobileTokens.Success else null,
                     activeBg = if (detail.isPlayed) Color(0x244ADE80) else null,
@@ -753,9 +753,9 @@ private fun DetailCoreActions(
             val dlDone = offlineRecord?.status == OfflineDownloadStatus.COMPLETED
             val dlBusy = offlineRecord?.status == OfflineDownloadStatus.DOWNLOADING
             val dlText = when {
-                dlDone -> "已缓存"
+                dlDone -> if (isSeriesContext) "本集已缓" else "已缓存"
                 dlBusy -> "缓存 ${(offlineRecord!!.progressFraction * 100).toInt()}%"
-                else -> "离线缓存"
+                else -> if (isSeriesContext) "缓存本集" else "离线缓存"
             }
             MobileTonalButton(
                 text = dlText,
@@ -1129,7 +1129,7 @@ private fun EpisodeRowCard(
             val meta = buildString {
                 val s = episode.seasonNumber
                 val e = episode.episodeNumber
-                if (s != null && e != null) append("S${s}E${e}")
+                if (s != null && e != null) append(MobileAppStateHolder.formatSeasonEpisodeCode(s, e))
                 val dur = formatDurationBadge(episode.durationMs)
                 if (dur.isNotEmpty()) {
                     if (isNotEmpty()) append(" · ")
@@ -1257,52 +1257,6 @@ private fun DetailCastSection(
     }
 }
 
-@Composable
-private fun DetailTechSpecBand(source: MediaSourceSummary, totalSources: Int) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(MobileTokens.Surface)
-            .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(14.dp))
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text("媒体规格", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextSecondary)
-        source.container?.takeIf { it.isNotBlank() }?.let { c ->
-            TechSpecLine("封装格式", c.uppercase(Locale.ROOT))
-        }
-        source.videoBadge?.takeIf { it.isNotBlank() }?.let { TechSpecLine("视频规格", it) }
-        source.bitrate?.takeIf { it > 0L }?.let {
-            TechSpecLine("平均码率", String.format(Locale.US, "%.1f Mbps", it / 1_000_000.0))
-        }
-        source.sizeBytes?.takeIf { it > 0L }?.let { TechSpecLine("文件体积", formatByteSize(it)) }
-        if (totalSources > 1) {
-            TechSpecLine("可选版本", "共 $totalSources 个版本源")
-        }
-    }
-}
-
-@Composable
-private fun TechSpecLine(key: String, value: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(text = key, fontSize = 12.sp, color = MobileTokens.TextMuted)
-        Spacer(Modifier.width(12.dp))
-        Text(
-            text = value,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            color = MobileTokens.TextPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
-
 // ======================== Person Credits Screen ========================
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -1319,13 +1273,18 @@ fun MobilePersonScreen(
     val cutoutPad = WindowInsets.displayCutout.asPaddingValues()
     val horizontalPad = (if (isTablet) 28.dp else 16.dp) +
         maxOf(cutoutPad.calculateStartPadding(layoutDir), cutoutPad.calculateEndPadding(layoutDir))
-    val columns = if (isTablet) MobileTokens.TabletPosterColumns else MobileTokens.PhonePosterColumns
+    val screenW = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
+    val columns = when {
+        isTablet || screenW >= 840 -> MobileTokens.TabletPosterColumns
+        screenW >= 600 -> 4
+        else -> MobileTokens.PhonePosterColumns
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(MobileTokens.Bg)
-            .padding(top = statusTop + 10.dp),
+            .padding(top = statusTop + if (isTablet) 14.dp else 10.dp),
     ) {
         Row(
             modifier = Modifier

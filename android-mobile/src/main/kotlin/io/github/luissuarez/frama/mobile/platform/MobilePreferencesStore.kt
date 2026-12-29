@@ -214,6 +214,48 @@ class MobilePreferencesStore(context: Context) {
         }.getOrNull()
     }
 
+    fun saveOfflineTrackSelection(
+        recordKey: String,
+        selection: io.github.luissuarez.frama.domain.RememberedTrackSelection,
+    ) {
+        val obj = JSONObject().apply {
+            selection.audioLanguage?.let { put("audioLang", it) }
+            selection.audioLabel?.let { put("audioLabel", it) }
+            selection.audioCodec?.let { put("audioCodec", it) }
+            selection.audioTrackIndex?.let { put("audioIdx", it) }
+            selection.subtitleMode?.let { put("subMode", it) }
+            selection.subtitleLanguage?.let { put("subLang", it) }
+            selection.subtitleLabel?.let { put("subLabel", it) }
+            selection.subtitleCodec?.let { put("subCodec", it) }
+            selection.subtitleTrackIndex?.let { put("subIdx", it) }
+            selection.subtitleExternalId?.let { put("subExtId", it) }
+        }
+        prefs.edit().putString(offlineTrackSelectionKey(recordKey), obj.toString()).apply()
+    }
+
+    fun getOfflineTrackSelection(recordKey: String): io.github.luissuarez.frama.domain.RememberedTrackSelection? {
+        val raw = prefs.getString(offlineTrackSelectionKey(recordKey), null) ?: return null
+        return runCatching {
+            val obj = JSONObject(raw)
+            io.github.luissuarez.frama.domain.RememberedTrackSelection(
+                exactSourceMatch = true,
+                audioLanguage = obj.optString("audioLang").takeIf { it.isNotBlank() },
+                audioLabel = obj.optString("audioLabel").takeIf { it.isNotBlank() },
+                audioCodec = obj.optString("audioCodec").takeIf { it.isNotBlank() },
+                audioTrackIndex = if (obj.has("audioIdx")) obj.optInt("audioIdx") else null,
+                subtitleMode = obj.optString("subMode").takeIf { it.isNotBlank() },
+                subtitleLanguage = obj.optString("subLang").takeIf { it.isNotBlank() },
+                subtitleLabel = obj.optString("subLabel").takeIf { it.isNotBlank() },
+                subtitleCodec = obj.optString("subCodec").takeIf { it.isNotBlank() },
+                subtitleTrackIndex = if (obj.has("subIdx")) obj.optInt("subIdx") else null,
+                subtitleExternalId = obj.optString("subExtId").takeIf { it.isNotBlank() },
+            )
+        }.getOrNull()
+    }
+
+    private fun offlineTrackSelectionKey(recordKey: String): String =
+        "offline_track_sel_${recordKey.trim()}"
+
     private fun recentSearchKey(profileId: String): String = "recent_searches_${profileId.trim()}"
 
     private fun watchedRestoreKey(profileId: String, serverId: String, itemId: String): String =

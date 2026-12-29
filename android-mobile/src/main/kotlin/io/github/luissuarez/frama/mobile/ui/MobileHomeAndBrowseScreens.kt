@@ -218,12 +218,69 @@ fun MobileHomeScreen(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = if (isTablet) navBottom + 32.dp else 28.dp),
         ) {
+            // Surface Kids Mode status & Exit immediately at top of viewport when Kids Mode is active
+            if (uiState.kidsModeActive && heroCandidates.isNotEmpty()) {
+                item(key = "kids_top_pill") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(
+                                top = statusTop + 10.dp,
+                                start = horizontalPad,
+                                end = horizontalPad,
+                                bottom = 6.dp,
+                            )
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0x26F5C542))
+                            .border(1.dp, Color(0x66F5C542), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            MobileVectorIcon(MobileIcon.SHIELD, MobileTokens.AccentGold, size = 16.dp)
+                            Text(
+                                text = if (uiState.kidsBorrowingPersonalServer) {
+                                    "儿童模式 · 已隔离个人观看与收藏"
+                                } else {
+                                    "儿童模式已开启"
+                                },
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MobileTokens.AccentGold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .defaultMinSize(minWidth = 48.dp, minHeight = MobileTokens.MinTouchTarget)
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable(onClick = onExitKidsMode)
+                                .padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "退出",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MobileTokens.TextPrimary,
+                            )
+                        }
+                    }
+                }
+            }
+
             // Hero stage (full-bleed edge-to-edge under status bar with cutout-safe top chrome)
             item(key = "hero") {
                 HomeHeroStage(
                     heroes = heroCandidates,
                     isTablet = isTablet,
-                    statusTop = statusTop,
+                    statusTop = if (uiState.kidsModeActive && heroCandidates.isNotEmpty()) 4.dp else statusTop,
                     horizontalPad = horizontalPad,
                     uiState = uiState,
                     offlineCount = offlineCount,
@@ -234,7 +291,7 @@ fun MobileHomeScreen(
                 )
             }
 
-            if (uiState.kidsModeActive) {
+            if (uiState.kidsModeActive && heroCandidates.isEmpty()) {
                 item(key = "kids_banner") {
                     Row(
                         modifier = Modifier
@@ -746,7 +803,7 @@ private fun HomeHeroStage(
                                 Box(
                                     modifier = Modifier
                                         .height(4.dp)
-                                        .width(if (selected) 28.dp else 7.dp)
+                                        .width(if (selected) 32.dp else 18.dp)
                                         .clip(RoundedCornerShape(99.dp))
                                         .background(if (selected) MobileTokens.TextPrimary else Color(0x55FFFFFF)),
                                 )
@@ -866,6 +923,7 @@ fun MobileLibraryScreen(
     onToggleFavorites: () -> Unit,
     onSelectYearRange: (Int?, Int?) -> Unit,
     onSelectGenre: (String?) -> Unit,
+    onResetFilters: () -> Unit = {},
     onLoadMore: () -> Unit,
     onRefresh: () -> Unit,
     onOpenOfflineManager: () -> Unit,
@@ -877,9 +935,18 @@ fun MobileLibraryScreen(
     val cutoutPad = WindowInsets.displayCutout.asPaddingValues()
     val horizontalPad = (if (isTablet) 28.dp else 16.dp) +
         maxOf(cutoutPad.calculateStartPadding(layoutDir), cutoutPad.calculateEndPadding(layoutDir))
-    val columns = if (isTablet) MobileTokens.TabletPosterColumns else MobileTokens.PhonePosterColumns
+    val screenW = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
+    val columns = when {
+        isTablet || screenW >= 840 -> MobileTokens.TabletPosterColumns
+        screenW >= 600 -> 4
+        else -> MobileTokens.PhonePosterColumns
+    }
     val libraries = uiState.homeData?.libraries.orEmpty()
     val gridState = rememberLazyGridState()
+    val hasActiveFilters = (!uiState.kidsBorrowingPersonalServer && (uiState.libraryUnplayedOnly || uiState.libraryFavoritesOnly)) ||
+        uiState.libraryMinYear != null ||
+        uiState.libraryMaxYear != null ||
+        uiState.librarySelectedGenre != null
 
     val shouldLoadMore by remember(uiState.libraryItems.size, uiState.libraryTotalCount, uiState.libraryLoading) {
         derivedStateOf {
@@ -898,7 +965,7 @@ fun MobileLibraryScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(MobileTokens.Bg)
-            .padding(top = statusTop + 10.dp)
+            .padding(top = statusTop + if (isTablet) 14.dp else 10.dp)
             .testTag("screen_library"),
     ) {
         Row(
@@ -919,6 +986,14 @@ fun MobileLibraryScreen(
                     if (uiState.libraryTotalCount > 0) append(" · 共 ${uiState.libraryTotalCount} 部")
                 }
                 Text(text = sub, fontSize = 12.5.sp, color = MobileTokens.TextMuted)
+            }
+            if (hasActiveFilters) {
+                FilterChipButton(
+                    label = "重置筛选",
+                    selected = true,
+                    accentGold = true,
+                    onClick = onResetFilters,
+                )
             }
         }
 
@@ -950,9 +1025,9 @@ fun MobileLibraryScreen(
             }
         }
 
-        // Filter & Sort row with smooth alpha edge feathering (eliminates harsh half-clipped chips)
-        Spacer(Modifier.height(6.dp))
-        val filterScrollState = rememberScrollState()
+        // Row 1: Sort & watch-state filter (hides parent watched/favorite filters in borrowed Kids Mode)
+        Spacer(Modifier.height(4.dp))
+        val sortScrollState = rememberScrollState()
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -960,7 +1035,7 @@ fun MobileLibraryScreen(
                 .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
                 .drawWithContent {
                     drawContent()
-                    if (filterScrollState.canScrollForward) {
+                    if (sortScrollState.canScrollForward) {
                         drawRect(
                             brush = Brush.horizontalGradient(
                                 0.0f to Color.Black,
@@ -975,9 +1050,10 @@ fun MobileLibraryScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(filterScrollState)
+                    .horizontalScroll(sortScrollState)
                     .padding(start = horizontalPad, end = horizontalPad + 24.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 LibrarySortOption.entries.forEach { sort ->
                     val isSelected = uiState.librarySort == sort
@@ -993,7 +1069,7 @@ fun MobileLibraryScreen(
                         onClick = { onSelectSort(sort) },
                     )
                 }
-                if (uiState.capabilities.supportsUnplayedFilter) {
+                if (!uiState.kidsBorrowingPersonalServer && uiState.capabilities.supportsUnplayedFilter) {
                     FilterChipButton(
                         label = "仅看未播",
                         selected = uiState.libraryUnplayedOnly,
@@ -1001,7 +1077,7 @@ fun MobileLibraryScreen(
                         onClick = onToggleUnplayed,
                     )
                 }
-                if (uiState.capabilities.supportsFavoriteFilter) {
+                if (!uiState.kidsBorrowingPersonalServer && uiState.capabilities.supportsFavoriteFilter) {
                     FilterChipButton(
                         label = "仅看收藏",
                         selected = uiState.libraryFavoritesOnly,
@@ -1009,41 +1085,83 @@ fun MobileLibraryScreen(
                         onClick = onToggleFavorites,
                     )
                 }
-                if (uiState.capabilities.supportsYearFilter) {
-                    val recentYearSelected = uiState.libraryMinYear == 2020 && uiState.libraryMaxYear == null
-                    val decade2010Selected = uiState.libraryMinYear == 2010 && uiState.libraryMaxYear == 2019
-                    val classicSelected = uiState.libraryMinYear == null && uiState.libraryMaxYear == 2009
-                    FilterChipButton(
-                        label = "2020+",
-                        selected = recentYearSelected,
-                        accentGold = true,
-                        onClick = { onSelectYearRange(if (recentYearSelected) null else 2020, null) },
-                    )
-                    FilterChipButton(
-                        label = "2010年代",
-                        selected = decade2010Selected,
-                        accentGold = true,
-                        onClick = {
-                            if (decade2010Selected) onSelectYearRange(null, null) else onSelectYearRange(2010, 2019)
-                        },
-                    )
-                    FilterChipButton(
-                        label = "2009及更早",
-                        selected = classicSelected,
-                        accentGold = true,
-                        onClick = {
-                            if (classicSelected) onSelectYearRange(null, null) else onSelectYearRange(null, 2009)
-                        },
-                    )
-                }
-                uiState.libraryAvailableGenres.forEach { genre ->
-                    val selectedGenre = uiState.librarySelectedGenre == genre
-                    FilterChipButton(
-                        label = genre,
-                        selected = selectedGenre,
-                        accentGold = true,
-                        onClick = { onSelectGenre(if (selectedGenre) null else genre) },
-                    )
+            }
+        }
+
+        // Row 2: Immediately discoverable Year & Genre chips (eliminates burying genres 3 screens off-screen on phone)
+        if (uiState.capabilities.supportsYearFilter || uiState.libraryAvailableGenres.isNotEmpty()) {
+            val facetScrollState = rememberScrollState()
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min)
+                    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                    .drawWithContent {
+                        drawContent()
+                        if (facetScrollState.canScrollForward) {
+                            drawRect(
+                                brush = Brush.horizontalGradient(
+                                    0.0f to Color.Black,
+                                    0.88f to Color.Black,
+                                    1.0f to Color.Transparent,
+                                ),
+                                blendMode = BlendMode.DstIn,
+                            )
+                        }
+                    },
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(facetScrollState)
+                        .padding(start = horizontalPad, end = horizontalPad + 24.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (uiState.capabilities.supportsYearFilter) {
+                        val recentYearSelected = uiState.libraryMinYear == 2020 && uiState.libraryMaxYear == null
+                        val decade2010Selected = uiState.libraryMinYear == 2010 && uiState.libraryMaxYear == 2019
+                        val classicSelected = uiState.libraryMinYear == null && uiState.libraryMaxYear == 2009
+                        FilterChipButton(
+                            label = "2020+",
+                            selected = recentYearSelected,
+                            accentGold = true,
+                            onClick = { onSelectYearRange(if (recentYearSelected) null else 2020, null) },
+                        )
+                        FilterChipButton(
+                            label = "2010年代",
+                            selected = decade2010Selected,
+                            accentGold = true,
+                            onClick = {
+                                if (decade2010Selected) onSelectYearRange(null, null) else onSelectYearRange(2010, 2019)
+                            },
+                        )
+                        FilterChipButton(
+                            label = "2009及更早",
+                            selected = classicSelected,
+                            accentGold = true,
+                            onClick = {
+                                if (classicSelected) onSelectYearRange(null, null) else onSelectYearRange(null, 2009)
+                            },
+                        )
+                    }
+                    if (uiState.capabilities.supportsYearFilter && uiState.libraryAvailableGenres.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(18.dp)
+                                .background(MobileTokens.Hairline),
+                        )
+                    }
+                    uiState.libraryAvailableGenres.forEach { genre ->
+                        val selectedGenre = uiState.librarySelectedGenre == genre
+                        FilterChipButton(
+                            label = genre,
+                            selected = selectedGenre,
+                            accentGold = true,
+                            onClick = { onSelectGenre(if (selectedGenre) null else genre) },
+                        )
+                    }
                 }
             }
         }
@@ -1242,13 +1360,18 @@ fun MobileSearchScreen(
     val cutoutPad = WindowInsets.displayCutout.asPaddingValues()
     val horizontalPad = (if (isTablet) 28.dp else 16.dp) +
         maxOf(cutoutPad.calculateStartPadding(layoutDir), cutoutPad.calculateEndPadding(layoutDir))
-    val columns = if (isTablet) MobileTokens.TabletPosterColumns else MobileTokens.PhonePosterColumns
+    val searchScreenW = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
+    val columns = when {
+        isTablet || searchScreenW >= 840 -> MobileTokens.TabletPosterColumns
+        searchScreenW >= 600 -> 4
+        else -> MobileTokens.PhonePosterColumns
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(MobileTokens.Bg)
-            .padding(top = statusTop + 12.dp, start = horizontalPad, end = horizontalPad)
+            .padding(top = statusTop + if (isTablet) 14.dp else 12.dp, start = horizontalPad, end = horizontalPad)
             .testTag("screen_search"),
     ) {
         Row(

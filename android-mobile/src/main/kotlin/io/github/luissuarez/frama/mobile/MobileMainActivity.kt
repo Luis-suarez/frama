@@ -392,8 +392,10 @@ class MobileMainActivity : ComponentActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         val inPlayer = stateHolder?.uiState?.value?.route is MobileRoute.Player
-        val isLargeScreen = newConfig.smallestScreenWidthDp >= 600
-        setImmersiveSystemBars(inPlayer && (isLargeScreen || newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE))
+        // Mirror WindowSizeClass.Expanded + non-Compact height strictly so Portrait Tablets
+        // (600..839dp Medium) NEVER conflict between onConfigurationChanged and LaunchedEffect.
+        val isTabletExpanded = newConfig.screenWidthDp >= 840 && newConfig.screenHeightDp >= 480
+        setImmersiveSystemBars(inPlayer && (isTabletExpanded || newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE))
         ViewCompat.requestApplyInsets(window.decorView)
     }
 
@@ -417,9 +419,11 @@ class MobileMainActivity : ComponentActivity() {
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         stateHolder?.setPipState(isInPictureInPictureMode)
-        // Android invokes onPictureInPictureModeChanged(false) immediately before onStop() when
-        // the user taps the 'X' close button on the floating PiP window (vs expanding back to RESUMED).
-        pipDismissedPendingStop = !isInPictureInPictureMode
+        // Follow AndroidX official PiP lifecycle contract: tapping PiP close ('X') delivers
+        // onPictureInPictureModeChanged(false) while lifecycle is CREATED (before onStop);
+        // expanding back to fullscreen is already STARTED/RESUMED so it NEVER flags a false close.
+        pipDismissedPendingStop = !isInPictureInPictureMode &&
+            lifecycle.currentState == androidx.lifecycle.Lifecycle.State.CREATED
     }
 
     override fun onResume() {

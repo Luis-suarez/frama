@@ -215,15 +215,15 @@ fun CinemaDualShadowText(
             maxLines = maxLines,
             overflow = overflow,
             style = TextStyle(
-                color = Color(0xDB000000),
+                color = Color(0xC4000000),
                 fontSize = fontSize,
                 fontWeight = fontWeight,
                 fontFamily = fontFamily,
-                drawStyle = Stroke(width = 2.6f),
+                drawStyle = Stroke(width = 1.5f),
                 shadow = Shadow(
-                    color = Color(0xE0000000),
-                    offset = Offset(0f, 1.2f),
-                    blurRadius = 3f,
+                    color = Color(0xCC000000),
+                    offset = Offset(0f, 1.0f),
+                    blurRadius = 3.5f,
                 ),
             ),
         )
@@ -423,8 +423,8 @@ fun MobilePrimaryCtaButton(
     enabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
-    val bgColor = if (enabled) MobileTokens.CtaFill else Color(0x1FFFFFFF)
-    val fgColor = if (enabled) MobileTokens.CtaText else Color(0x61F4F4F8)
+    val bgColor = if (enabled) MobileTokens.CtaFill else Color(0x14FFFFFF)
+    val fgColor = if (enabled) MobileTokens.CtaText else Color(0xB3F4F4F8)
     Row(
         modifier = modifier
             .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)

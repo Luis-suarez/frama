@@ -128,7 +128,7 @@ fun MobileSettingsScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(MobileTokens.Bg)
-            .padding(top = statusTop + 12.dp)
+            .padding(top = statusTop + if (isTablet) 14.dp else 12.dp)
             .testTag("screen_settings"),
     ) {
         Column(modifier = Modifier.padding(horizontal = horizontalPad, vertical = 4.dp)) {
@@ -1958,6 +1958,7 @@ private fun PushToTvSheetLayout(
     var serverUrl by remember(active?.id) { mutableStateOf(active?.baseUrl.orEmpty()) }
     var username by remember(active?.id) { mutableStateOf(active?.username.orEmpty()) }
     var password by remember { mutableStateOf("") }
+    var showPushPassword by remember { mutableStateOf(false) }
     var allowEmptyPassword by remember { mutableStateOf(false) }
     var displayName by remember(active?.id) { mutableStateOf(active?.name.orEmpty()) }
     var includeTvProxy by remember { mutableStateOf(false) }
@@ -2140,9 +2141,24 @@ private fun PushToTvSheetLayout(
                     MobileTextField(
                         value = password,
                         onValueChange = { password = it },
-                        label = if (serverKind == ServerKind.PLEX) "Plex 访问令牌" else "确认登录密码（仅直传给客厅电视）",
+                        label = if (serverKind == ServerKind.PLEX) "Plex 访问令牌" else "确认登录密码（仅用于电视独立登录）",
                         placeholder = if (serverKind == ServerKind.PLEX) "请输入 X-Plex-Token" else "请输入 $username 的登录密码",
-                        isPassword = true,
+                        isPassword = !showPushPassword,
+                        trailing = {
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clickable { showPushPassword = !showPushPassword }
+                                    .semantics { contentDescription = if (showPushPassword) "隐藏密码" else "显示密码" },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                MobileVectorIcon(
+                                    if (showPushPassword) MobileIcon.EYE_OFF else MobileIcon.EYE,
+                                    MobileTokens.TextSecondary,
+                                    size = 18.dp,
+                                )
+                            }
+                        },
                         testTagName = "input_tv_push_password",
                     )
                     if (serverKind != ServerKind.PLEX) {
@@ -2230,12 +2246,12 @@ private fun PushToTvSheetLayout(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(36.dp)
+                        .height(18.dp)
                         .background(
                             Brush.verticalGradient(
                                 0.0f to Color.Transparent,
-                                0.55f to Color(0xCC111218),
-                                1.0f to Color(0xFA111218),
+                                0.65f to Color(0x99111218),
+                                1.0f to Color(0xCC111218),
                             ),
                         ),
                 )

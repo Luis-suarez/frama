@@ -265,7 +265,8 @@ class LanServerDiscoveryManager(
         if (scanGen.get() != gen) return
         if (!isAllowedPrivateLanIp(hostIp)) return
         val formattedHost = if (':' in hostIp && !hostIp.startsWith('[')) "[$hostIp]" else hostIp
-        val url = "http://$formattedHost:$port"
+        val scheme = if (port in setOf(443, 8920, 5667)) "https" else "http"
+        val url = "$scheme://$formattedHost:$port"
         val id = "${kind.storageKey}::$hostIp:$port"
         val entry = LanDiscoveredServer(
             id = id,

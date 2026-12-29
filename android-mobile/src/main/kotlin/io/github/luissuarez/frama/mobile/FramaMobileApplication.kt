@@ -292,6 +292,9 @@ class FramaMobileApplication : Application() {
                         }
                     },
                     onMeteredNetworkEntered = {
+                        if (prefsStore.settings.value.wifiOnlyDownload) {
+                            offline.pauseDownloadsForWifiPolicy()
+                        }
                         applicationMainScope.launch {
                             uiMeteredNetworkEnteredListener?.invoke()
                         }

@@ -637,15 +637,133 @@ internal fun isAllowedOtaDownloadUrl(rawUrl: String): Boolean {
 private fun isBlockedOtaMetadataOrLinkLocalHost(normalizedHost: String): Boolean {
     val clean = normalizedHost.trim().trim('[', ']').substringBefore('%').lowercase()
     if (clean.isEmpty()) return true
-    if (clean == "100.100.100.200" || clean.startsWith("169.254.")) return true
-    if (clean.contains("100.100.100.200") || clean.contains("169.254.")) return true
+    parseNumericIpv4Octets(clean)?.let { octets ->
+        return isBlockedMetadataOrLinkLocalIpv4(octets)
+    }
     if (':' in clean) {
-        val firstHextet = clean.substringBefore(':')
-        val value = firstHextet.toIntOrNull(16)
-        // IPv6 link-local fe80::/10 covers 0xfe80..0xfebf
-        if (value != null && (value and 0xFFC0) == 0xFE80) {
+        val bytes = parseNumericIpv6Bytes(clean) ?: return true
+        // IPv6 link-local fe80::/10 (0xfe80..0xfebf)
+        val firstHextet = ((bytes[0].toInt() and 0xFF) shl 8) or (bytes[1].toInt() and 0xFF)
+        if ((firstHextet and 0xFFC0) == 0xFE80) return true
+        // Unspecified ::
+        if (bytes.all { it == 0.toByte() }) return true
+        // AWS IMDSv2 IPv6 endpoint fd00:ec2::254
+        if (firstHextet == 0xFD00 &&
+            bytes[2] == 0x0E.toByte() &&
+            bytes[3] == 0xC2.toByte() &&
+            (4..13).all { bytes[it] == 0.toByte() } &&
+            bytes[14] == 0x02.toByte() &&
+            bytes[15] == 0x54.toByte()
+        ) {
             return true
+        }
+        // IPv4-mapped IPv6 (::ffff:0:0/96) — handles BOTH dotted (::ffff:169.254.169.254)
+        // and RFC 5952 hex (::ffff:a9fe:a9fe / 0:0:0:0:0:ffff:6464:64c8)
+        val isIpv4Mapped = (0..9).all { bytes[it] == 0.toByte() } &&
+            bytes[10] == 0xFF.toByte() &&
+            bytes[11] == 0xFF.toByte()
+        if (isIpv4Mapped) {
+            val mapped = intArrayOf(
+                bytes[12].toInt() and 0xFF,
+                bytes[13].toInt() and 0xFF,
+                bytes[14].toInt() and 0xFF,
+                bytes[15].toInt() and 0xFF,
+            )
+            return isBlockedMetadataOrLinkLocalIpv4(mapped)
         }
     }
     return false
+}
+
+private fun isBlockedMetadataOrLinkLocalIpv4(octets: IntArray): Boolean {
+    if (octets.size != 4) return true
+    val a = octets[0]
+    val b = octets[1]
+    val c = octets[2]
+    val d = octets[3]
+    // 169.254.0.0/16 (AWS/GCP/Azure link-local metadata), 100.100.100.200 (Alibaba metadata),
+    // 0.0.0.0/8 (unspecified), 255.255.255.255 (broadcast)
+    return (a == 169 && b == 254) ||
+        (a == 100 && b == 100 && c == 100 && d == 200) ||
+        a == 0 ||
+        (a == 255 && b == 255 && c == 255 && d == 255)
+}
+
+private fun parseNumericIpv4Octets(host: String): IntArray? {
+    // Reject standard DNS hostnames quickly; handle dotted-decimal, hex/octal parts, and single integer IPv4 (e.g. 2852039166)
+    val parts = host.split('.')
+    if (parts.size == 1) {
+        val raw = parts[0]
+        val num = when {
+            raw.startsWith("0x") && raw.length > 2 -> raw.substring(2).toLongOrNull(16)
+            raw.all { it.isDigit() } && raw.isNotEmpty() -> {
+                if (raw.length > 1 && raw.startsWith("0")) raw.toLongOrNull(8) else raw.toLongOrNull(10)
+            }
+            else -> null
+        } ?: return null
+        if (num !in 0L..0xFFFFFFFFL) return null
+        return intArrayOf(
+            ((num ushr 24) and 0xFF).toInt(),
+            ((num ushr 16) and 0xFF).toInt(),
+            ((num ushr 8) and 0xFF).toInt(),
+            (num and 0xFF).toInt(),
+        )
+    }
+    if (parts.size != 4) return null
+    val out = IntArray(4)
+    for (i in 0 until 4) {
+        val p = parts[i]
+        if (p.isEmpty()) return null
+        val v = when {
+            p.startsWith("0x") && p.length > 2 -> p.substring(2).toIntOrNull(16)
+            p.all { it.isDigit() } -> {
+                if (p.length > 1 && p.startsWith("0")) p.toIntOrNull(8) else p.toIntOrNull(10)
+            }
+            else -> return null
+        } ?: return null
+        if (v !in 0..255) return null
+        out[i] = v
+    }
+    return out
+}
+
+private fun parseNumericIpv6Bytes(raw: String): ByteArray? {
+    var work = raw
+    // Convert trailing embedded IPv4 (e.g. ::ffff:169.254.169.254) into two hex hextets
+    val lastColon = work.lastIndexOf(':')
+    if (lastColon >= 0 && '.' in work.substring(lastColon + 1)) {
+        val v4 = parseNumericIpv4Octets(work.substring(lastColon + 1)) ?: return null
+        val hi = (v4[0] shl 8) or v4[1]
+        val lo = (v4[2] shl 8) or v4[3]
+        work = work.substring(0, lastColon + 1) + hi.toString(16) + ":" + lo.toString(16)
+    }
+    val doubleColonParts = work.split("::")
+    if (doubleColonParts.size > 2) return null
+    val left = if (doubleColonParts[0].isEmpty()) emptyList() else doubleColonParts[0].split(':')
+    val right = if (doubleColonParts.size == 2 && doubleColonParts[1].isNotEmpty()) {
+        doubleColonParts[1].split(':')
+    } else {
+        emptyList()
+    }
+    val totalExplicit = left.size + right.size
+    if (doubleColonParts.size == 1 && totalExplicit != 8) return null
+    if (doubleColonParts.size == 2 && totalExplicit > 7) return null
+    val hextets = IntArray(8)
+    var idx = 0
+    for (part in left) {
+        if (part.isEmpty() || part.length > 4) return null
+        hextets[idx++] = part.toIntOrNull(16) ?: return null
+    }
+    val zeros = 8 - totalExplicit
+    idx += zeros
+    for (part in right) {
+        if (part.isEmpty() || part.length > 4) return null
+        hextets[idx++] = part.toIntOrNull(16) ?: return null
+    }
+    val out = ByteArray(16)
+    for (i in 0 until 8) {
+        out[i * 2] = ((hextets[i] ushr 8) and 0xFF).toByte()
+        out[i * 2 + 1] = (hextets[i] and 0xFF).toByte()
+    }
+    return out
 }

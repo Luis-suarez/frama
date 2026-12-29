@@ -85,7 +85,7 @@ fun TvQrScannerView(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(156.dp)
+            .height(128.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(Color(0xFF0E0E14))
             .border(1.dp, Color(0x24FFFFFF), RoundedCornerShape(16.dp)),

@@ -6,6 +6,7 @@ import android.media.AudioManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -190,17 +191,28 @@ fun MobilePlayerScreen(
     // Playback ENDED auto-advance / sleep-timer is observed directly on MobileAppStateHolder.init
     // (appScope) so background audio-only listening continues cleanly even when the screen is locked.
 
-    // Auto-hide controls after 4.5s while playing
-    LaunchedEffect(controlsVisible, lastInteractionNonce, playerState.transport, activeSideSheet) {
-        if (controlsVisible && activeSideSheet == null && playerState.transport == TransportState.PLAYING) {
+    // Keep player controls & lock-screen unlock button persistently reachable when TalkBack
+    // touch exploration is enabled so screen-reader users never lose focus mid-traversal.
+    val touchExplorationEnabled = remember(context) {
+        val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+        am?.isTouchExplorationEnabled == true
+    }
+
+    // Auto-hide controls after 4.5s while playing (exempt under TalkBack touch exploration)
+    LaunchedEffect(controlsVisible, lastInteractionNonce, playerState.transport, activeSideSheet, touchExplorationEnabled) {
+        if (!touchExplorationEnabled &&
+            controlsVisible &&
+            activeSideSheet == null &&
+            playerState.transport == TransportState.PLAYING
+        ) {
             delay(4_500L)
             controlsVisible = false
         }
     }
 
-    // Auto-hide unlock hint after 3s
-    LaunchedEffect(unlockHintVisible, uiState.screenLocked) {
-        if (unlockHintVisible && uiState.screenLocked) {
+    // Auto-hide unlock hint after 3s (exempt under TalkBack so unlock button stays focusable)
+    LaunchedEffect(unlockHintVisible, uiState.screenLocked, touchExplorationEnabled) {
+        if (!touchExplorationEnabled && unlockHintVisible && uiState.screenLocked) {
             delay(3_000L)
             unlockHintVisible = false
         }
@@ -248,12 +260,12 @@ fun MobilePlayerScreen(
     // - Idle (controls hidden): 0.0f so native libass top signs & bottom bilingual captions render 1:1 with zero top clipping.
     // - Tablet 16:10 full-screen controls: 0.20f around 0.44H so bottom captions clear SeekBar by > 35dp and top signs clear header by > 39dp.
     // - Phone landscape controls: 0.28f around 0.44H so top signs clear title bar and bottom captions float cleanly above SeekBar.
-    // - Phone portrait 16:9 single-row controls: 0.22f around 0.16H (~0.75x crisp readability, zero top title overlap, > 20dp clear of single-row SeekBar).
+    // - Phone portrait 16:9 single-row controls: gentle 0.12f lift around 0.28H so bottom ASS clears SeekBar without shrinking captions tiny.
     LaunchedEffect(controlsVisible, activeSideSheet, isFullCinemaStage, isTablet) {
         val (lift, pivotY) = when {
             controlsVisible && activeSideSheet == null && isFullCinemaStage && isTablet -> 0.20f to 0.44f
             controlsVisible && activeSideSheet == null && isFullCinemaStage -> 0.28f to 0.44f
-            controlsVisible && activeSideSheet == null && !isFullCinemaStage -> 0.22f to 0.16f
+            controlsVisible && activeSideSheet == null && !isFullCinemaStage -> 0.12f to 0.28f
             else -> 0.0f to 0.44f
         }
         (stateHolder.playerEngine as? Media3PlayerEngine)?.setMobileAssPivotRatioY(pivotY)
@@ -271,15 +283,19 @@ fun MobilePlayerScreen(
 
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    val videoAspectRatio = remember(playerState.videoResolution) {
-        val parts = playerState.videoResolution?.split("×", "x", "X")
-        val w = parts?.getOrNull(0)?.trim()?.toFloatOrNull()
-        val h = parts?.getOrNull(1)?.trim()?.toFloatOrNull()
-        if (w != null && h != null && w > 0f && h > 0f) w / h else (16f / 9f)
+    val videoAspectRatio = remember(playerState.videoResolution, uiState.aspectMode) {
+        if (uiState.aspectMode == VideoAspectMode.RATIO_16_9) {
+            16f / 9f
+        } else {
+            val parts = playerState.videoResolution?.split("×", "x", "X")
+            val w = parts?.getOrNull(0)?.trim()?.toFloatOrNull()
+            val h = parts?.getOrNull(1)?.trim()?.toFloatOrNull()
+            if (w != null && h != null && w > 0f && h > 0f) w / h else (16f / 9f)
+        }
     }
-    // Exact dynamic letterbox & pillarbox bar dimensions (e.g. 40.dp top/bottom on 16:10 tablet,
-    // 91.4dp left/right on 20:9 landscape phone) so gradients, chrome bars, icon circles, and
-    // skip-intro cues stay 100% inside the active video frame with zero cross-seam color splits.
+    // Exact dynamic letterbox & pillarbox bar dimensions (e.g. 40dp top/bottom on 16:10 tablet,
+    // 91.4dp left/right on 20:9 landscape phone) so gradients, chrome bars, and circular icon
+    // buttons stay symmetrically aligned inside active video bounds with zero black-bar seam splits.
     val verticalLetterboxDp = remember(stageSize, videoAspectRatio, uiState.aspectMode, isFullCinemaStage, density) {
         if (!isFullCinemaStage || uiState.aspectMode == VideoAspectMode.FILL || stageSize.width <= 0 || stageSize.height <= 0) {
             0.dp
@@ -289,27 +305,47 @@ fun MobilePlayerScreen(
             with(density) { barPx.toDp() }
         }
     }
-    // Anchor full-screen player chrome strictly to real physical display safe areas (status/nav/cutout)
-    // rather than boxing inside 16:9 / 4:3 pillarboxes/letterboxes:
-    // - 20:9 phone landscape regains ~130dp horizontal breathing room (1.3x font & 4:3 classics never crowd).
-    // - 16:10 tablet utilizes its 40dp top/bottom black bands so chrome stays clear of active video & subtitles.
-    val topChromeInset = if (isFullCinemaStage) statusTop + 8.dp else 4.dp
-    val bottomChromeInset = if (isFullCinemaStage) navBottom + 8.dp else 4.dp
+    val horizontalPillarboxDp = remember(stageSize, videoAspectRatio, uiState.aspectMode, isFullCinemaStage, density) {
+        if (!isFullCinemaStage || uiState.aspectMode == VideoAspectMode.FILL || stageSize.width <= 0 || stageSize.height <= 0) {
+            0.dp
+        } else {
+            val videoW = stageSize.height.toFloat() * videoAspectRatio
+            val barPx = ((stageSize.width.toFloat() - videoW) / 2f).coerceAtLeast(0f)
+            with(density) { barPx.toDp() }
+        }
+    }
+    // Symmetrically frame top/bottom/horizontal player chrome inside active video bounds when
+    // standard 16:10 letterbox (<= 56dp) or 20:9 pillarbox (<= 110dp) bars are present, so circular
+    // buttons and timestamps NEVER straddle the bright-video / black-bar boundary.
+    val topVideoPadDp = if (isFullCinemaStage && isTablet && verticalLetterboxDp in 20.dp..56.dp) {
+        verticalLetterboxDp
+    } else {
+        0.dp
+    }
+    val sideVideoPadDp = if (isFullCinemaStage && !isTablet && horizontalPillarboxDp in 20.dp..110.dp) {
+        horizontalPillarboxDp
+    } else {
+        0.dp
+    }
+    val topChromeInset = if (isFullCinemaStage) maxOf(statusTop + 8.dp, topVideoPadDp + 10.dp) else 4.dp
+    val bottomChromeInset = if (isFullCinemaStage) maxOf(navBottom + 8.dp, topVideoPadDp + 10.dp) else 4.dp
     val layoutDirection = LocalLayoutDirection.current
     val cutoutInsets = WindowInsets.displayCutout.asPaddingValues()
+    val symmetricCutout = maxOf(
+        cutoutInsets.calculateStartPadding(layoutDirection),
+        cutoutInsets.calculateEndPadding(layoutDirection),
+    )
     val horizontalChromeStart = if (isFullCinemaStage) {
         val baseMargin = if (isTablet) 24.dp else 18.dp
-        maxOf(baseMargin, cutoutInsets.calculateStartPadding(layoutDirection) + 14.dp)
+        maxOf(baseMargin, symmetricCutout + 14.dp, sideVideoPadDp + 14.dp)
     } else {
         10.dp
     }
-    val horizontalChromeEnd = if (isFullCinemaStage) {
-        val baseMargin = if (isTablet) 24.dp else 18.dp
-        maxOf(baseMargin, cutoutInsets.calculateEndPadding(layoutDirection) + 14.dp)
-    } else {
-        10.dp
-    }
+    val horizontalChromeEnd = horizontalChromeStart
     val systemGestureInsets = WindowInsets.systemGestures.asPaddingValues()
+    val topEdgeGuardPx = with(density) {
+        maxOf(systemGestureInsets.calculateTopPadding(), statusTop, 28.dp).toPx()
+    }
     val leftEdgeGuardPx = with(density) {
         maxOf(systemGestureInsets.calculateStartPadding(layoutDirection), 28.dp).toPx()
     }
@@ -458,18 +494,22 @@ fun MobilePlayerScreen(
                             uiState.screenLocked,
                             activeSideSheet,
                             stageSize,
+                            topEdgeGuardPx,
                             leftEdgeGuardPx,
                             rightEdgeGuardPx,
                             bottomEdgeGuardPx,
                         ) {
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)
-                                if (uiState.screenLocked || activeSideSheet != null || holdFast2x || stageSize.width <= 0 || stageSize.height <= 0) {
+                                if (uiState.screenLocked || activeSideSheet != null || stageSize.width <= 0 || stageSize.height <= 0) {
                                     return@awaitEachGesture
                                 }
                                 val startX = down.position.x
                                 val startY = down.position.y
-                                if (startX < leftEdgeGuardPx ||
+                                // Respect ALL 4 system edge gesture zones (top notification shade,
+                                // left/right system back gestures, bottom home/recents bar).
+                                if (startY < topEdgeGuardPx ||
+                                    startX < leftEdgeGuardPx ||
                                     startX > stageSize.width - rightEdgeGuardPx ||
                                     startY > stageSize.height - bottomEdgeGuardPx
                                 ) {
@@ -484,14 +524,40 @@ fun MobilePlayerScreen(
                                 var dragStartVolumeFrac = 0.5f
                                 var dragMaxVolume = 15
 
+                                // Independent hold-2x/3x state machine inside awaitEachGesture:
+                                // once engaged after 380ms without dragging, stays locked regardless
+                                // of natural thumb drift (> touchSlop) until finger actually lifts!
+                                var engagedHoldHere = false
+                                val inHoldZone = startX in (stageSize.width * 0.08f)..(stageSize.width * 0.92f)
+                                val holdTimerJob = if (inHoldZone) {
+                                    gestureScope.launch {
+                                        delay(380L)
+                                        if (axis == PlayerDragAxis.NONE &&
+                                            !activeGestureDragging &&
+                                            !holdFast2x &&
+                                            !uiState.screenLocked &&
+                                            latestPlayWhenReady
+                                        ) {
+                                            speedBeforeHold = latestPlaybackSpeed
+                                            val boostSpeed = if (latestPlaybackSpeed >= 2.0f) 3.0f else 2.0f
+                                            holdTargetSpeed = boostSpeed
+                                            holdFast2x = true
+                                            engagedHoldHere = true
+                                            stateHolder.playerEngine.setSpeed(boostSpeed)
+                                        }
+                                    }
+                                } else {
+                                    null
+                                }
+
                                 try {
                                     while (true) {
                                         val event = awaitPointerEvent()
                                         val change = event.changes.firstOrNull { it.id == down.id } ?: break
                                         if (!change.pressed) {
-                                            if (axis != PlayerDragAxis.NONE) {
+                                            if (axis != PlayerDragAxis.NONE || engagedHoldHere) {
                                                 change.consume()
-                                                suppressTapUntilUptimeMs = SystemClock.uptimeMillis() + 350L
+                                                suppressTapUntilUptimeMs = SystemClock.uptimeMillis() + 420L
                                             }
                                             if (axis == PlayerDragAxis.HORIZONTAL_SEEK && pendingSeekMs != null) {
                                                 val commitMs = pendingSeekMs!!
@@ -504,15 +570,17 @@ fun MobilePlayerScreen(
                                             }
                                             break
                                         }
-                                        // Once long-press speed boost engages, yield pointer exclusively to it
-                                        // so subtle finger jitter never cancels speed boost or triggers brightness/seek.
-                                        if (axis == PlayerDragAxis.NONE && holdFast2x) {
-                                            break
+                                        // Once long-press speed boost engages, consume all move jitter
+                                        // smoothly until pointer-up so thumb drift NEVER cancels 2x speed.
+                                        if (engagedHoldHere) {
+                                            change.consume()
+                                            continue
                                         }
                                         val dx = change.position.x - startX
                                         val dy = change.position.y - startY
                                         if (axis == PlayerDragAxis.NONE) {
                                             if (kotlin.math.abs(dx) > touchSlop || kotlin.math.abs(dy) > touchSlop) {
+                                                holdTimerJob?.cancel()
                                                 activeGestureDragging = true
                                                 axis = if (kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.15f) {
                                                     baseSeekPosMs = stateHolder.playerEngine.currentPositionMs().coerceAtLeast(0L)
@@ -579,6 +647,12 @@ fun MobilePlayerScreen(
                                         }
                                     }
                                 } finally {
+                                    holdTimerJob?.cancel()
+                                    if (engagedHoldHere) {
+                                        holdFast2x = false
+                                        suppressTapUntilUptimeMs = SystemClock.uptimeMillis() + 450L
+                                        stateHolder.playerEngine.setSpeed(speedBeforeHold)
+                                    }
                                     if (axis != PlayerDragAxis.NONE) {
                                         suppressTapUntilUptimeMs = SystemClock.uptimeMillis() + 350L
                                     }
@@ -633,38 +707,8 @@ fun MobilePlayerScreen(
                                     }
                                 },
                                 onLongPress = {
-                                    // Non-null onLongPress prevents Compose TapGestureDetector from ever
-                                    // converting a long hold-speed release into an accidental onTap/onDoubleTap.
-                                },
-                                onPress = { offset ->
-                                    if (uiState.screenLocked || activeSideSheet != null) return@detectTapGestures
-                                    val w = stageSize.width.toFloat().coerceAtLeast(1f)
-                                    // Keep 8% side edge clearance for system gestures while letting right-hand
-                                    // thumb long-press effortlessly boost playback to 2x/3x.
-                                    val inHoldZone = offset.x in (w * 0.08f)..(w * 0.92f)
-                                    if (!inHoldZone) return@detectTapGestures
-                                    var engagedHold = false
-                                    val holdJob = gestureScope.launch {
-                                        delay(380L)
-                                        if (!holdFast2x && !activeGestureDragging && !uiState.screenLocked && latestPlayWhenReady) {
-                                            speedBeforeHold = latestPlaybackSpeed
-                                            val boostSpeed = if (latestPlaybackSpeed >= 2.0f) 3.0f else 2.0f
-                                            holdTargetSpeed = boostSpeed
-                                            holdFast2x = true
-                                            engagedHold = true
-                                            stateHolder.playerEngine.setSpeed(boostSpeed)
-                                        }
-                                    }
-                                    try {
-                                        tryAwaitRelease()
-                                    } finally {
-                                        holdJob.cancel()
-                                        if (engagedHold) {
-                                            holdFast2x = false
-                                            suppressTapUntilUptimeMs = SystemClock.uptimeMillis() + 500L
-                                            stateHolder.playerEngine.setSpeed(speedBeforeHold)
-                                        }
-                                    }
+                                    // Handled by drift-tolerant awaitEachGesture above; non-null
+                                    // onLongPress prevents TapGestureDetector from falling back to onTap.
                                 },
                             )
                         },
@@ -796,8 +840,8 @@ fun MobilePlayerScreen(
                 }
             }
 
-            // Screen lock floating unlock capsule (only visible on tap for 3s)
-            if (uiState.screenLocked && unlockHintVisible && !uiState.isInPipMode) {
+            // Screen lock floating unlock capsule (persistent under TalkBack; 3s tap hint otherwise)
+            if (uiState.screenLocked && (unlockHintVisible || touchExplorationEnabled) && !uiState.isInPipMode) {
                 Row(
                     modifier = Modifier
                         .align(Alignment.CenterStart)
@@ -820,8 +864,10 @@ fun MobilePlayerScreen(
                 }
             }
 
-            // Skip Intro / Outro Next Episode cue leaf: subscribes to 500ms progress ONLY when
-            // the active plan actually defines intro/outro timestamps (zero root recomposition).
+            // Skip Intro / Outro Next Episode cue leaf:
+            // - Full cinema stage (landscape / tablet): fixed Alignment.BottomEnd over video.
+            // - Portrait phone: auto-skip still fires here, while the tappable pill is hosted in
+            //   PortraitPlayerCompanionPanel header (zero jumping, zero subtitle/PiP collision!).
             if (plan != null && (plan.introStartMs != null || plan.outroStartMs != null)) {
                 PlayerSkipCueLeaf(
                     plan = plan,
@@ -830,7 +876,7 @@ fun MobilePlayerScreen(
                     autoSkipIntro = uiState.corePrefs.autoSkipIntro,
                     autoSkippedPlanId = autoSkippedPlanId,
                     onMarkAutoSkipped = { autoSkippedPlanId = it },
-                    visible = !uiState.screenLocked && !uiState.isInPipMode && activeSideSheet == null && errText == null,
+                    visible = isFullCinemaStage && !uiState.screenLocked && !uiState.isInPipMode && activeSideSheet == null && errText == null,
                     isFullCinemaStage = isFullCinemaStage,
                     controlsVisible = controlsVisible,
                     verticalLetterboxDp = verticalLetterboxDp,
@@ -843,9 +889,7 @@ fun MobilePlayerScreen(
                             stateHolder.playItem(nextEp.id)
                         }
                     },
-                    modifier = Modifier.align(
-                        if (!isFullCinemaStage && !controlsVisible) Alignment.TopEnd else Alignment.BottomEnd,
-                    ),
+                    modifier = Modifier.align(Alignment.BottomEnd),
                 )
             }
 
@@ -899,12 +943,13 @@ fun MobilePlayerScreen(
 
             // Light-translucent player chrome (CENTER 60%-70% COMPLETELY CLEAR, ZERO SCRIM!)
             if (controlsVisible && !uiState.screenLocked && !uiState.isInPipMode && activeSideSheet == null && errText == null) {
-                // Top soft exponential gradient ONLY in top band (full width across safe edges).
+                // Top soft exponential gradient framed cleanly inside active video bounds (zero black-bar step).
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
-                        .height(if (isTablet) 96.dp else if (isFullCinemaStage) 82.dp else 44.dp)
+                        .padding(top = topVideoPadDp, start = sideVideoPadDp, end = sideVideoPadDp)
+                        .height(if (isTablet) 92.dp else if (isFullCinemaStage) 82.dp else 44.dp)
                         .background(
                             Brush.verticalGradient(
                                 0.0f to if (isFullCinemaStage) Color(0x7A000000) else Color(0x5C000000),
@@ -1031,13 +1076,13 @@ fun MobilePlayerScreen(
                     }
                 }
 
-                // Bottom soft gradient ONLY in bottom dock (portrait single-row dock uses ultra-light 64dp scrim
-                // so >= 65% of the 16:9 viewport stays 100% open & bright).
+                // Bottom soft gradient framed cleanly inside active video bounds (zero black-bar seam step).
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(if (isTablet) 136.dp else if (isFullCinemaStage) 122.dp else 64.dp)
+                        .padding(bottom = topVideoPadDp, start = sideVideoPadDp, end = sideVideoPadDp)
+                        .height(if (isTablet) 128.dp else if (isFullCinemaStage) 120.dp else 64.dp)
                         .background(
                             if (isFullCinemaStage) {
                                 Brush.verticalGradient(
@@ -1309,7 +1354,7 @@ fun MobilePlayerScreen(
                             .displayCutoutPadding()
                             .padding(MobileTokens.LandscapeSideCardMargin)
                             .width(MobileTokens.LandscapeSideCardWidth)
-                            .heightIn(max = if (isTablet) 520.dp else 356.dp)
+                            .heightIn(max = if (isTablet) 520.dp else 372.dp)
                             .testTag("player_right_floating_card"),
                     )
                 }
@@ -1597,17 +1642,11 @@ private fun PlayerSkipCueLeaf(
     }
 
     if (skipCue != null && visible) {
-        val portraitIdleTopAnchor = !isFullCinemaStage && !controlsVisible
         Box(
             modifier = modifier
                 .padding(
-                    top = if (portraitIdleTopAnchor) 8.dp else 0.dp,
-                    end = if (isFullCinemaStage) horizontalChromeEnd else 10.dp,
-                    bottom = when {
-                        portraitIdleTopAnchor -> 0.dp
-                        isFullCinemaStage -> if (controlsVisible) bottomChromeInset + 102.dp else maxOf(verticalLetterboxDp, navBottom) + 18.dp
-                        else -> 56.dp
-                    },
+                    end = horizontalChromeEnd,
+                    bottom = if (controlsVisible) bottomChromeInset + 102.dp else maxOf(verticalLetterboxDp, navBottom) + 18.dp,
                 )
                 .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
                 .clickable {
@@ -1895,12 +1934,32 @@ private fun PortraitPlayerCompanionPanel(
                 modifier = Modifier.padding(horizontal = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = plan?.title ?: "正在加载影片…",
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MobileTokens.TextPrimary,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = plan?.title ?: "正在加载影片…",
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MobileTokens.TextPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (plan != null && (plan.introStartMs != null || plan.outroStartMs != null)) {
+                        PortraitHeaderSkipPillLeaf(
+                            plan = plan,
+                            fallbackDurationMs = playerState.durationMs.takeIf { it > 0L } ?: plan.durationMs ?: 0L,
+                            hasNextEpisode = uiState.episodeContext.nextEpisode != null,
+                            stateHolder = stateHolder,
+                            onPlayNextEpisode = {
+                                uiState.episodeContext.nextEpisode?.let { stateHolder.playItem(it.id) }
+                            },
+                        )
+                    }
+                }
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -2073,6 +2132,42 @@ private fun PortraitPlayerCompanionPanel(
                 }
             }
         } else if (uiState.detail != null && uiState.detail.id == plan?.itemId) {
+            val movieDetail = uiState.detail
+            if (!uiState.kidsBorrowingPersonalServer &&
+                (uiState.capabilities.supportsFavoriteToggle || uiState.capabilities.supportsPlayedToggle)
+            ) {
+                item(key = "portrait_movie_actions") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (uiState.capabilities.supportsFavoriteToggle) {
+                            MobileTonalButton(
+                                text = if (movieDetail.isFavorite) "已收藏" else "收藏影片",
+                                icon = if (movieDetail.isFavorite) MobileIcon.HEART_FILLED else MobileIcon.HEART,
+                                activeColor = if (movieDetail.isFavorite) MobileTokens.FavoriteRose else null,
+                                activeBg = if (movieDetail.isFavorite) MobileTokens.FavoriteRoseBg else null,
+                                activeBorder = if (movieDetail.isFavorite) MobileTokens.FavoriteRoseBorder else null,
+                                onClick = stateHolder::toggleDetailFavorite,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        if (uiState.capabilities.supportsPlayedToggle) {
+                            MobileTonalButton(
+                                text = if (movieDetail.isPlayed) "已观看" else "标已看",
+                                icon = MobileIcon.CHECK,
+                                activeColor = if (movieDetail.isPlayed) MobileTokens.Success else null,
+                                activeBg = if (movieDetail.isPlayed) Color(0x244ADE80) else null,
+                                activeBorder = if (movieDetail.isPlayed) Color(0x6B4ADE80) else null,
+                                onClick = stateHolder::toggleDetailPlayed,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
             item(key = "portrait_movie_overview") {
                 Column(
                     modifier = Modifier
@@ -2086,12 +2181,129 @@ private fun PortraitPlayerCompanionPanel(
                 ) {
                     Text("影片简介", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextPrimary)
                     Text(
-                        text = uiState.detail.overview?.takeIf { it.isNotBlank() } ?: "暂无简介",
+                        text = movieDetail.overview?.takeIf { it.isNotBlank() } ?: "暂无简介",
                         fontSize = 13.sp,
                         color = MobileTokens.TextSecondary,
                     )
+                    if (movieDetail.genres.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .padding(top = 4.dp)
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            movieDetail.genres.take(5).forEach { g -> MobileSpecPill(text = g) }
+                        }
+                    }
                 }
             }
+            if (movieDetail.people.isNotEmpty() && !uiState.kidsBorrowingPersonalServer) {
+                item(key = "portrait_movie_cast") {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("演职员", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextPrimary)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            movieDetail.people.take(10).forEach { person ->
+                                Column(
+                                    modifier = Modifier.width(64.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .clip(CircleShape)
+                                            .background(MobileTokens.SurfaceElevated)
+                                            .border(1.dp, MobileTokens.HairlineSubtle, CircleShape),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        if (!person.imageUrl.isNullOrBlank()) {
+                                            AsyncImage(
+                                                model = person.imageUrl,
+                                                contentDescription = person.name,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize(),
+                                            )
+                                        } else {
+                                            Text(
+                                                text = person.name.take(1),
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = MobileTokens.TextSecondary,
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = person.name,
+                                        fontSize = 11.sp,
+                                        color = MobileTokens.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PortraitHeaderSkipPillLeaf(
+    plan: io.github.luissuarez.frama.player.PlaybackPlan,
+    fallbackDurationMs: Long,
+    hasNextEpisode: Boolean,
+    stateHolder: MobileAppStateHolder,
+    onPlayNextEpisode: () -> Unit,
+) {
+    val progress by stateHolder.playerEngine.progress.collectAsState()
+    val dur = progress.durationMs.takeIf { it > 0L } ?: fallbackDurationMs
+    val skipCue = computeSkipCueState(
+        positionMs = progress.positionMs,
+        durationMs = dur,
+        introStartMs = plan.introStartMs,
+        introEndMs = plan.introEndMs,
+        outroStartMs = plan.outroStartMs,
+        hasNextEpisode = hasNextEpisode,
+    ) ?: return
+
+    Box(
+        modifier = Modifier
+            .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+            .clickable {
+                if (skipCue.kind == io.github.luissuarez.frama.domain.SkipCueKind.INTRO) {
+                    stateHolder.triggerIntroSkip(skipCue.targetPositionMs, isAutomatic = false)
+                } else {
+                    onPlayNextEpisode()
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(Color(0xFF15151E))
+                .border(1.dp, Color(0x99F5C542), RoundedCornerShape(999.dp))
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            MobileVectorIcon(MobileIcon.SKIP_FORWARD, MobileTokens.AccentGold, size = 13.dp)
+            Text(
+                text = skipCue.label,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MobileTokens.TextPrimary,
+            )
         }
     }
 }
@@ -2133,7 +2345,18 @@ private fun PlayerSideFloatingCard(
             .semantics { paneTitle = cardPaneTitle }
             .clip(RoundedCornerShape(MobileTokens.LandscapeSideCardCorner))
             .background(MobileTokens.PlayerCardGlass)
-            .border(1.dp, Color(0x38FFFFFF), RoundedCornerShape(MobileTokens.LandscapeSideCardCorner))
+            .background(
+                Brush.verticalGradient(
+                    listOf(Color(0x0AFFFFFF), Color.Transparent),
+                ),
+            )
+            .border(
+                width = 1.dp,
+                brush = Brush.verticalGradient(
+                    listOf(Color(0x3DFFFFFF), Color(0x1FFFFFFF)),
+                ),
+                shape = RoundedCornerShape(MobileTokens.LandscapeSideCardCorner),
+            )
             .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
@@ -2363,12 +2586,11 @@ private fun PlayerSideFloatingCard(
                                 plan.mediaSources.forEach { src ->
                                     val selected = src.id == plan.mediaSourceId
                                     val containerTag = src.container?.trim()?.uppercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
-                                        ?.let { "$it · 原画直出" }
                                     SideOptionTile(
                                         title = src.name,
                                         subtitle = listOfNotNull(
-                                            containerTag,
                                             src.videoBadge,
+                                            containerTag,
                                             src.sizeBytes?.let(::formatByteSize),
                                         ).joinToString(" · "),
                                         selected = selected,
@@ -2724,16 +2946,16 @@ private fun PlayerSideFloatingCard(
                             isSwVideo -> if (playerState.assLibassEnabled) "软件解码 · 特效字幕" else "软件解码 · 标准字幕"
                             else -> if (playerState.assLibassEnabled) "硬件直解 · 特效字幕" else "硬件直解 · 标准字幕"
                         }
-                        val videoDecFriendly = when {
+                        val videoDecDisplay = when {
                             decName.isBlank() -> "探测中"
-                            isSwVideo -> "系统软件解码"
-                            else -> "系统硬件加速"
+                            isSwVideo -> "软解 · ${decName.substringAfterLast('.')}"
+                            else -> "硬解 · ${decName.substringAfterLast('.')}"
                         }
                         val audioDecRaw = playerState.activeAudioDecoder.orEmpty()
-                        val audioDecFriendly = when {
+                        val audioDecDisplay = when {
                             audioDecRaw.isBlank() -> "探测中"
-                            audioDecRaw.contains("ffmpeg", ignoreCase = true) -> "FFmpeg 全格式解码"
-                            else -> "系统原生音频解码"
+                            audioDecRaw.contains("ffmpeg", ignoreCase = true) -> "FFmpeg · PCM/Sonic"
+                            else -> "原生 · ${audioDecRaw.substringAfterLast('.')}"
                         }
                         val streamKindLabel = when {
                             uiState.playingOfflineRecord != null -> "本地离线直读"
@@ -2744,8 +2966,8 @@ private fun PlayerSideFloatingCard(
                         DiagLine("串流方式", streamKindLabel)
                         plan?.videoBadge?.takeIf { it.isNotBlank() }?.let { DiagLine("媒体规格", it) }
                         DiagLine("画面分辨率", playerState.videoResolution ?: "探测中")
-                        DiagLine("视频解码", videoDecFriendly)
-                        DiagLine("音频解码", audioDecFriendly)
+                        DiagLine("视频解码器", videoDecDisplay)
+                        DiagLine("音频解码器", audioDecDisplay)
                         DiagLine("播放状态", transportLabel)
                         DiagLine("音频偏移", "${playerState.audioOffsetMs} ms")
                         DiagLine("字幕偏移", "${playerState.subtitleOffsetMs} ms")
@@ -2851,7 +3073,7 @@ private fun PlayerEpisodeCompactRow(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
-                    text = "S${episode.seasonNumber ?: 1}E${episode.episodeNumber ?: 1}",
+                    text = MobileAppStateHolder.formatSeasonEpisodeCode(episode.seasonNumber, episode.episodeNumber),
                     fontSize = 11.sp,
                     color = MobileTokens.TextMuted,
                 )
