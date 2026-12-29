@@ -448,6 +448,26 @@ fun computeEffectiveSubtitleBottomPadding(
     return maxOf(safeBase, safeLift).coerceIn(0.03f, 0.36f)
 }
 
+/**
+ * Map overlay lift to `SubtitleView.setBottomPaddingFraction(...)`:
+ * - `:android-tv` (`!isMobileDevice`) keeps legacy 1:1 padding for zero regression.
+ * - `:android-mobile` (`isMobileDevice`) decouples text SRT bottom padding from the larger ASS
+ *   safe-window shrink factor (`0.36f`), lifting SRT cleanly above the bottom SeekBar (`<= 0.205f`)
+ *   without floating giant captions into the center of the frame.
+ */
+fun computeMobileSrtSubtitleBottomPadding(
+    baseFraction: Float,
+    controlsOverlayLift: Float,
+    isMobileDevice: Boolean,
+): Float {
+    if (!isMobileDevice) {
+        return computeEffectiveSubtitleBottomPadding(baseFraction, controlsOverlayLift)
+    }
+    val safeBase = baseFraction.coerceIn(0.03f, 0.25f)
+    val srtLift = (controlsOverlayLift.coerceIn(0f, 0.54f) * 0.62f).coerceIn(0f, 0.228f)
+    return maxOf(safeBase, srtLift).coerceIn(0.03f, 0.25f)
+}
+
 data class BitmapCueLayout(
     val sizeFraction: Float,
     val heightFraction: Float?,

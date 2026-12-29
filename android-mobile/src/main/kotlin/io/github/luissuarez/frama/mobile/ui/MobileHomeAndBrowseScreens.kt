@@ -72,6 +72,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
@@ -636,7 +637,10 @@ private fun HomeHeroStage(
                         .size(48.dp)
                         .clickable(onClick = onOpenOfflineManager)
                         .testTag("btn_home_offline")
-                        .semantics { contentDescription = "离线缓存管理，当前 $offlineCount 项" },
+                        .clearAndSetSemantics {
+                            role = Role.Button
+                            contentDescription = "离线缓存管理，当前 $offlineCount 项"
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     Box(
@@ -681,7 +685,10 @@ private fun HomeHeroStage(
                         .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
                         .clickable(onClick = onOpenServerSwitcher)
                         .testTag("btn_server_capsule")
-                        .semantics { contentDescription = "切换服务器，当前 ${server?.name ?: "未连接"}" },
+                        .clearAndSetSemantics {
+                            role = Role.Button
+                            contentDescription = "切换服务器，当前 ${server?.name ?: "未连接"}"
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     Row(
@@ -1331,7 +1338,7 @@ private fun RecentSearchActionChip(
                 minHeight = MobileTokens.MinTouchTarget,
             )
             .clickable(onClick = onClick)
-            .semantics {
+            .clearAndSetSemantics {
                 role = Role.Button
                 contentDescription = "搜索历史：$label"
             },

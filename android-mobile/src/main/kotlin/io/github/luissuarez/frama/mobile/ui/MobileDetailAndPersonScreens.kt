@@ -58,6 +58,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
@@ -162,8 +163,23 @@ fun MobileDetailScreen(
     val isSeriesObject = detail.itemType.equals("Series", ignoreCase = true)
     val isSeries = isSeriesObject || uiState.detailSeasons.isNotEmpty()
     val seriesId = if (isSeriesObject) detail.id else detail.seriesId
+    val profileId = isolationProfileId
+    val serverId = uiState.activeServer?.id.orEmpty()
+    val seriesOfflineResumeByEpisodeId = remember(offlineRecords, profileId, serverId, seriesId, uiState.detailEpisodes) {
+        if (seriesId.isNullOrBlank() || uiState.detailEpisodes.isEmpty()) {
+            emptyMap()
+        } else {
+            uiState.detailEpisodes.associate { ep ->
+                val rec = offlineRecords[offlineIsolationKey(profileId, serverId, seriesId, ep.id)]
+                ep.id to MobileAppStateHolder.resolveEffectiveEpisodeResumeMs(0L, rec)
+            }
+        }
+    }
     val primaryEpisode: EpisodeItem? = if (isSeriesObject) {
-        MobileAppStateHolder.pickBestEpisodeFromList(uiState.detailEpisodes)
+        MobileAppStateHolder.pickBestEpisodeFromList(
+            episodes = uiState.detailEpisodes,
+            offlineResumeByEpisodeId = seriesOfflineResumeByEpisodeId,
+        )
     } else {
         null
     }
@@ -171,8 +187,6 @@ fun MobileDetailScreen(
 
     // Exact offline isolation key matching: normalize Episode details to (seriesId, episodeId)
     // and never mark an entire series "已缓存" when only another episode is cached.
-    val profileId = isolationProfileId
-    val serverId = uiState.activeServer?.id.orEmpty()
     val isEpisodeDetail = detail.itemType.equals("Episode", ignoreCase = true) && !detail.seriesId.isNullOrBlank()
     val exactOfflineKey = offlineIsolationKey(
         profileId = profileId,
@@ -983,7 +997,10 @@ private fun DetailSeasonsSection(
                     modifier = Modifier
                         .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
                         .clickable(onClick = onDownloadSeason)
-                        .semantics { contentDescription = "一键离线缓存当前季全部分集" },
+                        .clearAndSetSemantics {
+                            role = Role.Button
+                            contentDescription = "一键离线缓存当前季全部分集"
+                        },
                     contentAlignment = Alignment.CenterEnd,
                 ) {
                     Row(
@@ -1099,16 +1116,23 @@ private fun EpisodeRowCard(
     onPlay: () -> Unit,
     onDownload: () -> Unit,
 ) {
-    val computedPct = episode.playedPercentage?.coerceIn(0.0, 100.0) ?: run {
-        val dur = episode.durationMs
-        if (dur != null && dur > 0L && episode.resumePositionMs > 0L) {
-            (episode.resumePositionMs.toDouble() / dur.toDouble() * 100.0).coerceIn(0.0, 100.0)
-        } else {
-            null
-        }
+    val effectiveResumeMs = MobileAppStateHolder.resolveEffectiveEpisodeResumeMs(
+        cloudResumeMs = episode.resumePositionMs,
+        offlineRecord = offlineRecord,
+    )
+    val effectiveDurationMs = episode.durationMs?.takeIf { it > 0L } ?: offlineRecord?.durationMs?.takeIf { it > 0L }
+    val resumePct = if (effectiveDurationMs != null && effectiveDurationMs > 0L && effectiveResumeMs > 0L) {
+        (effectiveResumeMs.toDouble() / effectiveDurationMs.toDouble() * 100.0).coerceIn(0.0, 100.0)
+    } else {
+        null
+    }
+    val cloudPct = episode.playedPercentage?.coerceIn(0.0, 100.0)
+    val computedPct = when {
+        cloudPct != null && resumePct != null -> maxOf(cloudPct, resumePct)
+        else -> cloudPct ?: resumePct
     }
     val watched = computedPct != null && computedPct >= 95.0
-    val inProgress = !watched && ((computedPct != null && computedPct > 1.0) || episode.resumePositionMs > 5_000L)
+    val inProgress = !watched && ((computedPct != null && computedPct > 1.0) || effectiveResumeMs > 5_000L)
 
     Row(
         modifier = Modifier
@@ -1193,8 +1217,8 @@ private fun EpisodeRowCard(
                 }
                 if (watched) {
                     append(" · 已看完")
-                } else if (episode.resumePositionMs > 5_000L) {
-                    append(" · 续播 ${formatMobileTimeMs(episode.resumePositionMs)}")
+                } else if (effectiveResumeMs > 5_000L) {
+                    append(" · 续播 ${formatMobileTimeMs(effectiveResumeMs)}")
                 }
             }
             Text(text = meta, fontSize = 11.5.sp, color = MobileTokens.TextMuted, maxLines = 1)
@@ -1277,7 +1301,7 @@ private fun DetailCastSection(
                         if (!person.imageUrl.isNullOrBlank()) {
                             AsyncImage(
                                 model = person.imageUrl,
-                                contentDescription = person.name,
+                                contentDescription = null,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize(),
                             )

@@ -96,7 +96,18 @@ fun FramaMobileApp(
 
     val showBottomNav = !isTablet && !isPlayerRoute && uiState.route is MobileRoute.Tab
     val showNavRail = isTablet && !isPlayerRoute
-    val modalBlocking = uiState.parentalGate != null || (uiState.activeSheet != null && !isPlayerRoute)
+    val isPlayerSideCardSheet = uiState.activeSheet in setOf(
+        MobileSheet.PLAYER_EPISODES,
+        MobileSheet.PLAYER_TRACKS,
+        MobileSheet.PLAYER_SPEED_SLEEP,
+        MobileSheet.PLAYER_DIAGNOSTICS,
+        MobileSheet.PLAYER_OFFLINE,
+    )
+    // Hide underlying content from TalkBack whenever a modal BottomSheet or ParentalGate is active
+    // (including global BottomSheets opened over Portrait Player), while letting PlayerSideFloatingCard
+    // manage its own sibling scrim inside MobilePlayerScreen.
+    val modalBlocking = uiState.parentalGate != null ||
+        (uiState.activeSheet != null && (!isPlayerRoute || !isPlayerSideCardSheet))
 
     FramaMobileTheme {
         Box(
@@ -738,7 +749,7 @@ private fun TabletNavigationRail(
                 .clip(RoundedCornerShape(14.dp))
                 .clickable(onClick = onToggleKidsMode)
                 .testTag("tablet_kids_toggle")
-                .semantics {
+                .clearAndSetSemantics {
                     role = Role.Button
                     contentDescription = if (uiState.kidsModeActive) "退出儿童模式" else "进入儿童模式"
                 }

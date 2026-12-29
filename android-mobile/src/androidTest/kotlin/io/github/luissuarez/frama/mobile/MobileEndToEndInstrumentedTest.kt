@@ -807,7 +807,19 @@ class MobileEndToEndInstrumentedTest {
                 exit130Bounds.right.value <= land130W + 1f,
             )
             captureStage("phone_18_font_130_player_landscape", settleMs = 700L)
+
+            // Verify 1.3x right floating Tracks/Subtitles card renders tabs & stacked actions cleanly without clipping
+            composeRule.runOnUiThread { holder.openSheet(MobileSheet.PLAYER_TRACKS, initialTracksTab = 1) }
+            waitUntil(4_000L) { holder.uiState.value.activeSheet == MobileSheet.PLAYER_TRACKS }
+            captureStage("phone_19_font_130_tracks_card", settleMs = 500L)
+
+            // Verify landscape Offline button opens right floating card (NOT a modal vertical BottomSheet)
+            composeRule.runOnUiThread { holder.openSheet(MobileSheet.PLAYER_OFFLINE) }
+            waitUntil(4_000L) { holder.uiState.value.activeSheet == MobileSheet.PLAYER_OFFLINE }
+            captureStage("phone_20_player_offline_card", settleMs = 500L)
+
             composeRule.runOnUiThread {
+                holder.closeSheet()
                 holder.exitPlayer()
                 composeRule.activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             }

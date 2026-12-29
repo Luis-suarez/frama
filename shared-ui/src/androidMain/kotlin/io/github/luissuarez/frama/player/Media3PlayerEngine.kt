@@ -941,9 +941,10 @@ class Media3PlayerEngine(
             currentOverlayLift = clamped
             boundSubtitleView?.let { view ->
                 view.setBottomPaddingFraction(
-                    computeEffectiveSubtitleBottomPadding(
+                    computeMobileSrtSubtitleBottomPadding(
                         currentSubtitleAppearance.bottomPaddingFraction,
                         currentOverlayLift,
+                        isMobileDevice = isMobileDevice,
                     ),
                 )
                 if (lastRawCues.isNotEmpty()) {
@@ -1164,19 +1165,24 @@ class Media3PlayerEngine(
     }
 
     private fun computeEffectiveSubtitleTextFraction(endPaddingPx: Int): Float {
-        val baseFraction = if (endPaddingPx > 0) 0.050f else 0.058f
+        val baseFraction = if (isMobileDevice) {
+            if (endPaddingPx > 0) 0.045f else 0.052f
+        } else {
+            if (endPaddingPx > 0) 0.050f else 0.058f
+        }
         // SubtitleView.setFractionalTextSize uses FRACTIONAL_IGNORE_PADDING (physical viewport height
-        // fraction, ignoring sp fontScale), so multiply by sqrt(fontScale) from the active Activity/View
-        // configuration to honor live 1.3x a11y font changes without restarting the Activity.
+        // fraction, ignoring sp fontScale). Apply a restrained fontScale boost on mobile so 1.3x
+        // accessibility font enlarges SRT captions legibly without ballooning across 80% of video width.
         val fontScale = (boundSubtitleView?.context?.resources?.configuration?.fontScale
             ?: appContext.resources.configuration.fontScale)
             .coerceIn(1.0f, 1.35f)
         val fontBoost = if (isMobileDevice) {
-            kotlin.math.sqrt(fontScale.toDouble()).toFloat()
+            1.0f + (fontScale - 1.0f) * 0.22f
         } else {
             1.0f
         }
-        return (baseFraction * fontBoost * currentSubtitleAppearance.scale).coerceIn(0.036f, 0.115f)
+        val maxCap = if (isMobileDevice) 0.095f else 0.115f
+        return (baseFraction * fontBoost * currentSubtitleAppearance.scale).coerceIn(0.034f, maxCap)
     }
 
     private fun applySubtitleHorizontalAvoidanceInternal(view: SubtitleView, endPaddingPx: Int) {
@@ -1364,9 +1370,10 @@ class Media3PlayerEngine(
         view.setStyle(style)
         view.setFractionalTextSize(computeEffectiveSubtitleTextFraction(currentSubtitleEndAvoidancePx), true)
         view.setBottomPaddingFraction(
-            computeEffectiveSubtitleBottomPadding(
+            computeMobileSrtSubtitleBottomPadding(
                 appearance.bottomPaddingFraction,
                 currentOverlayLift,
+                isMobileDevice = isMobileDevice,
             ),
         )
         if (lastRawCues.isNotEmpty()) {
@@ -1385,9 +1392,10 @@ class Media3PlayerEngine(
      */
     private fun normalizeCuesForUserStyle(cues: List<Cue>): List<Cue> {
         if (cues.isEmpty()) return cues
-        val effectiveBottom = computeEffectiveSubtitleBottomPadding(
+        val effectiveBottom = computeMobileSrtSubtitleBottomPadding(
             currentSubtitleAppearance.bottomPaddingFraction,
             currentOverlayLift,
+            isMobileDevice = isMobileDevice,
         )
         val scale = currentSubtitleAppearance.scale
         val preset = currentSubtitleAppearance.stylePreset

@@ -118,9 +118,9 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 private enum class TrackSideTab(val label: String) {
-    AUDIO("音轨·片源"),
+    AUDIO("音轨"),
     SUBTITLE("字幕"),
-    SYNC("样式·偏移"),
+    SYNC("样式"),
 }
 
 private enum class PlayerDragAxis {
@@ -155,6 +155,7 @@ fun MobilePlayerScreen(
             MobileSheet.PLAYER_TRACKS,
             MobileSheet.PLAYER_SPEED_SLEEP,
             MobileSheet.PLAYER_DIAGNOSTICS,
+            MobileSheet.PLAYER_OFFLINE,
         )
     }
 
@@ -805,12 +806,21 @@ fun MobilePlayerScreen(
                 }
             }
 
-            // Brightness / Volume HUD
+            // Brightness / Volume HUD:
+            // - Full-screen landscape/tablet: anchored below the top bar (`topChromeInset + 56dp`).
+            // - Portrait 16:9 compact stage (~220dp tall): centered cleanly so it NEVER collides
+            //   with top buttons or top ASS signage.
             hudLabel?.let { text ->
                 Row(
                     modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .padding(top = 56.dp)
+                        .align(if (isFullCinemaStage) Alignment.TopCenter else Alignment.Center)
+                        .then(
+                            if (isFullCinemaStage) {
+                                Modifier.padding(top = topChromeInset + 56.dp)
+                            } else {
+                                Modifier
+                            },
+                        )
                         .clip(RoundedCornerShape(999.dp))
                         .background(Color(0xE60F0F16))
                         .border(1.dp, MobileTokens.Hairline, RoundedCornerShape(999.dp))
@@ -1116,13 +1126,13 @@ fun MobilePlayerScreen(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(if (isTablet) 116.dp else if (isFullCinemaStage) 90.dp else 76.dp)
+                        .height(if (isTablet) 118.dp else if (isFullCinemaStage) 94.dp else 76.dp)
                         .background(
                             if (isFullCinemaStage) {
                                 Brush.verticalGradient(
                                     0.0f to Color.Transparent,
-                                    0.45f to Color(0x4A000000),
-                                    1.0f to Color(0xA6000000),
+                                    0.42f to Color(0x5C070709),
+                                    1.0f to Color(0xC2070709),
                                 )
                             } else {
                                 Brush.verticalGradient(
@@ -1203,6 +1213,7 @@ fun MobilePlayerScreen(
                         fallbackDurationMs = effectiveDurationMs,
                         playWhenReady = playerState.playWhenReady,
                         isTablet = isTablet,
+                        withGlassTimeCapsules = true,
                         onInteraction = { lastInteractionNonce += 1 },
                         modifier = Modifier.padding(start = horizontalChromeStart, end = horizontalChromeEnd),
                     )
@@ -1210,7 +1221,11 @@ fun MobilePlayerScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = horizontalDockEdge, end = horizontalDockEdge),
+                            .padding(start = horizontalDockEdge, end = horizontalDockEdge)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0x880B0B14))
+                            .border(0.6.dp, Color(0x2BFFFFFF), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
@@ -1353,27 +1368,32 @@ fun MobilePlayerScreen(
                                         contentDesc = "播放与解码信息",
                                         onClick = { stateHolder.openSheet(MobileSheet.PLAYER_DIAGNOSTICS) },
                                     )
-                                    if (uiState.playingOfflineRecord == null && plan != null) {
-                                        val isCached = currentDockOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED
+                                    if (plan != null) {
+                                        val isOfflinePlaying = uiState.playingOfflineRecord != null
+                                        val isCached = isOfflinePlaying ||
+                                            currentDockOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED
                                         val isDownloading = currentDockOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.DOWNLOADING
+                                        val offlineDockLabel = when {
+                                            isCached -> "已缓存"
+                                            isDownloading -> "${(currentDockOfflineRec!!.progressFraction * 100).toInt()}%"
+                                            else -> "缓存"
+                                        }
                                         PlayerDockButton(
-                                            icon = if (isCached) MobileIcon.CHECK else MobileIcon.DOWNLOAD,
-                                            label = if (isDownloading) "${(currentDockOfflineRec!!.progressFraction * 100).toInt()}%" else null,
+                                            icon = MobileIcon.DOWNLOAD,
+                                            label = offlineDockLabel,
                                             contentDesc = when {
-                                                isCached -> "当前内容已离线缓存，点击管理缓存"
-                                                isDownloading -> "正在离线缓存"
+                                                isOfflinePlaying -> "当前为本地离线播放，点按打开离线缓存浮卡"
+                                                isCached -> "当前内容已离线缓存，点按打开离线缓存浮卡"
+                                                isDownloading -> "正在离线缓存，点按查看进度"
                                                 else -> "离线缓存当前内容"
                                             },
                                             highlighted = isCached || isDownloading,
                                             highlightColor = if (isCached) MobileTokens.Success else MobileTokens.AccentGold,
                                             onClick = {
-                                                if (isCached) {
-                                                    stateHolder.openSheet(MobileSheet.OFFLINE_MANAGER)
-                                                } else {
-                                                    stateHolder.downloadActivePlayingItem()
-                                                }
+                                                stateHolder.openSheet(MobileSheet.PLAYER_OFFLINE)
                                                 bumpControls()
                                             },
+                                            testTagName = "btn_player_offline",
                                         )
                                     }
                                 }
@@ -1830,6 +1850,7 @@ private fun PlayerSeekBarRowLeaf(
     fallbackDurationMs: Long,
     playWhenReady: Boolean,
     isTablet: Boolean,
+    withGlassTimeCapsules: Boolean = false,
     onInteraction: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1844,13 +1865,25 @@ private fun PlayerSeekBarRowLeaf(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        CinemaDualShadowText(
-            text = formatMobileTimeMs(shownPos),
-            fontSize = if (isTablet) 12.5.sp else 11.5.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.SemiBold,
-            color = Color.White,
-        )
+        Box(
+            modifier = if (withGlassTimeCapsules) {
+                Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0x880B0B14))
+                    .border(0.5.dp, Color(0x28FFFFFF), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            } else {
+                Modifier
+            },
+        ) {
+            CinemaDualShadowText(
+                text = formatMobileTimeMs(shownPos),
+                fontSize = if (isTablet) 12.5.sp else 11.5.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White,
+            )
+        }
         CinemaSeekBar(
             positionMs = shownPos,
             bufferedMs = progress.bufferedPositionMs,
@@ -1873,13 +1906,25 @@ private fun PlayerSeekBarRowLeaf(
                 .weight(1f)
                 .testTag("slider_player_seek"),
         )
-        CinemaDualShadowText(
-            text = formatMobileTimeMs(dur),
-            fontSize = if (isTablet) 12.5.sp else 11.5.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.SemiBold,
-            color = Color(0xF0FFFFFF),
-        )
+        Box(
+            modifier = if (withGlassTimeCapsules) {
+                Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0x880B0B14))
+                    .border(0.5.dp, Color(0x28FFFFFF), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            } else {
+                Modifier
+            },
+        ) {
+            CinemaDualShadowText(
+                text = formatMobileTimeMs(dur),
+                fontSize = if (isTablet) 12.5.sp else 11.5.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                color = Color(0xF5FFFFFF),
+            )
+        }
     }
 }
 
@@ -1998,7 +2043,10 @@ private fun PlayerDockButton(
             .then(if (testTagName != null) Modifier.testTag(testTagName) else Modifier)
             .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
-            .semantics { contentDescription = contentDesc }
+            .clearAndSetSemantics {
+                role = Role.Button
+                contentDescription = contentDesc
+            }
             .padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -2037,18 +2085,17 @@ private fun PortraitPlayerCompanionPanel(
     val allOffline by stateHolder.offlineManager.records.collectAsState()
     val isolationProfileId = stateHolder.activeIsolationProfileId()
     val activeServerId = plan?.serverId ?: uiState.activeServer?.id.orEmpty()
-    val cachedEpisodeIds = remember(allOffline, isolationProfileId, activeServerId) {
+    val offlineByEpisodeId = remember(allOffline, isolationProfileId, activeServerId) {
         allOffline.values
             .filter {
                 it.profileId == isolationProfileId &&
                     it.serverId == activeServerId &&
                     it.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED
             }
-            .mapNotNull { it.episodeId ?: it.itemId }
-            .toSet()
+            .associateBy { it.episodeId ?: it.itemId }
     }
     val currentAlreadyCached = uiState.playingOfflineRecord != null ||
-        (plan != null && plan.itemId in cachedEpisodeIds)
+        (plan != null && plan.itemId in offlineByEpisodeId)
     LaunchedEffect(plan?.seriesId) {
         if (!plan?.seriesId.isNullOrBlank() &&
             uiState.playerSeasons.isEmpty() &&
@@ -2303,7 +2350,7 @@ private fun PortraitPlayerCompanionPanel(
                         PlayerEpisodeCompactRow(
                             episode = ep,
                             isCurrent = isCurrent,
-                            isCachedOffline = ep.id in cachedEpisodeIds,
+                            offlineRecord = offlineByEpisodeId[ep.id],
                             onClick = { if (!isCurrent) stateHolder.playItem(ep.id) },
                         )
                     }
@@ -2409,7 +2456,7 @@ private fun PortraitPlayerCompanionPanel(
                                         if (!person.imageUrl.isNullOrBlank()) {
                                             AsyncImage(
                                                 model = person.imageUrl,
-                                                contentDescription = person.name,
+                                                contentDescription = null,
                                                 contentScale = ContentScale.Crop,
                                                 modifier = Modifier.fillMaxSize(),
                                             )
@@ -2610,9 +2657,11 @@ private fun PlayerSideFloatingCard(
         MobileSheet.PLAYER_TRACKS -> "音轨与字幕面板"
         MobileSheet.PLAYER_SPEED_SLEEP -> "倍速、定时与画面面板"
         MobileSheet.PLAYER_DIAGNOSTICS -> "播放与解码信息面板"
+        MobileSheet.PLAYER_OFFLINE -> "离线缓存面板"
         else -> "播放设置面板"
     }
-    val cardGlassBg = if (isTablet) Color(0xD912121C) else Color(0xF014141E)
+    val cardGlassBg = if (isTablet) MobileTokens.PlayerCardGlassTablet else MobileTokens.PlayerCardGlass
+    val cardFontScale = androidx.compose.ui.platform.LocalConfiguration.current.fontScale
 
     Column(
         modifier = modifier
@@ -2672,16 +2721,20 @@ private fun PlayerSideFloatingCard(
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .height(30.dp)
+                                            .heightIn(min = 32.dp)
                                             .clip(RoundedCornerShape(999.dp))
-                                            .background(if (selected) Color(0x29FFFFFF) else Color.Transparent),
+                                            .background(if (selected) Color(0x29FFFFFF) else Color.Transparent)
+                                            .padding(horizontal = 4.dp, vertical = 4.dp),
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         Text(
                                             text = tab.label,
-                                            fontSize = 12.5.sp,
+                                            fontSize = 12.sp,
                                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                             color = if (selected) MobileTokens.TextPrimary else MobileTokens.TextSecondary,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                 }
@@ -2709,7 +2762,7 @@ private fun PlayerSideFloatingCard(
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .height(30.dp)
+                                                .heightIn(min = 32.dp)
                                                 .clip(RoundedCornerShape(999.dp))
                                                 .background(if (selected) Color(0x29F5C542) else Color.Transparent)
                                                 .border(
@@ -2717,7 +2770,7 @@ private fun PlayerSideFloatingCard(
                                                     if (selected) Color(0x73F5C542) else Color.Transparent,
                                                     RoundedCornerShape(999.dp),
                                                 )
-                                                .padding(horizontal = 10.dp),
+                                                .padding(horizontal = 10.dp, vertical = 4.dp),
                                             contentAlignment = Alignment.Center,
                                         ) {
                                             Text(
@@ -2725,6 +2778,9 @@ private fun PlayerSideFloatingCard(
                                                 fontSize = 12.sp,
                                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                                 color = if (selected) MobileTokens.AccentGold else MobileTokens.TextSecondary,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         }
                                     }
@@ -2746,7 +2802,11 @@ private fun PlayerSideFloatingCard(
                     }
 
                     MobileSheet.PLAYER_DIAGNOSTICS -> {
-                        Text("播放与解码信息", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = MobileTokens.TextPrimary)
+                        Text("播放与解码信息", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = MobileTokens.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+
+                    MobileSheet.PLAYER_OFFLINE -> {
+                        Text("离线缓存", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = MobileTokens.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
 
                     else -> Unit
@@ -2805,22 +2865,22 @@ private fun PlayerSideFloatingCard(
                                 val allOffline by stateHolder.offlineManager.records.collectAsState()
                                 val isoProf = stateHolder.activeIsolationProfileId()
                                 val srvId = plan?.serverId ?: uiState.activeServer?.id.orEmpty()
-                                val cachedIds = remember(allOffline, isoProf, srvId) {
+                                val offlineByEpId = remember(allOffline, isoProf, srvId) {
                                     allOffline.values
                                         .filter {
                                             it.profileId == isoProf &&
                                                 it.serverId == srvId &&
                                                 it.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED
                                         }
-                                        .mapNotNull { it.episodeId ?: it.itemId }
-                                        .toSet()
+                                        .associateBy { it.episodeId ?: it.itemId }
                                 }
                                 eps.forEach { ep ->
                                     val isCurrent = ep.id == plan?.itemId
+                                    val epOfflineRec = offlineByEpId[ep.id]
                                     PlayerEpisodeCompactRow(
                                         episode = ep,
                                         isCurrent = isCurrent,
-                                        isCachedOffline = ep.id in cachedIds,
+                                        offlineRecord = epOfflineRec,
                                         onClick = {
                                             if (!isCurrent) {
                                                 onClose()
@@ -2974,27 +3034,52 @@ private fun PlayerSideFloatingCard(
                                     }
                                 }
                             }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                MobileTonalButton(
-                                    text = "导入本地字幕",
-                                    icon = MobileIcon.FOLDER_OPEN,
-                                    onClick = onPickLocalSubtitle,
-                                    horizontalPadding = 8.dp,
-                                    iconSpacing = 5.dp,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                if (uiState.capabilities.supportsRemoteSubtitleSearch && uiState.playingOfflineRecord == null) {
+                            val canRemoteSearch = uiState.capabilities.supportsRemoteSubtitleSearch && uiState.playingOfflineRecord == null
+                            if (cardFontScale >= 1.25f && canRemoteSearch) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
                                     MobileTonalButton(
-                                        text = if (uiState.remoteSubtitleSearching) "搜索中…" else "在线搜字幕",
+                                        text = "本地导入字幕",
+                                        icon = MobileIcon.FOLDER_OPEN,
+                                        onClick = onPickLocalSubtitle,
+                                        horizontalPadding = 10.dp,
+                                        iconSpacing = 6.dp,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                    MobileTonalButton(
+                                        text = if (uiState.remoteSubtitleSearching) "正在搜索字幕…" else "在线搜索字幕",
                                         icon = MobileIcon.SEARCH,
                                         onClick = { stateHolder.searchRemoteSubtitles(remoteSubLang) },
+                                        horizontalPadding = 10.dp,
+                                        iconSpacing = 6.dp,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    MobileTonalButton(
+                                        text = "本地导入",
+                                        icon = MobileIcon.FOLDER_OPEN,
+                                        onClick = onPickLocalSubtitle,
                                         horizontalPadding = 8.dp,
                                         iconSpacing = 5.dp,
                                         modifier = Modifier.weight(1f),
                                     )
+                                    if (canRemoteSearch) {
+                                        MobileTonalButton(
+                                            text = if (uiState.remoteSubtitleSearching) "搜索中…" else "在线搜索",
+                                            icon = MobileIcon.SEARCH,
+                                            onClick = { stateHolder.searchRemoteSubtitles(remoteSubLang) },
+                                            horizontalPadding = 8.dp,
+                                            iconSpacing = 5.dp,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
                                 }
                             }
 
@@ -3296,6 +3381,218 @@ private fun PlayerSideFloatingCard(
                             },
                         )
                     }
+                    val diagSummary = uiState.playbackDiagnosticsSummary
+                    val diagCount = diagSummary?.totalSamples ?: 0
+                    Text("故障诊断样本（本地脱敏）", fontSize = 11.sp, color = MobileTokens.TextMuted)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(Color(0x0DFFFFFF))
+                            .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(11.dp))
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        DiagLine("已收集异常样本", "$diagCount 条")
+                        diagSummary?.buckets?.firstOrNull()?.let { top ->
+                            DiagLine("高频类型", "${top.category} (${top.count})")
+                        }
+                        if (diagCount > 0 && !uiState.kidsBorrowingPersonalServer) {
+                            MobileTonalButton(
+                                text = "清空诊断样本",
+                                icon = MobileIcon.TRASH,
+                                onClick = stateHolder::clearPlaybackDiagnosticsSamples,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                }
+
+                MobileSheet.PLAYER_OFFLINE -> {
+                    val allOffline by stateHolder.offlineManager.records.collectAsState()
+                    val isoProf = stateHolder.activeIsolationProfileId()
+                    val srvId = plan?.serverId ?: uiState.activeServer?.id.orEmpty()
+                    val currentKey = if (plan != null && srvId.isNotBlank()) {
+                        io.github.luissuarez.frama.domain.offlineIsolationKey(
+                            profileId = isoProf,
+                            serverId = srvId,
+                            itemId = plan.seriesId ?: plan.itemId,
+                            episodeId = if (!plan.seriesId.isNullOrBlank()) plan.itemId else null,
+                        )
+                    } else {
+                        null
+                    }
+                    val rec = uiState.playingOfflineRecord ?: currentKey?.let { allOffline[it] }
+                    val isPlayingLocal = uiState.playingOfflineRecord != null
+                    val wifiOnly = uiState.mobileSettings.wifiOnlyDownload
+                    val profileCachedCount = remember(allOffline, isoProf) {
+                        allOffline.values.count { it.profileId == isoProf }
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x0DFFFFFF))
+                            .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(12.dp))
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = plan?.title ?: "当前播放内容",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MobileTokens.TextPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        val statusText = when {
+                            isPlayingLocal -> "当前正在本地离线直读（零流量消耗）"
+                            rec == null -> "尚未缓存到本地，支持断点续传与通勤无网播放"
+                            rec.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED ->
+                                "已完整缓存（${formatByteSize(rec.totalBytes ?: rec.downloadedBytes)}）"
+                            rec.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.DOWNLOADING ->
+                                "正在缓存 ${(rec.progressFraction * 100).toInt()}%（${formatByteSize(rec.downloadedBytes)}）"
+                            rec.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.PAUSED ->
+                                rec.errorMessage ?: "已暂停（保留本地断点）"
+                            rec.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.QUEUED ->
+                                "排队等待下载…"
+                            else -> rec.errorMessage ?: "下载失败，可点击重试续传"
+                        }
+                        Text(
+                            text = statusText,
+                            fontSize = 11.5.sp,
+                            color = when {
+                                isPlayingLocal || rec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED -> MobileTokens.Success
+                                rec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.FAILED -> MobileTokens.Error
+                                else -> MobileTokens.TextSecondary
+                            },
+                        )
+                        if (rec != null &&
+                            (rec.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.DOWNLOADING ||
+                                rec.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.PAUSED)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(99.dp))
+                                    .background(Color(0x28FFFFFF)),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .fillMaxWidth(rec.progressFraction.coerceIn(0.02f, 1f))
+                                        .background(MobileTokens.AccentGold),
+                                )
+                            }
+                        }
+                    }
+
+                    when {
+                        isPlayingLocal -> {
+                            MobileTonalButton(
+                                text = "切换在线版本续播",
+                                icon = MobileIcon.PLAY,
+                                onClick = {
+                                    onClose()
+                                    stateHolder.switchOfflineToOnlinePlayback()
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        rec == null -> {
+                            MobilePrimaryCtaButton(
+                                text = "离线缓存当前内容",
+                                icon = MobileIcon.DOWNLOAD,
+                                onClick = { stateHolder.downloadActivePlayingItem() },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        rec.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED -> {
+                            MobilePrimaryCtaButton(
+                                text = "切换本地离线播放",
+                                icon = MobileIcon.PLAY,
+                                onClick = {
+                                    val pos = stateHolder.playerEngine.currentPositionMs()
+                                    stateHolder.offlineManager.updatePlaybackProgress(rec.key, pos)
+                                    onClose()
+                                    stateHolder.playOfflineRecord(rec.copy(lastPositionMs = pos))
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            MobileTonalButton(
+                                text = "删除此离线缓存",
+                                icon = MobileIcon.TRASH,
+                                onClick = { stateHolder.requestDeleteOfflineRecord(rec.key) },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        rec.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.DOWNLOADING ||
+                            rec.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.QUEUED -> {
+                            MobileTonalButton(
+                                text = "暂停下载（保留断点）",
+                                icon = MobileIcon.PAUSE,
+                                onClick = { stateHolder.offlineManager.pauseDownload(rec.key) },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            MobileTonalButton(
+                                text = "取消并清理断点",
+                                icon = MobileIcon.TRASH,
+                                onClick = { stateHolder.requestDeleteOfflineRecord(rec.key) },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        else -> {
+                            MobilePrimaryCtaButton(
+                                text = "继续断点续传",
+                                icon = MobileIcon.DOWNLOAD,
+                                onClick = { stateHolder.downloadActivePlayingItem() },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            MobileTonalButton(
+                                text = "删除断点文件",
+                                icon = MobileIcon.TRASH,
+                                onClick = { stateHolder.requestDeleteOfflineRecord(rec.key) },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(Color(0x0DFFFFFF))
+                            .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(11.dp))
+                            .clickable { stateHolder.requestToggleWifiOnlyDownload(!wifiOnly) }
+                            .semantics(mergeDescendants = true) {
+                                role = Role.Switch
+                                stateDescription = if (wifiOnly) "已开启" else "已关闭"
+                            }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("仅 Wi-Fi 缓存", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextPrimary)
+                            Text("切入 5G 蜂窝网络时自动暂停", fontSize = 11.sp, color = MobileTokens.TextMuted)
+                        }
+                        MobileToggleSwitch(
+                            checked = wifiOnly,
+                            onCheckedChange = { stateHolder.requestToggleWifiOnlyDownload(it) },
+                            label = "仅 Wi-Fi 缓存",
+                            interactive = false,
+                        )
+                    }
+
+                    MobileTonalButton(
+                        text = "暂停并管理全部缓存（$profileCachedCount）",
+                        icon = MobileIcon.FOLDER_OPEN,
+                        onClick = { stateHolder.openSheet(MobileSheet.OFFLINE_MANAGER) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
 
                 else -> Unit
@@ -3309,7 +3606,7 @@ private fun PlayerSideFloatingCard(
                         .height(26.dp)
                         .background(
                             Brush.verticalGradient(
-                                listOf(Color.Transparent, MobileTokens.PlayerCardGlass),
+                                listOf(Color.Transparent, cardGlassBg),
                             ),
                         ),
                 )
@@ -3334,10 +3631,23 @@ private fun PlayerSleepTimerCountdownLeaf(stateHolder: MobileAppStateHolder) {
 private fun PlayerEpisodeCompactRow(
     episode: io.github.luissuarez.frama.domain.EpisodeItem,
     isCurrent: Boolean,
-    isCachedOffline: Boolean = false,
+    offlineRecord: io.github.luissuarez.frama.domain.OfflineDownloadRecord? = null,
     onClick: () -> Unit,
 ) {
-    val watched = (episode.playedPercentage ?: 0.0) >= 95.0
+    val isCachedOffline = offlineRecord?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED
+    val effectiveResumeMs = MobileAppStateHolder.resolveEffectiveEpisodeResumeMs(
+        cloudResumeMs = episode.resumePositionMs,
+        offlineRecord = offlineRecord,
+    )
+    val effectiveDurationMs = episode.durationMs?.takeIf { it > 0L } ?: offlineRecord?.durationMs?.takeIf { it > 0L }
+    val resumePct = if (effectiveDurationMs != null && effectiveDurationMs > 0L && effectiveResumeMs > 0L) {
+        (effectiveResumeMs.toDouble() / effectiveDurationMs.toDouble() * 100.0).coerceIn(0.0, 100.0)
+    } else {
+        null
+    }
+    val effectivePct = maxOf(episode.playedPercentage?.coerceIn(0.0, 100.0) ?: 0.0, resumePct ?: 0.0)
+    val watched = effectivePct >= 95.0
+    val inProgress = !watched && (effectivePct > 1.0 || effectiveResumeMs > 5_000L)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -3382,6 +3692,23 @@ private fun PlayerEpisodeCompactRow(
                     MobileVectorIcon(MobileIcon.CHECK, MobileTokens.Success, size = 9.dp)
                 }
             }
+            if (inProgress) {
+                val frac = (effectivePct / 100.0).toFloat().coerceIn(0.04f, 0.98f)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(2.5.dp)
+                        .background(Color(0x55000000)),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(frac)
+                            .background(MobileTokens.AccentGold),
+                    )
+                }
+            }
         }
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             val num = episode.episodeNumber?.let { "$it. " }.orEmpty()
@@ -3419,7 +3746,7 @@ private fun PlayerEpisodeCompactRow(
                     text = when {
                         isCurrent -> "播放中"
                         watched -> "已看完"
-                        episode.resumePositionMs > 5_000L -> formatMobileTimeMs(episode.resumePositionMs)
+                        effectiveResumeMs > 5_000L -> formatMobileTimeMs(effectiveResumeMs)
                         else -> formatDurationBadge(episode.durationMs)
                     },
                     fontSize = 11.sp,

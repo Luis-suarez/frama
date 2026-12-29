@@ -25,7 +25,8 @@ object MobileTokens {
     val SurfaceHigh = Color(0xFF23232E)
     val SurfaceGlass = Color(0xD6121218)
     val SurfaceOverlay = Color(0xF5111118)
-    val PlayerCardGlass = Color(0xFF15151E) // 100% opaque obsidian glass card + subtle inner sheen eliminates 20:9 pillarbox color seam completely
+    val PlayerCardGlass = Color(0xF014141E) // Phone 20:9 subtle frosted obsidian (~94% opacity) avoiding harsh pillarbox banding
+    val PlayerCardGlassTablet = Color(0xD912121C) // Tablet 16:10 translucent obsidian glass (~85% opacity) matching DESIGN_SYSTEM.md
     val PlayerCardBackdropScrim = Color(0x29000000) // 0.16 alpha (<= 0.18 spec)
 
     val Hairline = Color(0x24FFFFFF)

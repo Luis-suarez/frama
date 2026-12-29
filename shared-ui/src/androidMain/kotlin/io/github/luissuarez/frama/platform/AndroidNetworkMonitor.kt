@@ -9,6 +9,28 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
+ * Pure network state-transition evaluator ensuring that recovering from an outage onto metered
+ * cellular (Wi-Fi -> Lost -> 5G/4G) STILL emits `notifyRecovered` (to auto-heal error screens and
+ * flush offline SQLite sync queues) alongside `notifyMeteredEntered` (to enforce cellular caps and
+ * Wi-Fi-only download pauses).
+ */
+data class NetworkTransitionDecision(
+    val notifyMeteredEntered: Boolean,
+    val notifyUnmetered: Boolean,
+    val notifyRecovered: Boolean,
+)
+
+fun evaluateNetworkTransition(
+    isUnmetered: Boolean,
+    wasMetered: Boolean,
+    hadOutage: Boolean,
+): NetworkTransitionDecision = NetworkTransitionDecision(
+    notifyMeteredEntered = !isUnmetered && !wasMetered,
+    notifyUnmetered = isUnmetered && (wasMetered || hadOutage),
+    notifyRecovered = hadOutage || (isUnmetered && wasMetered),
+)
+
+/**
  * Lightweight Android ConnectivityManager monitor that triggers offline playback queue flushing
  * when network connectivity recovers after an outage AND notifies listeners when transitioning
  * seamlessly from metered cellular (5G/4G) to unmetered Wi-Fi without an intermediate `onLost`.
@@ -74,12 +96,20 @@ class AndroidNetworkMonitor(
             val isUnmetered = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
             val wasMetered = lastObservedMetered.getAndSet(!isUnmetered)
             val hadOutage = hadLostNetwork.getAndSet(false)
-            if (isUnmetered && (wasMetered || hadOutage)) {
-                notifyUnmeteredIfDebounced()
-                notifyRecoveredIfDebounced(force = true)
-            } else if (!isUnmetered && !wasMetered) {
+            val decision = evaluateNetworkTransition(
+                isUnmetered = isUnmetered,
+                wasMetered = wasMetered,
+                hadOutage = hadOutage,
+            )
+            // Enforce metered cellular policy FIRST before triggering recovery so Wi-Fi-only
+            // downloads are paused before any network-recovery hooks run.
+            if (decision.notifyMeteredEntered) {
                 notifyMeteredEnteredIfDebounced()
-            } else if (hadOutage) {
+            }
+            if (decision.notifyUnmetered) {
+                notifyUnmeteredIfDebounced()
+            }
+            if (decision.notifyRecovered) {
                 notifyRecoveredIfDebounced(force = true)
             }
         }

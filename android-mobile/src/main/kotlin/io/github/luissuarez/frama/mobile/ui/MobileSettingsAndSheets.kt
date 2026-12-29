@@ -62,6 +62,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.role
@@ -441,7 +442,7 @@ private fun SettingsRoutesCard(
     var routeUrl by remember { mutableStateOf("") }
 
     SettingsGroupCard(
-        title = "多线路测速 · ${srv.name}",
+        title = "多线路测速",
         trailing = if (readonlyKids) {
             {
                 MobileSpecPill(text = "只读锁定", textColor = MobileTokens.TextMuted)
@@ -488,6 +489,25 @@ private fun SettingsRoutesCard(
             modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(horizontal = 2.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(mobileServerAccent(srv.serverKind)),
+                )
+                Text(
+                    text = "当前服务器：${srv.name}",
+                    fontSize = 12.sp,
+                    color = MobileTokens.TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             val probeByUrl = uiState.routeProbeResults.associateBy { it.baseUrl }
             val endpoints = uiState.serverEndpoints
             if (endpoints.isEmpty()) {
@@ -541,7 +561,7 @@ private fun SettingsRoutesCard(
                         value = routeUrl,
                         onValueChange = { routeUrl = it },
                         label = "线路地址",
-                        placeholder = "https://alt.example.com:8920",
+                        placeholder = "https://alt.home.example:8920",
                     )
                     MobilePrimaryCtaButton(
                         text = "添加备用线路",
@@ -890,6 +910,19 @@ private fun SettingsUpdateCard(
             subtitle = "MPL-2.0 源码协议与 Media3 / FFmpeg / libass / ZXing 许可声明",
             onClick = { stateHolder.openSheet(MobileSheet.LICENSES) },
         )
+        val diagSummary = uiState.playbackDiagnosticsSummary
+        val diagCount = diagSummary?.totalSamples ?: 0
+        SettingsActionRow(
+            icon = MobileIcon.INFO,
+            title = "播放故障诊断样本",
+            subtitle = when {
+                readonlyKids -> "儿童只读模式下已锁定（已记录 $diagCount 条脱敏样本）"
+                diagCount > 0 -> "本地已收集 $diagCount 条脱敏异常样本（不含片名与凭据），点按清空"
+                else -> "当前暂无播放异常样本（仅本地脱敏记录解码/网络错误码）"
+            },
+            onClick = { stateHolder.clearPlaybackDiagnosticsSamples() },
+            enabled = !readonlyKids && diagCount > 0,
+        )
     }
 }
 
@@ -909,6 +942,7 @@ fun MobileSheetHost(
             MobileSheet.PLAYER_TRACKS,
             MobileSheet.PLAYER_SPEED_SLEEP,
             MobileSheet.PLAYER_DIAGNOSTICS,
+            MobileSheet.PLAYER_OFFLINE,
         )
     ) {
         return
@@ -1835,9 +1869,10 @@ private fun OfflineManagerSheetContent(
                 .clickable {
                     stateHolder.requestToggleWifiOnlyDownload(!wifiOnly)
                 }
-                .semantics {
+                .clearAndSetSemantics {
                     role = Role.Switch
-                    contentDescription = if (wifiOnly) "仅 Wi-Fi 缓存，点按切换为允许 5G" else "允许 5G 缓存，点按切换为仅 Wi-Fi"
+                    stateDescription = if (wifiOnly) "已开启" else "已关闭"
+                    contentDescription = if (wifiOnly) "仅 Wi-Fi 缓存" else "允许 5G 缓存"
                 },
             contentAlignment = Alignment.CenterEnd,
         ) {
@@ -1894,7 +1929,7 @@ private fun OfflineManagerSheetContent(
                     if (!rec.posterUrl.isNullOrBlank()) {
                         AsyncImage(
                             model = rec.posterUrl,
-                            contentDescription = rec.title,
+                            contentDescription = null,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize(),
                         )
@@ -2805,8 +2840,24 @@ private fun KidsLibraryAuthSheetContent(
     val availableLibs = uiState.parentLibrariesForKids.ifEmpty {
         if (!uiState.kidsModeActive) uiState.homeData?.libraries.orEmpty() else emptyList()
     }
-    var selectedIds by remember(uiState.mobileSettings.kidsAllowedLibraryIds) {
-        mutableStateOf(uiState.mobileSettings.kidsAllowedLibraryIds)
+    val targetServerId = uiState.parentServerIdForKids
+        ?: (if (!uiState.kidsModeActive) uiState.activeServer?.id else null)
+    val availableLibIds = remember(availableLibs) { availableLibs.map { it.id }.toSet() }
+    val sanitizedSavedIds = remember(
+        uiState.mobileSettings.kidsAllowedLibraryIds,
+        uiState.mobileSettings.kidsAuthorizedServerId,
+        targetServerId,
+        availableLibIds,
+    ) {
+        MobileAppStateHolder.sanitizeKidsAuthorizedLibraryIds(
+            candidateIds = uiState.mobileSettings.kidsAllowedLibraryIds,
+            availableLibraryIds = availableLibIds,
+            authorizedServerId = uiState.mobileSettings.kidsAuthorizedServerId,
+            targetServerId = targetServerId,
+        )
+    }
+    var selectedIds by remember(sanitizedSavedIds, targetServerId, availableLibIds) {
+        mutableStateOf(sanitizedSavedIds)
     }
     var pinDraft by remember { mutableStateOf("") }
     var pinFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }

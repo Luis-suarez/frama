@@ -606,4 +606,211 @@ class MobileUnitTests {
         assertNotNull(unknownMsg)
         assertFalse(unknownMsg!!.contains("ERROR_CODE_"))
     }
+
+    @Test
+    fun evaluateNetworkTransitionRecoversAfterWifiOutageOntoMetered5G() {
+        // Wi-Fi -> Lost -> 5G: MUST fire BOTH metered guard AND network recovery (queue flush / error auto-heal)
+        val wifiOutageTo5G = io.github.luissuarez.frama.platform.evaluateNetworkTransition(
+            isUnmetered = false,
+            wasMetered = false,
+            hadOutage = true,
+        )
+        assertTrue(wifiOutageTo5G.notifyMeteredEntered)
+        assertFalse(wifiOutageTo5G.notifyUnmetered)
+        assertTrue(wifiOutageTo5G.notifyRecovered)
+
+        // Seamless Wi-Fi -> 5G without outage: enforce metered guard only
+        val seamlessWifiTo5G = io.github.luissuarez.frama.platform.evaluateNetworkTransition(
+            isUnmetered = false,
+            wasMetered = false,
+            hadOutage = false,
+        )
+        assertTrue(seamlessWifiTo5G.notifyMeteredEntered)
+        assertFalse(seamlessWifiTo5G.notifyUnmetered)
+        assertFalse(seamlessWifiTo5G.notifyRecovered)
+
+        // 5G -> Lost -> 5G: recover without re-triggering metered-entered banner
+        val fiveGOutageTo5G = io.github.luissuarez.frama.platform.evaluateNetworkTransition(
+            isUnmetered = false,
+            wasMetered = true,
+            hadOutage = true,
+        )
+        assertFalse(fiveGOutageTo5G.notifyMeteredEntered)
+        assertFalse(fiveGOutageTo5G.notifyUnmetered)
+        assertTrue(fiveGOutageTo5G.notifyRecovered)
+
+        // 5G -> Wi-Fi: resume unmetered downloads & recover
+        val fiveGToWifi = io.github.luissuarez.frama.platform.evaluateNetworkTransition(
+            isUnmetered = true,
+            wasMetered = true,
+            hadOutage = false,
+        )
+        assertFalse(fiveGToWifi.notifyMeteredEntered)
+        assertTrue(fiveGToWifi.notifyUnmetered)
+        assertTrue(fiveGToWifi.notifyRecovered)
+    }
+
+    @Test
+    fun sanitizeKidsAuthorizedLibraryIdsClearsCrossServerAndDeletedLibraries() {
+        // Switching server from srvA -> srvB must wipe stale srvA library IDs completely
+        assertEquals(
+            emptySet<String>(),
+            MobileAppStateHolder.sanitizeKidsAuthorizedLibraryIds(
+                candidateIds = setOf("lib-a1", "lib-a2"),
+                availableLibraryIds = setOf("lib-b1", "lib-b2"),
+                authorizedServerId = "srv-a",
+                targetServerId = "srv-b",
+            ),
+        )
+        // Same server after remote library deletion must drop zombie IDs and preserve live IDs
+        assertEquals(
+            setOf("lib-a1"),
+            MobileAppStateHolder.sanitizeKidsAuthorizedLibraryIds(
+                candidateIds = setOf("lib-a1", "lib-deleted"),
+                availableLibraryIds = setOf("lib-a1", "lib-a3"),
+                authorizedServerId = "srv-a",
+                targetServerId = "srv-a",
+            ),
+        )
+    }
+
+    @Test
+    fun computeMobileSrtSubtitleBottomPaddingDecouplesFromAssLiftWhileKeepingTvUnchanged() {
+        val mobileLandscapeSrt = io.github.luissuarez.frama.player.computeMobileSrtSubtitleBottomPadding(
+            baseFraction = 0.08f,
+            controlsOverlayLift = 0.36f,
+            isMobileDevice = true,
+        )
+        assertTrue(
+            mobileLandscapeSrt in 0.21f..0.23f,
+            "Mobile SRT lift should stay compact above seekbar (actual=$mobileLandscapeSrt)",
+        )
+
+        val tvLegacySrt = io.github.luissuarez.frama.player.computeMobileSrtSubtitleBottomPadding(
+            baseFraction = 0.08f,
+            controlsOverlayLift = 0.36f,
+            isMobileDevice = false,
+        )
+        assertEquals(0.36f, tvLegacySrt, 0.001f)
+    }
+
+    @Test
+    fun shouldAutoEnterMobilePipRejectsErrorEndedAndPausedStates() {
+        assertTrue(
+            MobileMainActivity.shouldAutoEnterMobilePip(
+                inPlayer = true,
+                hasPlayerError = false,
+                playWhenReady = true,
+                transport = io.github.luissuarez.frama.player.TransportState.PLAYING,
+                audioOnlyMode = false,
+                autoPipEnabled = true,
+            ),
+        )
+        assertFalse(
+            MobileMainActivity.shouldAutoEnterMobilePip(
+                inPlayer = true,
+                hasPlayerError = true,
+                playWhenReady = true,
+                transport = io.github.luissuarez.frama.player.TransportState.ERROR,
+                audioOnlyMode = false,
+                autoPipEnabled = true,
+            ),
+        )
+        assertFalse(
+            MobileMainActivity.shouldAutoEnterMobilePip(
+                inPlayer = true,
+                hasPlayerError = false,
+                playWhenReady = true,
+                transport = io.github.luissuarez.frama.player.TransportState.ENDED,
+                audioOnlyMode = false,
+                autoPipEnabled = true,
+            ),
+        )
+        assertFalse(
+            MobileMainActivity.shouldAutoEnterMobilePip(
+                inPlayer = true,
+                hasPlayerError = false,
+                playWhenReady = true,
+                transport = io.github.luissuarez.frama.player.TransportState.PAUSED,
+                audioOnlyMode = false,
+                autoPipEnabled = true,
+            ),
+        )
+    }
+
+    @Test
+    fun resolveEffectiveEpisodeResumeMsAndPickBestEpisodeMergeOfflineProgress() {
+        val offlineDone = OfflineDownloadRecord(
+            key = "p1::s1::show::ep2",
+            profileId = "p1",
+            serverId = "s1",
+            itemId = "show",
+            episodeId = "ep2",
+            mediaSourceId = "ms1",
+            title = "星环纪元",
+            subtitle = "S01E02",
+            posterUrl = null,
+            localFilePath = "/tmp/ep2.media",
+            durationMs = 1_200_000L,
+            lastPositionMs = 300_000L,
+            status = OfflineDownloadStatus.COMPLETED,
+        )
+        assertEquals(
+            300_000L,
+            MobileAppStateHolder.resolveEffectiveEpisodeResumeMs(cloudResumeMs = 0L, offlineRecord = offlineDone),
+        )
+        val ep1 = EpisodeItem(
+            id = "ep1",
+            title = "第 1 集",
+            seasonNumber = 1,
+            episodeNumber = 1,
+            overview = null,
+            posterUrl = null,
+            durationMs = 1_200_000L,
+            resumePositionMs = 0L,
+            playedPercentage = null,
+        )
+        val ep2 = EpisodeItem(
+            id = "ep2",
+            title = "第 2 集",
+            seasonNumber = 1,
+            episodeNumber = 2,
+            overview = null,
+            posterUrl = null,
+            durationMs = 1_200_000L,
+            resumePositionMs = 0L,
+            playedPercentage = null,
+        )
+        // Offline / Kids Readonly Borrow: ep1 finished offline (98%), ep2 in progress offline (300s) -> picks ep2!
+        val picked = MobileAppStateHolder.pickBestEpisodeFromList(
+            episodes = listOf(ep1, ep2),
+            offlineResumeByEpisodeId = mapOf("ep1" to 1_180_000L, "ep2" to 300_000L),
+        )
+        assertEquals("ep2", picked?.id)
+    }
+
+    @Test
+    fun clampParentalLockoutRemainingMsGuardsAgainstWallClockJumps() {
+        assertEquals(
+            30_000L,
+            MobileAppStateHolder.clampParentalLockoutRemainingMs(
+                lockoutUntilWallMs = 1_000_000L + 3_600_000L,
+                nowWallMs = 1_000_000L,
+            ),
+        )
+        assertEquals(
+            0L,
+            MobileAppStateHolder.clampParentalLockoutRemainingMs(
+                lockoutUntilWallMs = 999_000L,
+                nowWallMs = 1_000_000L,
+            ),
+        )
+        assertEquals(
+            12_500L,
+            MobileAppStateHolder.clampParentalLockoutRemainingMs(
+                lockoutUntilWallMs = 1_012_500L,
+                nowWallMs = 1_000_000L,
+            ),
+        )
+    }
 }

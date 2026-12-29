@@ -16,9 +16,11 @@ import io.github.luissuarez.frama.player.selectEffectivePlaybackUrl
 import io.github.luissuarez.frama.player.selectEffectiveSubtitleUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -64,6 +66,7 @@ class MobileOfflineDownloadManager(
     val records: StateFlow<Map<String, OfflineDownloadRecord>> = _records.asStateFlow()
 
     private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val drainingJobs = ConcurrentHashMap<String, Job>()
     private val activeCalls = ConcurrentHashMap<String, Call>()
     // Cap concurrent offline media downloads to 2 streams so batch "Cache Season" stays friendly
     // to Emby/Jellyfin/Plex/fnOS server rate limits and avoids bandwidth thrashing.
@@ -209,7 +212,10 @@ class MobileOfflineDownloadManager(
                 persist = false,
             )
             activeCalls.remove(key)?.cancel()
-            activeJobs.remove(key)?.cancel()
+            activeJobs.remove(key)?.let { oldJob ->
+                drainingJobs[key] = oldJob
+                oldJob.cancel()
+            }
         }
         if (targets.isNotEmpty()) {
             persistIndexSync()
@@ -243,7 +249,10 @@ class MobileOfflineDownloadManager(
                 persist = false,
             )
             activeCalls.remove(key)?.cancel()
-            activeJobs.remove(key)?.cancel()
+            activeJobs.remove(key)?.let { oldJob ->
+                drainingJobs[key] = oldJob
+                oldJob.cancel()
+            }
         }
         if (targets.isNotEmpty()) {
             persistIndexSync()
@@ -272,7 +281,10 @@ class MobileOfflineDownloadManager(
                 persist = false,
             )
             activeCalls.remove(key)?.cancel()
-            activeJobs.remove(key)?.cancel()
+            activeJobs.remove(key)?.let { oldJob ->
+                drainingJobs[key] = oldJob
+                oldJob.cancel()
+            }
         }
         if (activeKeys.isNotEmpty()) {
             persistIndexSync()
@@ -356,10 +368,18 @@ class MobileOfflineDownloadManager(
         upsertRecord(initialRecord)
         notifyActiveDownloads()
 
-        val job = scope.launch(Dispatchers.IO) {
+        val priorDrainingJob = drainingJobs[key]
+        lateinit var selfJob: Job
+        val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             var relayClientSessionId: String? = null
             var httpHandle: EmbyOriginSafeHttp.MediaHttpClientHandle? = null
+            var currentCall: Call? = null
             try {
+                // Wait for any concurrently cancelled predecessor job on the same key to exit its
+                // FileOutputStream & finally block before acquiring the permit so `.part` is NEVER double-written.
+                if (priorDrainingJob != null && priorDrainingJob !== selfJob) {
+                    runCatching { priorDrainingJob.cancelAndJoin() }
+                }
                 downloadSemaphore.withPermit {
                 coroutineContext.ensureActive()
                 val preStatus = _records.value[key]?.status
@@ -426,10 +446,12 @@ class MobileOfflineDownloadManager(
                         reqBuilder.header("Range", "bytes=$resumeOffset-")
                     }
                     val call = sessionHandle.client.newCall(reqBuilder.build())
+                    currentCall = call
                     activeCalls[key] = call
                     coroutineContext.ensureActive()
                     if (_records.value[key]?.status != OfflineDownloadStatus.DOWNLOADING) {
                         call.cancel()
+                        activeCalls.remove(key, call)
                         return@withPermit
                     }
 
@@ -659,8 +681,9 @@ class MobileOfflineDownloadManager(
                     }
                 }
             } finally {
-                activeCalls.remove(key)
-                activeJobs.remove(key)
+                currentCall?.let { activeCalls.remove(key, it) }
+                activeJobs.remove(key, selfJob)
+                drainingJobs.remove(key, selfJob)
                 httpHandle?.close()
                 notifyActiveDownloads()
                 relayClientSessionId?.let { cid ->
@@ -673,7 +696,9 @@ class MobileOfflineDownloadManager(
                 }
             }
         }
+        selfJob = job
         activeJobs[key] = job
+        job.start()
         return null
     }
 
@@ -690,13 +715,19 @@ class MobileOfflineDownloadManager(
             ),
         )
         activeCalls.remove(key)?.cancel()
-        activeJobs.remove(key)?.cancel()
+        activeJobs.remove(key)?.let { oldJob ->
+            drainingJobs[key] = oldJob
+            oldJob.cancel()
+        }
         notifyActiveDownloads()
     }
 
     fun cancelAndDelete(key: String) {
         activeCalls.remove(key)?.cancel()
-        activeJobs.remove(key)?.cancel()
+        activeJobs.remove(key)?.let { oldJob ->
+            drainingJobs[key] = oldJob
+            oldJob.cancel()
+        }
         val existing = _records.value[key]
         if (existing != null) {
             val mediaFile = File(existing.localFilePath)
@@ -831,6 +862,7 @@ class MobileOfflineDownloadManager(
                     val req = Request.Builder().url(url).build()
                     val subCall = httpHandle.client.newCall(req)
                     activeCalls[key] = subCall
+                    try {
                     subCall.execute().use { resp ->
                         if (!resp.isSuccessful) return@use false
                         val body = resp.body ?: return@use false
@@ -867,6 +899,9 @@ class MobileOfflineDownloadManager(
                             }
                         }
                         written > 0L
+                    }
+                    } finally {
+                        activeCalls.remove(key, subCall)
                     }
                 } catch (ce: CancellationException) {
                     throw ce

@@ -137,7 +137,7 @@ enum class ServerKind(
         storageKey = "emby",
         displayLabel = "Emby",
         shortBadge = "Emby",
-        urlHint = "https://emby.example.com:8920",
+        urlHint = "https://cinema.home.example:8920",
     ),
     JELLYFIN(
         storageKey = "jellyfin",

@@ -452,9 +452,16 @@ class MobileMainActivity : ComponentActivity() {
         super.onUserLeaveHint()
         val holder = stateHolder ?: return
         val st = holder.uiState.value
-        val playing = playerEngine?.state?.value?.playWhenReady == true &&
-            playerEngine?.state?.value?.transport != TransportState.IDLE
-        if (st.route is MobileRoute.Player && playing && !st.audioOnlyMode && st.mobileSettings.autoPipOnBackground) {
+        val engineState = playerEngine?.state?.value
+        if (shouldAutoEnterMobilePip(
+                inPlayer = st.route is MobileRoute.Player,
+                hasPlayerError = st.playerError != null || engineState?.errorMessage != null,
+                playWhenReady = engineState?.playWhenReady == true,
+                transport = engineState?.transport ?: TransportState.IDLE,
+                audioOnlyMode = st.audioOnlyMode,
+                autoPipEnabled = st.mobileSettings.autoPipOnBackground,
+            )
+        ) {
             enterMobilePipIfEligible()
         }
     }
@@ -637,10 +644,15 @@ class MobileMainActivity : ComponentActivity() {
 
     private fun buildPipParams(forceDisable: Boolean): PictureInPictureParams {
         val st = stateHolder?.uiState?.value
+        val engineState = playerEngine?.state?.value
         val inPlayer = !forceDisable && st?.route is MobileRoute.Player
-        val isPlaying = inPlayer &&
-            playerEngine?.state?.value?.playWhenReady == true &&
-            playerEngine?.state?.value?.transport != TransportState.IDLE
+        val hasError = st?.playerError != null || engineState?.errorMessage != null
+        val isPlaying = isPlaybackActiveForPip(
+            inPlayer = inPlayer,
+            hasPlayerError = hasError,
+            playWhenReady = engineState?.playWhenReady == true,
+            transport = engineState?.transport ?: TransportState.IDLE,
+        )
         val rewindIntent = PendingIntent.getBroadcast(
             this,
             100,
@@ -685,10 +697,14 @@ class MobileMainActivity : ComponentActivity() {
             .setAspectRatio(resolvePipAspectRatio())
             .setActions(actions)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val autoEnter = inPlayer &&
-                isPlaying &&
-                st?.audioOnlyMode == false &&
-                st.mobileSettings.autoPipOnBackground
+            val autoEnter = shouldAutoEnterMobilePip(
+                inPlayer = inPlayer,
+                hasPlayerError = hasError,
+                playWhenReady = engineState?.playWhenReady == true,
+                transport = engineState?.transport ?: TransportState.IDLE,
+                audioOnlyMode = st?.audioOnlyMode == true,
+                autoPipEnabled = st?.mobileSettings?.autoPipOnBackground == true,
+            )
             builder.setAutoEnterEnabled(autoEnter)
             builder.setSeamlessResizeEnabled(true)
         }
@@ -708,6 +724,32 @@ class MobileMainActivity : ComponentActivity() {
     companion object {
         private const val ACTION_PIP_TOGGLE_PLAY = "io.github.luissuarez.frama.mobile.ACTION_PIP_TOGGLE_PLAY"
         private const val ACTION_PIP_REWIND_10 = "io.github.luissuarez.frama.mobile.ACTION_PIP_REWIND_10"
+
+        internal fun isPlaybackActiveForPip(
+            inPlayer: Boolean,
+            hasPlayerError: Boolean,
+            playWhenReady: Boolean,
+            transport: TransportState,
+        ): Boolean = inPlayer &&
+            !hasPlayerError &&
+            playWhenReady &&
+            (transport == TransportState.PLAYING ||
+                transport == TransportState.BUFFERING ||
+                transport == TransportState.READY)
+
+        internal fun shouldAutoEnterMobilePip(
+            inPlayer: Boolean,
+            hasPlayerError: Boolean,
+            playWhenReady: Boolean,
+            transport: TransportState,
+            audioOnlyMode: Boolean,
+            autoPipEnabled: Boolean,
+        ): Boolean = isPlaybackActiveForPip(
+            inPlayer = inPlayer,
+            hasPlayerError = hasPlayerError,
+            playWhenReady = playWhenReady,
+            transport = transport,
+        ) && !audioOnlyMode && autoPipEnabled
         private const val ACTION_PIP_FORWARD_10 = "io.github.luissuarez.frama.mobile.ACTION_PIP_FORWARD_10"
     }
 }
