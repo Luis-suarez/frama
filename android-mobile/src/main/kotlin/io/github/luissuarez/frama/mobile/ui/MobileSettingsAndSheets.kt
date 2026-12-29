@@ -1358,9 +1358,11 @@ private fun AddServerSheetContent(
     var plexDiscoveredToken by remember { mutableStateOf<String?>(null) }
     var plexDiscoveredServers by remember { mutableStateOf<List<PlexDiscoveredServer>>(emptyList()) }
     var showManualPlexForm by remember { mutableStateOf(false) }
+    var activeImportDraft by remember { mutableStateOf<ImportedServerHint?>(null) }
 
     LaunchedEffect(Unit) {
         stateHolder.consumePendingAddServerDraft()?.let { draft ->
+            activeImportDraft = draft
             selectedKind = draft.serverKind
             displayName = draft.name
             serverUrl = draft.baseUrl
@@ -1368,7 +1370,12 @@ private fun AddServerSheetContent(
             if (draft.serverKind == ServerKind.PLEX) {
                 showManualPlexForm = true
             }
-            feedback = true to "已从加密配置包带入「${draft.name}」，请输入密码或令牌完成登录"
+            val extraCount = MobileAppStateHolder.extractSecondaryImportEndpointUrls(
+                primaryUrl = draft.baseUrl,
+                candidateUrls = draft.endpointUrls,
+            ).size
+            val routeSuffix = if (extraCount > 0) "（登录成功后自动同步 $extraCount 条备用线路）" else ""
+            feedback = true to "已从加密配置包带入「${draft.name}」$routeSuffix，请输入密码或令牌完成登录"
         }
         lanDiscovery.startScan()
     }
@@ -1708,7 +1715,7 @@ private fun AddServerSheetContent(
                         feedback = null
                         stateHolder.launchAction {
                             stateHolder.addAndLoginServer(
-                                ServerLoginRequest(
+                                request = ServerLoginRequest(
                                     serverKind = ServerKind.PLEX,
                                     serverUrl = serverUrl.trim(),
                                     username = "Plex",
@@ -1716,6 +1723,8 @@ private fun AddServerSheetContent(
                                     displayName = displayName.trim().takeIf { it.isNotEmpty() },
                                     proxyUrl = null,
                                 ),
+                                extraEndpointUrls = activeImportDraft?.endpointUrls.orEmpty(),
+                                matchedImportHint = activeImportDraft,
                             ).onSuccess { srv ->
                                 busy = false
                                 stateHolder.showToast("已接入 Plex：${srv.name}")
@@ -1816,7 +1825,7 @@ private fun AddServerSheetContent(
                     feedback = null
                     stateHolder.launchAction {
                         stateHolder.addAndLoginServer(
-                            ServerLoginRequest(
+                            request = ServerLoginRequest(
                                 serverKind = selectedKind,
                                 serverUrl = serverUrl.trim(),
                                 username = username.trim(),
@@ -1824,6 +1833,8 @@ private fun AddServerSheetContent(
                                 displayName = displayName.trim().takeIf { it.isNotEmpty() },
                                 proxyUrl = null,
                             ),
+                            extraEndpointUrls = activeImportDraft?.endpointUrls.orEmpty(),
+                            matchedImportHint = activeImportDraft,
                         ).onSuccess { srv ->
                             busy = false
                             stateHolder.showToast("已连接服务器：${srv.name}")
@@ -2490,12 +2501,13 @@ private fun ProtocolKindSelector(
 @Composable
 private fun ConfigTransferSheetContent(stateHolder: MobileAppStateHolder) {
     val context = LocalContext.current
+    val uiState by stateHolder.uiState.collectAsState()
     var exportPass by remember { mutableStateOf("") }
     var exportedCode by remember { mutableStateOf<String?>(null) }
     var importPayload by remember { mutableStateOf("") }
     var importPass by remember { mutableStateOf("") }
     var feedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
-    var importedPendingServers by remember { mutableStateOf<List<ImportedServerHint>>(emptyList()) }
+    val importedPendingServers = uiState.importedPendingServers
 
     Text(
         text = "可导出或导入加密配置包（不含账号密码）。若包含电视专用代理，导入手机时将自动移除并沿用系统网络。",
@@ -2546,7 +2558,7 @@ private fun ConfigTransferSheetContent(stateHolder: MobileAppStateHolder) {
         onClick = {
             stateHolder.launchAction {
                 stateHolder.importEncryptedConfigStripTvProxies(importPayload, importPass).onSuccess { report ->
-                    importedPendingServers = report.pendingServers
+                    stateHolder.setImportedPendingServers(report.pendingServers)
                     val strippedNote = if (report.strippedTvProxyCount > 0) {
                         "；已自动移除 ${report.strippedTvProxyCount} 条电视代理"
                     } else {
@@ -2588,8 +2600,13 @@ private fun ConfigTransferSheetContent(stateHolder: MobileAppStateHolder) {
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    val extraRouteCount = MobileAppStateHolder.extractSecondaryImportEndpointUrls(
+                        primaryUrl = hint.baseUrl,
+                        candidateUrls = hint.endpointUrls,
+                    ).size
+                    val routeHint = if (extraRouteCount > 0) " · 含 $extraRouteCount 条备用线路" else ""
                     Text(
-                        text = "${hint.username} · ${hint.baseUrl}",
+                        text = "${hint.username} · ${hint.baseUrl}$routeHint",
                         fontSize = 11.5.sp,
                         color = MobileTokens.TextMuted,
                         maxLines = 1,
@@ -2730,6 +2747,13 @@ private fun OtaUpdateSheetContent(
                 )
             }
         }
+    }
+    if (!isDownloading && info?.hasUpdate == true) {
+        MobileTonalButton(
+            text = "忽略此版本（v${info.latestVersion}）",
+            onClick = stateHolder::dismissCurrentUpdateVersion,
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 

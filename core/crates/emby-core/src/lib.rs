@@ -621,6 +621,24 @@ impl EmbyCore {
             .store(enabled, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Atomically lock read-only Kids borrow mode, switch to the personal profile, and activate
+    /// ONLY the explicitly authorized server on a single serialized SQLite connection.
+    /// If the authorized server is missing or any step fails, rolls back to `fallback_kids_profile_id`
+    /// and clears `kids_readonly_borrow` so there is ZERO concurrent write window and ZERO self-lock.
+    pub async fn enter_kids_readonly_borrow(
+        &self,
+        personal_profile_id: String,
+        authorized_server_id: String,
+        fallback_kids_profile_id: String,
+    ) -> Result<Vec<ServerProfile>, CoreError> {
+        self.enter_kids_readonly_borrow_impl(
+            personal_profile_id,
+            authorized_server_id,
+            fallback_kids_profile_id,
+        )
+        .await
+    }
+
     pub fn allocate_client_playback_seq(&self) -> u64 {
         self.sessions.allocate_monotonic_seq()
     }

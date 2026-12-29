@@ -86,6 +86,59 @@ impl EmbyCore {
         Ok(UserProfile::from(switched))
     }
 
+    pub(crate) async fn enter_kids_readonly_borrow_impl(
+        &self,
+        personal_profile_id: String,
+        authorized_server_id: String,
+        fallback_kids_profile_id: String,
+    ) -> Result<Vec<ServerProfile>, CoreError> {
+        let clean_personal = personal_profile_id.trim().to_string();
+        let clean_server = authorized_server_id.trim().to_string();
+        let clean_kids = fallback_kids_profile_id.trim().to_string();
+        if clean_personal.is_empty() || clean_server.is_empty() || clean_kids.is_empty() {
+            return Err(CoreError::InvalidInput {
+                detail: "儿童只读借用参数不能为空".to_string(),
+            });
+        }
+        // Arm read-only borrow guard BEFORE touching active profile/server so concurrent coroutines
+        // can NEVER slip a mutation onto Personal Space during the switch.
+        self.kids_readonly_borrow
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let now = now_epoch_secs();
+        let result = self
+            .store
+            .run(move |db| {
+                db.switch_active_profile(&clean_personal, now)?;
+                if let Err(err) = db.switch_active_server(&clean_server) {
+                    let _ = db.switch_active_profile(&clean_kids, now);
+                    return Err(err);
+                }
+                let summaries = db.list_server_summaries()?;
+                let active_matches = summaries
+                    .iter()
+                    .any(|row| row.is_active && row.id == clean_server);
+                if !active_matches {
+                    let _ = db.switch_active_profile(&clean_kids, now);
+                    return Err(emby_store::StoreError::NotFound(clean_server));
+                }
+                Ok(summaries)
+            })
+            .await;
+
+        match result {
+            Ok(rows) => {
+                self.media_relay.revoke_all();
+                Ok(rows.into_iter().map(ServerProfile::from).collect())
+            }
+            Err(err) => {
+                self.kids_readonly_borrow
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                self.media_relay.revoke_all();
+                Err(CoreError::from(err))
+            }
+        }
+    }
+
     pub(crate) async fn delete_profile_impl(&self, profile_id: String) -> Result<(), CoreError> {
         self.ensure_not_kids_readonly_borrow()?;
         let clean = profile_id.trim().to_string();

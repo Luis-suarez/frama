@@ -503,7 +503,9 @@ private fun MobileRouteContent(
             offlineRecords = allOffline,
             isTablet = isTablet,
             onBack = { stateHolder.navigateBack() },
-            onPlay = { itemId, sourceId -> stateHolder.playItem(itemId, sourceId) },
+            onPlay = { itemId, sourceId, startFromBeginning ->
+                stateHolder.playItem(itemId, sourceId, startFromBeginning = startFromBeginning)
+            },
             onToggleFavorite = stateHolder::toggleDetailFavorite,
             onTogglePlayed = stateHolder::toggleDetailPlayed,
             onDownloadItem = { ep, sourceId, preferredName, preferredBadge ->

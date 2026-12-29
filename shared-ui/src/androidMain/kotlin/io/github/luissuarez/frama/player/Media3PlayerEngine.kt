@@ -945,6 +945,7 @@ class Media3PlayerEngine(
                         currentSubtitleAppearance.bottomPaddingFraction,
                         currentOverlayLift,
                         isMobileDevice = isMobileDevice,
+                        fontScale = currentSubtitleFontScale(),
                     ),
                 )
                 if (lastRawCues.isNotEmpty()) {
@@ -1164,6 +1165,18 @@ class Media3PlayerEngine(
         }
     }
 
+    override fun refreshSubtitleBounds() {
+        runOnMain {
+            boundSubtitleView?.let { applySubtitleHorizontalAvoidanceInternal(it, currentSubtitleEndAvoidancePx) }
+            boundAssOverlayContainer?.let { applyAssHorizontalAvoidanceInternal(it, currentSubtitleEndAvoidancePx) }
+        }
+    }
+
+    private fun currentSubtitleFontScale(): Float =
+        (boundSubtitleView?.context?.resources?.configuration?.fontScale
+            ?: appContext.resources.configuration.fontScale)
+            .coerceIn(1.0f, 1.35f)
+
     private fun computeEffectiveSubtitleTextFraction(endPaddingPx: Int): Float {
         val baseFraction = if (isMobileDevice) {
             if (endPaddingPx > 0) 0.045f else 0.052f
@@ -1173,9 +1186,7 @@ class Media3PlayerEngine(
         // SubtitleView.setFractionalTextSize uses FRACTIONAL_IGNORE_PADDING (physical viewport height
         // fraction, ignoring sp fontScale). Apply a restrained fontScale boost on mobile so 1.3x
         // accessibility font enlarges SRT captions legibly without ballooning across 80% of video width.
-        val fontScale = (boundSubtitleView?.context?.resources?.configuration?.fontScale
-            ?: appContext.resources.configuration.fontScale)
-            .coerceIn(1.0f, 1.35f)
+        val fontScale = currentSubtitleFontScale()
         val fontBoost = if (isMobileDevice) {
             1.0f + (fontScale - 1.0f) * 0.22f
         } else {
@@ -1187,10 +1198,40 @@ class Media3PlayerEngine(
 
     private fun applySubtitleHorizontalAvoidanceInternal(view: SubtitleView, endPaddingPx: Int) {
         val lp = view.layoutParams as? FrameLayout.LayoutParams ?: return
-        val safeStartPx = if (endPaddingPx > 0) (16f * appContext.resources.displayMetrics.density).toInt() else 0
+        val density = appContext.resources.displayMetrics.density
+        val rootView = view.parent as? View
+        val aspectView = boundAssOverlayContainer?.parent as? View
+        val rootW = rootView?.width ?: 0
+        // Keep mobile SRT/VTT/PGS captions strictly inside BOTH the visible 16:9 video frame
+        // (aspectFrame left/right bounds) AND physical displayCutout safe insets so captions NEVER
+        // bleed into black pillarboxes or collide with front camera cutouts when side cards open.
+        val aspectLeftPx = if (isMobileDevice && aspectView != null && aspectView.width > 0 && rootW > 0) {
+            aspectView.left.coerceAtLeast(0)
+        } else {
+            0
+        }
+        val aspectRightGapPx = if (isMobileDevice && aspectView != null && aspectView.width > 0 && rootW > 0) {
+            (rootW - aspectView.right).coerceAtLeast(0)
+        } else {
+            0
+        }
+        val cutout = if (isMobileDevice) view.rootWindowInsets?.displayCutout else null
+        val leftCutoutPx = cutout?.safeInsetLeft ?: 0
+        val rightCutoutPx = cutout?.safeInsetRight ?: 0
+        val marginPadPx = if (endPaddingPx > 0) (12f * density).toInt() else (8f * density).toInt()
+        val safeStartPx = if (isMobileDevice) {
+            maxOf(aspectLeftPx, leftCutoutPx) + marginPadPx
+        } else {
+            if (endPaddingPx > 0) (16f * density).toInt() else 0
+        }
+        val safeEndPx = if (isMobileDevice) {
+            maxOf(endPaddingPx, maxOf(aspectRightGapPx, rightCutoutPx) + marginPadPx)
+        } else {
+            endPaddingPx
+        }
         var changed = false
-        if (lp.marginEnd != endPaddingPx) {
-            lp.marginEnd = endPaddingPx
+        if (lp.marginEnd != safeEndPx) {
+            lp.marginEnd = safeEndPx
             changed = true
         }
         if (lp.marginStart != safeStartPx) {
@@ -1374,6 +1415,7 @@ class Media3PlayerEngine(
                 appearance.bottomPaddingFraction,
                 currentOverlayLift,
                 isMobileDevice = isMobileDevice,
+                fontScale = currentSubtitleFontScale(),
             ),
         )
         if (lastRawCues.isNotEmpty()) {
@@ -1396,6 +1438,7 @@ class Media3PlayerEngine(
             currentSubtitleAppearance.bottomPaddingFraction,
             currentOverlayLift,
             isMobileDevice = isMobileDevice,
+            fontScale = currentSubtitleFontScale(),
         )
         val scale = currentSubtitleAppearance.scale
         val preset = currentSubtitleAppearance.stylePreset

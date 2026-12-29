@@ -88,7 +88,7 @@ fun MobileDetailScreen(
     offlineRecords: Map<String, OfflineDownloadRecord>,
     isTablet: Boolean,
     onBack: () -> Unit,
-    onPlay: (itemId: String, mediaSourceId: String?) -> Unit,
+    onPlay: (itemId: String, mediaSourceId: String?, startFromBeginning: Boolean) -> Unit,
     onToggleFavorite: () -> Unit,
     onTogglePlayed: () -> Unit,
     onDownloadItem: (EpisodeItem?, String?, String?, String?) -> Unit,
@@ -210,9 +210,11 @@ fun MobileDetailScreen(
     // Unified play / download / source-selection lambdas shared by Tablet & Phone layouts
     // so dual-layout action semantics can NEVER drift (eliminates mobile source selection bug).
     val handlePrimaryPlay: () -> Unit = {
+        val restartWatchedStandalone = !isSeries && detail.isPlayed
         onPlay(
             primaryPlayTargetId,
             if (!userExplicitlySelectedSource) null else selectedSourceId,
+            restartWatchedStandalone,
         )
     }
     val handlePrimaryDownload: () -> Unit = {
@@ -235,7 +237,7 @@ fun MobileDetailScreen(
     }
     val handlePlayEpisode: (EpisodeItem) -> Unit = { ep ->
         val epSourceId = if (userExplicitlySelectedSource && ep.id == primaryEpisode?.id) selectedSourceId else null
-        onPlay(ep.id, epSourceId)
+        onPlay(ep.id, epSourceId, false)
     }
     val handleDownloadEpisode: (EpisodeItem) -> Unit = { ep ->
         val epKey = offlineIsolationKey(profileId, serverId, seriesId.orEmpty(), ep.id)
@@ -472,7 +474,7 @@ fun MobileDetailScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(308.dp)
+                            .height(266.dp)
                             .background(MobileTokens.Surface),
                     ) {
                         val heroArt = detail.backdropUrl ?: detail.posterUrl
@@ -504,7 +506,6 @@ fun MobileDetailScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .offset(y = (-42).dp)
                             .padding(horizontal = 16.dp + cutoutHorizontal),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                     ) {

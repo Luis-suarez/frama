@@ -7320,11 +7320,14 @@ async fn offline_cached_progress_and_online_session_share_monotonic_seq_and_kids
         )
         .route(
             "/Users/AuthenticateByName",
-            post(|| async {
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let is_second = body.get("Username").and_then(|v| v.as_str()) == Some("alice-second");
+                let uid = if is_second { "u-seq-2" } else { "u-seq" };
+                let uname = if is_second { "alice-second" } else { "viewer" };
                 Json(serde_json::json!({
                     "AccessToken": "tok-seq",
                     "ServerId": "emby-seq-srv",
-                    "User": { "Id": "u-seq", "Name": "viewer" }
+                    "User": { "Id": uid, "Name": uname }
                 }))
             }),
         )
@@ -7522,6 +7525,63 @@ async fn offline_cached_progress_and_online_session_share_monotonic_seq_and_kids
         "Kids read-only borrow mode must leave parent resume progress untouched"
     );
     assert_eq!(plan3.custom_intro_end_ms, None);
+
+    // 4. Atomic multi-server Kids readonly borrow:
+    //    Personal space has 2 servers (srv1 & srv2; active = srv2). Entering atomic Kids readonly
+    //    borrow for non-active srv1 MUST succeed without self-locking, activate srv1, and enforce
+    //    read-only protection; requesting a nonexistent server MUST roll back to Kids profile.
+    let srv2 = core
+        .add_and_login_server(ServerLoginInput {
+            server_kind: ServerKind::Jellyfin,
+            server_url: srv.base_url.clone(),
+            username: "alice-second".into(),
+            password: "pw".into(),
+            display_name: Some("Second Server".into()),
+            proxy_url: None,
+        })
+        .await
+        .unwrap();
+    assert_ne!(srv.id, srv2.id);
+    let profiles = core.list_profiles().await.unwrap();
+    let personal_id = profiles.iter().find(|p| p.is_active).unwrap().id.clone();
+    let kids_prof = core.create_profile("儿童模式".into()).await.unwrap();
+    core.switch_profile(kids_prof.id.clone()).await.unwrap();
+
+    // Missing server fails closed, rolls back to Kids profile, and releases borrow lock.
+    let missing_borrow = core
+        .enter_kids_readonly_borrow(
+            personal_id.clone(),
+            "nonexistent-srv".into(),
+            kids_prof.id.clone(),
+        )
+        .await;
+    assert!(missing_borrow.is_err());
+    assert_eq!(
+        core.list_profiles()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.is_active)
+            .unwrap()
+            .id,
+        kids_prof.id
+    );
+
+    // Valid non-active personal server srv succeeds atomically with readonly lock armed.
+    let borrowed_servers = core
+        .enter_kids_readonly_borrow(personal_id.clone(), srv.id.clone(), kids_prof.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        borrowed_servers.iter().find(|s| s.is_active).map(|s| s.id.as_str()),
+        Some(srv.id.as_str()),
+        "atomic kids borrow must activate authorized non-active server srv"
+    );
+    assert!(
+        core.switch_active_server(srv2.id.clone()).await.is_err(),
+        "subsequent switch_active_server must remain blocked while readonly borrow is armed"
+    );
+    core.set_kids_readonly_borrow_mode(false);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

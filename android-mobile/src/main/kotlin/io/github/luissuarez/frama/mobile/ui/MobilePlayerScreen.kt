@@ -585,7 +585,7 @@ fun MobilePlayerScreen(
                                         if (!change.pressed) {
                                             if (axis != PlayerDragAxis.NONE || engagedHoldHere) {
                                                 change.consume()
-                                                suppressTapUntilUptimeMs = SystemClock.uptimeMillis() + 420L
+                                                suppressTapUntilUptimeMs = SystemClock.uptimeMillis() + 180L
                                             }
                                             if (axis == PlayerDragAxis.HORIZONTAL_SEEK && pendingSeekMs != null) {
                                                 val commitMs = pendingSeekMs!!
@@ -678,11 +678,11 @@ fun MobilePlayerScreen(
                                     holdTimerJob?.cancel()
                                     if (engagedHoldHere) {
                                         holdFast2x = false
-                                        suppressTapUntilUptimeMs = SystemClock.uptimeMillis() + 450L
+                                        suppressTapUntilUptimeMs = SystemClock.uptimeMillis() + 200L
                                         stateHolder.playerEngine.setSpeed(speedBeforeHold)
                                     }
                                     if (axis != PlayerDragAxis.NONE) {
-                                        suppressTapUntilUptimeMs = SystemClock.uptimeMillis() + 350L
+                                        suppressTapUntilUptimeMs = SystemClock.uptimeMillis() + 160L
                                     }
                                     activeGestureDragging = false
                                     hudLabel = null
@@ -2961,7 +2961,7 @@ private fun PlayerSideFloatingCard(
                             )
                             tracks.subtitleTracks.forEach { t ->
                                 SideOptionTile(
-                                    title = t.label,
+                                    title = localizeTrackDisplayLabel(t.label),
                                     subtitle = listOfNotNull(
                                         if (t.isAssSubtitle) "ASS 特效字幕" else t.codec,
                                         t.language,
@@ -3438,14 +3438,25 @@ private fun PlayerSideFloatingCard(
                             .padding(10.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
+                        val rawTitle = plan?.title ?: "当前播放内容"
+                        val titleParts = rawTitle.split(" · ", limit = 2)
                         Text(
-                            text = plan?.title ?: "当前播放内容",
-                            fontSize = 13.sp,
+                            text = titleParts.first(),
+                            fontSize = 13.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = MobileTokens.TextPrimary,
-                            maxLines = 2,
+                            maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        if (titleParts.size > 1 && titleParts[1].isNotBlank()) {
+                            Text(
+                                text = titleParts[1],
+                                fontSize = 12.sp,
+                                color = MobileTokens.TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                         val statusText = when {
                             isPlayingLocal -> "当前正在本地离线直读（零流量消耗）"
                             rec == null -> "尚未缓存到本地，支持断点续传与通勤无网播放"
@@ -3908,6 +3919,11 @@ private fun DiagLine(key: String, value: String) {
         )
     }
 }
+
+private fun localizeTrackDisplayLabel(raw: String): String = raw
+    .replace("External", "外挂", ignoreCase = true)
+    .replace("Forced", "强制", ignoreCase = true)
+    .replace("Default", "默认", ignoreCase = true)
 
 private fun mobileBufferPresetLabels(preset: BufferPreset): Pair<String, String> = when (preset) {
     BufferPreset.FAST_START -> "极速起播" to "0.75 秒快速出画 · 省流秒开"

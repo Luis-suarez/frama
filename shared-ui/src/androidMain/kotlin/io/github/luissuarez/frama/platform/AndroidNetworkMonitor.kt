@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -54,15 +56,23 @@ class AndroidNetworkMonitor(
     private val lastMeteredNotifyElapsedMs = AtomicLong(0L)
     private val hadLostNetwork = AtomicBoolean(false)
     private val lastObservedMetered = AtomicBoolean(false)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val trailingRecoveryRunnable = Runnable {
+        if (registered.get() && hadLostNetwork.compareAndSet(true, false)) {
+            notifyRecoveredIfDebounced(force = true)
+        }
+    }
 
-    private fun notifyRecoveredIfDebounced(force: Boolean) {
+    private fun notifyRecoveredIfDebounced(force: Boolean): Boolean {
         val now = SystemClock.elapsedRealtime()
         val prev = lastNotifyElapsedMs.get()
         if (force || now - prev >= 15_000L) {
             if (now - prev >= 2_000L && lastNotifyElapsedMs.compareAndSet(prev, now)) {
                 onNetworkRecovered()
+                return true
             }
         }
+        return false
     }
 
     private fun notifyUnmeteredIfDebounced() {
@@ -110,7 +120,13 @@ class AndroidNetworkMonitor(
                 notifyUnmeteredIfDebounced()
             }
             if (decision.notifyRecovered) {
-                notifyRecoveredIfDebounced(force = true)
+                if (!notifyRecoveredIfDebounced(force = true)) {
+                    // Preserve outage flag and schedule a trailing flush right after the 2s debounce
+                    // window so <2s sub-second flap recoveries NEVER silently drop `onNetworkRecovered`.
+                    hadLostNetwork.set(true)
+                    mainHandler.removeCallbacks(trailingRecoveryRunnable)
+                    mainHandler.postDelayed(trailingRecoveryRunnable, 2_050L)
+                }
             }
         }
 
@@ -134,6 +150,7 @@ class AndroidNetworkMonitor(
     fun stop() {
         val cm = connectivityManager ?: return
         if (registered.compareAndSet(true, false)) {
+            mainHandler.removeCallbacks(trailingRecoveryRunnable)
             runCatching { cm.unregisterNetworkCallback(callback) }
         }
     }

@@ -207,4 +207,14 @@ interface EmbyRepository {
     fun allocateClientPlaybackSeq(): Long = 0L
 
     fun setKidsReadonlyBorrowMode(enabled: Boolean) {}
+
+    /**
+     * Atomically lock read-only Kids borrow mode, switch to the personal profile, and activate
+     * ONLY `authorizedServerId` (rolling back to `fallbackKidsProfileId` on any failure).
+     */
+    suspend fun enterKidsReadonlyBorrow(
+        personalProfileId: String,
+        authorizedServerId: String,
+        fallbackKidsProfileId: String,
+    ): List<ServerProfile> = throw FramaError.InvalidInput("当前环境不支持儿童只读借用")
 }

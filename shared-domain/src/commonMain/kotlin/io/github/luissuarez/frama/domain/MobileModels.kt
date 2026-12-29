@@ -419,7 +419,11 @@ fun parseClipboardServerText(raw: String?): ParsedClipboardServer? {
         ?: urlUser
     val password = CLIPBOARD_PASS_REGEX.find(text)?.groupValues?.getOrNull(1)?.takeIf { it.isNotEmpty() }
         ?: urlPass
-    val hostOnly = cleanAuthority.substringBefore(':').trim('[', ']')
+    val hostOnly = if (cleanAuthority.startsWith("[")) {
+        cleanAuthority.substringAfter('[').substringBefore(']')
+    } else {
+        cleanAuthority.substringBefore(':')
+    }.trim()
     val displayHint = hostOnly.takeIf { it.isNotEmpty() }?.let { "${kind.displayLabel} · $it" }
 
     return ParsedClipboardServer(

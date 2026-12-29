@@ -33,6 +33,8 @@ internal interface AndroidSurfaceViewportHost {
     )
 
     fun detachViews(surfaceView: SurfaceView)
+
+    fun refreshSubtitleBounds() {}
 }
 
 /**
@@ -132,6 +134,12 @@ fun Media3VideoViewport(
                 }
             }
         }
+        val layoutListener = android.view.View.OnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
+            if (left != oldLeft || right != oldRight) {
+                viewportHost.refreshSubtitleBounds()
+            }
+        }
+        holder.aspectFrame.addOnLayoutChangeListener(layoutListener)
         viewportHost.attachViews(
             surfaceView = holder.surfaceView,
             subtitleView = holder.subtitleView,
@@ -148,6 +156,7 @@ fun Media3VideoViewport(
             },
         )
         onDispose {
+            holder.aspectFrame.removeOnLayoutChangeListener(layoutListener)
             viewportHost.detachViews(holder.surfaceView)
         }
     }

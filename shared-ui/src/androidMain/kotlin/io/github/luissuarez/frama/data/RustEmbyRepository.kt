@@ -586,6 +586,18 @@ class RustEmbyRepository(
         core.setKidsReadonlyBorrowMode(enabled)
     }
 
+    override suspend fun enterKidsReadonlyBorrow(
+        personalProfileId: String,
+        authorizedServerId: String,
+        fallbackKidsProfileId: String,
+    ): List<ServerProfile> = wrapErrors {
+        core.enterKidsReadonlyBorrow(
+            personalProfileId = personalProfileId,
+            authorizedServerId = authorizedServerId,
+            fallbackKidsProfileId = fallbackKidsProfileId,
+        ).map { it.toDomain() }
+    }
+
     fun close() {
         core.close()
     }

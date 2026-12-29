@@ -149,6 +149,7 @@ data class MobileUiState(
     val parentLibrariesForKids: List<MediaLibraryView> = emptyList(),
     val parentServerIdForKids: String? = null,
     val pendingAddServerDraft: ImportedServerHint? = null,
+    val importedPendingServers: List<ImportedServerHint> = emptyList(),
     val servers: List<ServerProfile> = emptyList(),
     val activeServer: ServerProfile? = null,
     val capabilities: BackendCapabilities = BackendCapabilities(),
@@ -507,66 +508,46 @@ class MobileAppStateHolder(
                     servers = recovered.servers
                     kidsBorrowing = false
                 } else if (kidsActive && servers.isEmpty() && allowedKidsLibs.isNotEmpty()) {
-                    // Safely borrow ONLY the explicitly authorized personal server in strict read-only mode
-                    // (fail-closed if that server was deleted OR switchActiveServer fails so we NEVER expose
-                    // an unauthorized personal server under a Kids Mode banner).
+                    // Atomically lock Kids read-only borrow, switch profile, and activate ONLY the
+                    // authorized server inside Rust Core (zero write race window, zero self-lock).
                     val personal = profiles.firstOrNull { !isKidsProfile(it) }
                     if (personal != null && personal.id != activeProfile.id) {
-                        repository.setKidsReadonlyBorrowMode(true)
-                        val switched = runCatchingCancellable {
-                            profileCoordinator.switchAndLoadProfile(personal.id)
+                        val borrowed = runCatchingCancellable {
+                            repository.enterKidsReadonlyBorrow(
+                                personalProfileId = personal.id,
+                                authorizedServerId = kidsAuthServerId!!,
+                                fallbackKidsProfileId = activeProfile.id,
+                            )
                         }.getOrNull()
-                        var verifiedBorrow = false
-                        if (switched != null && canBorrowAuthorizedServer(switched.servers)) {
-                            var candidateServers = switched.servers
-                            if (candidateServers.firstOrNull { it.isActive }?.id != kidsAuthServerId) {
-                                runCatchingCancellable {
-                                    repository.switchActiveServer(kidsAuthServerId!!)
-                                    candidateServers = repository.listServers()
-                                }
-                            }
-                            if (candidateServers.firstOrNull { it.isActive }?.id == kidsAuthServerId) {
-                                servers = candidateServers
-                                verifiedBorrow = true
-                            }
-                        }
-                        if (verifiedBorrow) {
+                        if (borrowed != null && borrowed.any { it.isActive && it.id == kidsAuthServerId }) {
+                            servers = borrowed
                             kidsBorrowing = true
                         } else {
-                            // Authorized personal server no longer exists or switch failed: fail closed back to Kids!
-                            if (!kidsAuthServerId.isNullOrBlank() &&
-                                (switched == null || switched.servers.none { it.id == kidsAuthServerId })
-                            ) {
+                            // Authorized personal server no longer exists or failed: Rust already rolled back.
+                            if (!kidsAuthServerId.isNullOrBlank()) {
                                 prefsStore.updateSettings {
                                     it.copy(kidsAllowedLibraryIds = emptySet(), kidsAuthorizedServerId = null)
                                 }
                                 prefsStore.clearParentLibrariesSnapshot()
                             }
-                            repository.setKidsReadonlyBorrowMode(false)
-                            val fallbackKids = runCatchingCancellable {
-                                profileCoordinator.switchAndLoadProfile(activeProfile.id)
-                            }.getOrNull()
-                            if (fallbackKids != null) {
-                                servers = fallbackKids.servers
-                            }
                             kidsBorrowing = false
                         }
                     }
                 } else if (kidsActive && !isKidsProfile(activeProfile) && canBorrowAuthorizedServer(servers)) {
-                    repository.setKidsReadonlyBorrowMode(true)
-                    if (servers.firstOrNull { it.isActive }?.id != kidsAuthServerId) {
-                        runCatchingCancellable {
-                            repository.switchActiveServer(kidsAuthServerId!!)
-                            servers = repository.listServers()
-                        }
-                    }
-                    if (servers.firstOrNull { it.isActive }?.id == kidsAuthServerId) {
+                    val kidsProfile = profiles.firstOrNull(::isKidsProfile)
+                        ?: repository.createProfile(KIDS_PROFILE_NAME)
+                    prefsStore.setKidsProfileId(kidsProfile.id)
+                    val borrowed = runCatchingCancellable {
+                        repository.enterKidsReadonlyBorrow(
+                            personalProfileId = activeProfile.id,
+                            authorizedServerId = kidsAuthServerId!!,
+                            fallbackKidsProfileId = kidsProfile.id,
+                        )
+                    }.getOrNull()
+                    if (borrowed != null && borrowed.any { it.isActive && it.id == kidsAuthServerId }) {
+                        servers = borrowed
                         kidsBorrowing = true
                     } else {
-                        val kidsProfile = profiles.firstOrNull(::isKidsProfile)
-                            ?: repository.createProfile(KIDS_PROFILE_NAME)
-                        prefsStore.setKidsProfileId(kidsProfile.id)
-                        repository.setKidsReadonlyBorrowMode(false)
                         val recovered = profileCoordinator.switchAndLoadProfile(kidsProfile.id)
                         activeProfile = kidsProfile
                         servers = recovered.servers
@@ -815,13 +796,13 @@ class MobileAppStateHolder(
         // the parent remains inside Settings; leaving Settings, entering playback, or backgrounding
         // immediately revokes grace. High-risk mutations (Exiting Kids Mode, PIN management,
         // authorizing libraries, adding servers, or deleting offline caches) ALWAYS require explicit auth.
-        val nowMs = System.currentTimeMillis()
+        val nowElapsedMs = SystemClock.elapsedRealtime()
         val currentlyInSettings = (_uiState.value.route as? MobileRoute.Tab)?.tab == MobileTopTab.SETTINGS
         val eligibleForGrace = currentlyInSettings &&
             (action == ParentalGateAction.MANAGE_SERVERS ||
                 action == ParentalGateAction.TOGGLE_WIFI_ONLY_DOWNLOAD ||
                 action == ParentalGateAction.OPEN_SETTINGS)
-        if (eligibleForGrace && nowMs < parentalGateGraceUntilMs) {
+        if (eligibleForGrace && nowElapsedMs < parentalGateGraceUntilMs) {
             executeProtectedAction(action, targetId)
             return
         }
@@ -895,7 +876,7 @@ class MobileAppStateHolder(
             ParentalGateAction.OPEN_SETTINGS,
             ParentalGateAction.MANAGE_SERVERS,
             ParentalGateAction.TOGGLE_WIFI_ONLY_DOWNLOAD,
-            -> nowWallMs + 60_000L
+            -> nowElapsedMs + 60_000L
             else -> 0L
         }
         prefsStore.clearParentalGateThrottle()
@@ -1009,12 +990,10 @@ class MobileAppStateHolder(
             if (!stNow.kidsModeActive) stNow.homeData?.libraries.orEmpty() else emptyList()
         }
         val availableIds = availableLibs.map { it.id }.toSet()
-        val normalizedIds = if (targetServerId.isNullOrBlank()) {
+        val normalizedIds = if (targetServerId.isNullOrBlank() || availableIds.isEmpty()) {
             emptySet()
-        } else if (availableIds.isNotEmpty()) {
-            libraryIds intersect availableIds
         } else {
-            libraryIds
+            libraryIds intersect availableIds
         }
         prefsStore.updateSettings {
             it.copy(
@@ -1043,6 +1022,12 @@ class MobileAppStateHolder(
         }
     }
 
+    fun setImportedPendingServers(servers: List<ImportedServerHint>) {
+        _uiState.update {
+            it.copy(importedPendingServers = servers.map { hint -> hint.copy(proxyUrl = null) })
+        }
+    }
+
     fun prefillAddServerFromImport(hint: ImportedServerHint) {
         _uiState.update {
             it.copy(pendingAddServerDraft = hint.copy(proxyUrl = null))
@@ -1059,6 +1044,10 @@ class MobileAppStateHolder(
     }
 
     fun updateParentalPin(newPin: String?): Boolean {
+        if (_uiState.value.kidsBorrowingPersonalServer) {
+            showToast("儿童只读模式下暂不可修改家长 PIN 码", isError = true)
+            return false
+        }
         val ok = prefsStore.setParentalPin(newPin)
         if (ok) {
             showToast(if (newPin.isNullOrBlank()) "已清除家长 PIN，恢复算术防误触锁" else "已保存 4 位家长 PIN 码")
@@ -1334,7 +1323,7 @@ class MobileAppStateHolder(
                 val stNow = _uiState.value
                 val borrowingKids = stNow.kidsModeActive && stNow.kidsBorrowingPersonalServer
                 val allowedLibIds = stNow.mobileSettings.kidsAllowedLibraryIds
-                val data = if (borrowingKids && allowedLibIds.isNotEmpty()) {
+                val data = if (borrowingKids) {
                     val allowedLibs = rawData.libraries.filter { it.id in allowedLibIds }
                     val knownLibIds = rawData.libraries.map { it.id }.toSet()
                     val allowedLibNames = allowedLibs.map { it.name }.toSet()
@@ -2024,27 +2013,67 @@ class MobileAppStateHolder(
         var seriesSnapshotsToRestore: List<EpisodePlayedSnapshot>? = null
 
         if (nextPlayed) {
+            val isEpDet = det.itemType.equals("Episode", ignoreCase = true) && !det.seriesId.isNullOrBlank()
+            val detailOfflineRec = if (!isSeries) {
+                offlineManager.findRecord(
+                    profileId = profileId,
+                    serverId = serverId,
+                    itemId = if (isEpDet) det.seriesId!! else det.id,
+                    episodeId = if (isEpDet) det.id else null,
+                )
+            } else {
+                null
+            }
+            val effectivePrevResumeMs = maxOf(
+                det.resumePositionMs.coerceAtLeast(0L),
+                detailOfflineRec?.lastPositionMs?.coerceAtLeast(0L) ?: 0L,
+            )
             prefsStore.saveWatchedRestoreSnapshot(
                 profileId = profileId,
                 serverId = serverId,
                 snapshot = WatchedRestoreSnapshot(
                     itemId = det.id,
-                    previousResumeMs = det.resumePositionMs,
+                    previousResumeMs = effectivePrevResumeMs,
                     previousPlayedPercentage = det.playedPercentage,
                 ),
             )
-            if (isSeries && priorEpisodes.isNotEmpty()) {
-                val snaps = priorEpisodes.map { ep ->
-                    EpisodePlayedSnapshot(
-                        episodeId = ep.id,
-                        played = (ep.playedPercentage ?: 0.0) >= 95.0,
-                        resumePositionMs = ep.resumePositionMs,
-                        playedPercentage = ep.playedPercentage,
-                        durationMs = ep.durationMs,
+            if (isSeries) {
+                val offlineSeriesRecs = offlineManager.recordsForProfile(profileId)
+                    .filter { it.serverId == serverId && it.itemId == det.id && !it.episodeId.isNullOrBlank() }
+                val offlineResumeByEp = offlineSeriesRecs.associate { it.episodeId!! to it.lastPositionMs }
+                if (priorEpisodes.isNotEmpty()) {
+                    val snaps = priorEpisodes.map { ep ->
+                        val mergedPos = maxOf(ep.resumePositionMs.coerceAtLeast(0L), offlineResumeByEp[ep.id] ?: 0L)
+                        EpisodePlayedSnapshot(
+                            episodeId = ep.id,
+                            played = (ep.playedPercentage ?: 0.0) >= 95.0,
+                            resumePositionMs = mergedPos,
+                            playedPercentage = ep.playedPercentage,
+                            durationMs = ep.durationMs,
+                        )
+                    }
+                    lastSeriesPlayedSnapshots = lastSeriesPlayedSnapshots + (snapshotKey to snaps)
+                    prefsStore.saveSeriesWatchedRestoreSnapshots(profileId, serverId, det.id, encodeEpisodeSnapshots(snaps))
+                }
+                // Zero out local offline bookmarks across the whole series so replaying a watched
+                // cached episode starts cleanly from 00:00 (and Undo restores exact prior timestamps).
+                offlineSeriesRecs.forEach { rec ->
+                    offlineManager.resetPlaybackProgressForUnplayed(
+                        profileId = profileId,
+                        serverId = serverId,
+                        itemId = det.id,
+                        episodeId = rec.episodeId,
+                        targetPositionMs = 0L,
                     )
                 }
-                lastSeriesPlayedSnapshots = lastSeriesPlayedSnapshots + (snapshotKey to snaps)
-                prefsStore.saveSeriesWatchedRestoreSnapshots(profileId, serverId, det.id, encodeEpisodeSnapshots(snaps))
+            } else {
+                offlineManager.resetPlaybackProgressForUnplayed(
+                    profileId = profileId,
+                    serverId = serverId,
+                    itemId = if (isEpDet) det.seriesId!! else det.id,
+                    episodeId = if (isEpDet) det.id else null,
+                    targetPositionMs = 0L,
+                )
             }
             _uiState.update {
                 it.copy(
@@ -2838,6 +2867,7 @@ class MobileAppStateHolder(
             overrideResumePositionMs = effectiveOverrideMs,
         )
         if (plan == null) {
+            MobilePlaybackServiceBridge.setKeepAliveForAudioTransition(false)
             showToast("本地缓存文件不可用，请重新缓存", isError = true)
             return
         }
@@ -3075,6 +3105,7 @@ class MobileAppStateHolder(
         val subtitle = curEp?.let {
             "${formatSeasonEpisodeCode(it.seasonNumber, it.episodeNumber)} · ${it.title}"
         }
+        onRequestNotificationPermissionCallback()
         val blocked = offlineManager.startOrResumeDownload(
             profileId = profileId,
             serverId = srvId,
@@ -3431,19 +3462,39 @@ class MobileAppStateHolder(
         _sleepTimerRemainingSec.value = mins?.times(60)
         _uiState.update { it.copy(sleepTimerPreset = preset) }
         if (mins != null && mins > 0) {
+            val deadlineElapsedMs = SystemClock.elapsedRealtime() + mins * 60_000L
             sleepTimerJob = scope.launch {
-                var remaining = mins * 60
-                while (remaining > 0) {
-                    delay(1_000L)
-                    remaining -= 1
-                    _sleepTimerRemainingSec.value = remaining
+                while (true) {
+                    val remainMs = deadlineElapsedMs - SystemClock.elapsedRealtime()
+                    if (remainMs <= 0L) break
+                    _sleepTimerRemainingSec.value = ((remainMs + 999L) / 1_000L).toInt().coerceAtLeast(1)
+                    delay(minOf(1_000L, remainMs).coerceAtLeast(100L))
                 }
-                playerEngine.pause()
-                sessionController.reportPaused(isPaused = true)
-                checkpointOfflineInteraction()
                 _sleepTimerRemainingSec.value = null
-                _uiState.update { it.copy(sleepTimerPreset = SleepTimerPreset.OFF) }
-                showToast("定时关闭已触发，已暂停并保存进度")
+                val stNow = _uiState.value
+                val wasAudioOnly = stNow.audioOnlyMode
+                playerEngine.pause()
+                if (stNow.playingOfflineRecord != null) {
+                    // Enqueue durable STOPPED sync event so offline bedtime progress syncs back to Emby.
+                    checkpointActiveOfflineProgress(markStopped = true, flushIfOnline = true)
+                } else {
+                    sessionController.reportPaused(isPaused = true)
+                }
+                _uiState.update {
+                    it.copy(
+                        sleepTimerPreset = SleepTimerPreset.OFF,
+                        audioOnlyMode = false,
+                    )
+                }
+                if (wasAudioOnly) {
+                    // Tear down background audio session & release decoder so the service does not stay resident all night.
+                    if (stNow.playingOfflineRecord != null) {
+                        playerEngine.release()
+                    } else {
+                        sessionController.finishSession(releaseEngine = true)
+                    }
+                }
+                showToast("定时关闭已触发，已停止播放并保存进度")
             }
         }
     }
@@ -3797,7 +3848,11 @@ class MobileAppStateHolder(
 
     // ======================== Server, Profile & Multi-Device ========================
 
-    suspend fun addAndLoginServer(request: ServerLoginRequest): Result<ServerProfile> = runCatchingCancellable {
+    suspend fun addAndLoginServer(
+        request: ServerLoginRequest,
+        extraEndpointUrls: List<String> = emptyList(),
+        matchedImportHint: ImportedServerHint? = null,
+    ): Result<ServerProfile> = runCatchingCancellable {
         // Mobile strictly strips per-server proxy: always follows system network stack.
         val sanitized = request.copy(proxyUrl = null)
         // If Kids Mode is currently borrowing the Personal server in read-only mode, switch to the
@@ -3812,8 +3867,57 @@ class MobileAppStateHolder(
             _uiState.update { it.copy(kidsBorrowingPersonalServer = false, activeProfile = kidsProf) }
         }
         val profile = repository.addAndLoginServer(sanitized)
+        // Persist any secondary route URLs carried by an encrypted config migration hint.
+        val extraRoutes = extractSecondaryImportEndpointUrls(
+            primaryUrl = profile.baseUrl,
+            candidateUrls = extraEndpointUrls,
+        )
+        extraRoutes.forEachIndexed { idx, routeUrl ->
+            runCatchingCancellable {
+                repository.addServerEndpoint(
+                    serverId = profile.id,
+                    label = "导入备用线路 ${idx + 1}",
+                    rawUrl = routeUrl,
+                )
+            }
+        }
+        val prevPending = _uiState.value.importedPendingServers
+        val remainingPending = removeLoggedInImportHint(
+            pending = prevPending,
+            loggedInRequest = sanitized,
+            matchedHint = matchedImportHint,
+        )
         refreshServersAndReload(profile)
+        if (remainingPending.size != prevPending.size) {
+            _uiState.update {
+                it.copy(
+                    importedPendingServers = remainingPending,
+                    activeSheet = if (remainingPending.isNotEmpty() && matchedImportHint != null) {
+                        MobileSheet.CONFIG_TRANSFER
+                    } else {
+                        it.activeSheet
+                    },
+                )
+            }
+            if (remainingPending.isNotEmpty() && matchedImportHint != null) {
+                showToast("已连接 ${profile.name}，还可继续登录其余 ${remainingPending.size} 台导入服务器")
+            }
+        }
         profile
+    }
+
+    fun dismissCurrentUpdateVersion() {
+        val ver = _uiState.value.updateInfo?.latestVersion?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        scope.launch {
+            runCatchingCancellable { repository.dismissAppUpdate(ver) }
+            _uiState.update { st ->
+                st.copy(
+                    updateInfo = st.updateInfo?.copy(hasUpdate = false, isDismissed = true),
+                    activeSheet = if (st.activeSheet == MobileSheet.OTA_UPDATE) null else st.activeSheet,
+                )
+            }
+            showToast("已忽略 v$ver 更新提示")
+        }
     }
 
     suspend fun verifyServer(url: String, kind: ServerKind) = runCatchingCancellable {
@@ -4086,34 +4190,32 @@ class MobileAppStateHolder(
                     val allowedLibs = prefsStore.settings.value.kidsAllowedLibraryIds
                     val authSrvId = prefsStore.settings.value.kidsAuthorizedServerId
                     if (kidsOutcome.servers.isEmpty() && allowedLibs.isNotEmpty() && !authSrvId.isNullOrBlank()) {
-                        // Borrow ONLY the explicitly authorized personal server in strict read-only mode.
-                        // Enable read-only lock BEFORE switching profile and fail-closed if switchActiveServer
-                        // fails so we NEVER expose an unauthorized personal server under Kids Mode.
-                        repository.setKidsReadonlyBorrowMode(true)
-                        var borrowedOutcome = profileCoordinator.switchAndLoadProfile(personalProfile.id)
-                        var verifiedBorrow = false
-                        if (borrowedOutcome.servers.any { it.id == authSrvId }) {
-                            if (borrowedOutcome.servers.firstOrNull { it.isActive }?.id != authSrvId) {
-                                runCatchingCancellable {
-                                    repository.switchActiveServer(authSrvId)
-                                    borrowedOutcome = borrowedOutcome.copy(servers = repository.listServers())
-                                }
-                            }
-                            verifiedBorrow = borrowedOutcome.servers.firstOrNull { it.isActive }?.id == authSrvId
-                        }
-                        if (verifiedBorrow) {
-                            Triple(borrowedOutcome, true, kidsProfile.id)
+                        // Atomically arm read-only borrow lock, switch to personal profile, and
+                        // activate ONLY `authSrvId` inside Rust Core (zero race window, zero self-lock).
+                        val borrowedServers = runCatchingCancellable {
+                            repository.enterKidsReadonlyBorrow(
+                                personalProfileId = personalProfile.id,
+                                authorizedServerId = authSrvId,
+                                fallbackKidsProfileId = kidsProfile.id,
+                            )
+                        }.getOrNull()
+                        if (borrowedServers != null && borrowedServers.any { it.isActive && it.id == authSrvId }) {
+                            val prefs = runCatchingCancellable { repository.getAppPreferences() }
+                                .getOrDefault(kidsOutcome.preferences)
+                            val outcome = kidsOutcome.copy(
+                                activeProfile = personalProfile,
+                                servers = borrowedServers,
+                                preferences = prefs,
+                                requiresServerSetup = borrowedServers.isEmpty(),
+                            )
+                            Triple(outcome, true, kidsProfile.id)
                         } else {
-                            // Authorized personal server was deleted or switch failed: fail closed back to Kids.
-                            if (borrowedOutcome.servers.none { it.id == authSrvId }) {
-                                prefsStore.updateSettings {
-                                    it.copy(kidsAllowedLibraryIds = emptySet(), kidsAuthorizedServerId = null)
-                                }
-                                prefsStore.clearParentLibrariesSnapshot()
+                            // Authorized personal server was deleted or failed: Rust already rolled back.
+                            prefsStore.updateSettings {
+                                it.copy(kidsAllowedLibraryIds = emptySet(), kidsAuthorizedServerId = null)
                             }
-                            repository.setKidsReadonlyBorrowMode(false)
-                            val safeKidsOutcome = profileCoordinator.switchAndLoadProfile(kidsProfile.id)
-                            Triple(safeKidsOutcome, false, kidsProfile.id)
+                            prefsStore.clearParentLibrariesSnapshot()
+                            Triple(kidsOutcome, false, kidsProfile.id)
                         }
                     } else {
                         Triple(kidsOutcome, false, kidsProfile.id)
@@ -4738,6 +4840,42 @@ class MobileAppStateHolder(
             lockoutUntilWallMs: Long,
             nowWallMs: Long,
         ): Long = (lockoutUntilWallMs - nowWallMs).coerceIn(0L, PARENTAL_LOCKOUT_MS)
+
+        internal fun extractSecondaryImportEndpointUrls(
+            primaryUrl: String,
+            candidateUrls: List<String>,
+        ): List<String> {
+            val normalizedPrimary = primaryUrl.trim().trimEnd('/').lowercase()
+            val seen = linkedSetOf(normalizedPrimary)
+            val result = mutableListOf<String>()
+            candidateUrls.forEach { raw ->
+                val clean = raw.trim().trimEnd('/')
+                val lower = clean.lowercase()
+                if ((lower.startsWith("http://") || lower.startsWith("https://")) && seen.add(lower)) {
+                    result += clean
+                }
+            }
+            return result
+        }
+
+        internal fun removeLoggedInImportHint(
+            pending: List<ImportedServerHint>,
+            loggedInRequest: ServerLoginRequest,
+            matchedHint: ImportedServerHint?,
+        ): List<ImportedServerHint> {
+            if (pending.isEmpty()) return pending
+            val reqUrl = loggedInRequest.serverUrl.trim().trimEnd('/').lowercase()
+            val reqUser = loggedInRequest.username.trim().lowercase()
+            return pending.filterNot { hint ->
+                if (matchedHint != null && hint == matchedHint) {
+                    true
+                } else {
+                    hint.serverKind == loggedInRequest.serverKind &&
+                        hint.baseUrl.trim().trimEnd('/').lowercase() == reqUrl &&
+                        hint.username.trim().lowercase() == reqUser
+                }
+            }
+        }
 
         /**
          * Strictly sanitize Kids library authorization IDs against the target server's live

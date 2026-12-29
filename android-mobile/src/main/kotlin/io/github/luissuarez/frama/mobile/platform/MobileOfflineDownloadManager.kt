@@ -27,7 +27,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.Call
@@ -67,6 +69,7 @@ class MobileOfflineDownloadManager(
 
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val drainingJobs = ConcurrentHashMap<String, Job>()
+    private val keyFileMutexes = ConcurrentHashMap<String, Mutex>()
     private val activeCalls = ConcurrentHashMap<String, Call>()
     // Cap concurrent offline media downloads to 2 streams so batch "Cache Season" stays friendly
     // to Emby/Jellyfin/Plex/fnOS server rate limits and avoids bandwidth thrashing.
@@ -77,9 +80,10 @@ class MobileOfflineDownloadManager(
     internal fun isWithinBaseDirForRead(file: File): Boolean {
         val canonical = runCatching { file.canonicalPath }.getOrNull() ?: return false
         if (!canonical.startsWith(baseDirCanonicalPrefix)) return false
-        val name = File(canonical).name.lowercase(Locale.ROOT)
-        if (name.endsWith(".json") || name.endsWith(".tmp") || name.endsWith(".part")) return false
-        return File(canonical).isFile
+        val target = File(canonical)
+        val ext = target.extension.lowercase(Locale.ROOT)
+        if (ext !in setOf("media", "ass", "ssa", "srt", "vtt")) return false
+        return target.isFile
     }
 
     private fun isWithinBaseDirForDelete(file: File): Boolean {
@@ -369,17 +373,19 @@ class MobileOfflineDownloadManager(
         notifyActiveDownloads()
 
         val priorDrainingJob = drainingJobs[key]
+        val keyMutex = keyFileMutexes.computeIfAbsent(key) { Mutex() }
         lateinit var selfJob: Job
         val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             var relayClientSessionId: String? = null
             var httpHandle: EmbyOriginSafeHttp.MediaHttpClientHandle? = null
             var currentCall: Call? = null
             try {
-                // Wait for any concurrently cancelled predecessor job on the same key to exit its
-                // FileOutputStream & finally block before acquiring the permit so `.part` is NEVER double-written.
+                // Wait for any concurrently cancelled predecessor job on the same key AND acquire
+                // per-key Mutex so even rapid 4x Pause->Resume clicks NEVER double-write `.part`.
                 if (priorDrainingJob != null && priorDrainingJob !== selfJob) {
                     runCatching { priorDrainingJob.cancelAndJoin() }
                 }
+                keyMutex.withLock {
                 downloadSemaphore.withPermit {
                 coroutineContext.ensureActive()
                 val preStatus = _records.value[key]?.status
@@ -659,6 +665,7 @@ class MobileOfflineDownloadManager(
                     }
                 }
                 } // end downloadSemaphore.withPermit
+                } // end keyMutex.withLock
             } catch (ce: CancellationException) {
                 if (_records.value[key] == null) {
                     runCatching { partFile.delete() }

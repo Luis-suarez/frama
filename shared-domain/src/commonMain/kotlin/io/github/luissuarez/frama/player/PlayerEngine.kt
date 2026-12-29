@@ -459,13 +459,15 @@ fun computeMobileSrtSubtitleBottomPadding(
     baseFraction: Float,
     controlsOverlayLift: Float,
     isMobileDevice: Boolean,
+    fontScale: Float = 1.0f,
 ): Float {
     if (!isMobileDevice) {
         return computeEffectiveSubtitleBottomPadding(baseFraction, controlsOverlayLift)
     }
     val safeBase = baseFraction.coerceIn(0.03f, 0.25f)
-    val srtLift = (controlsOverlayLift.coerceIn(0f, 0.54f) * 0.62f).coerceIn(0f, 0.228f)
-    return maxOf(safeBase, srtLift).coerceIn(0.03f, 0.25f)
+    val scaleBonus = if (controlsOverlayLift >= 0.30f && fontScale >= 1.2f) 0.020f else 0f
+    val srtLift = (controlsOverlayLift.coerceIn(0f, 0.54f) * 0.70f + scaleBonus).coerceIn(0f, 0.275f)
+    return maxOf(safeBase, srtLift).coerceIn(0.03f, 0.275f)
 }
 
 data class BitmapCueLayout(

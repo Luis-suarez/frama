@@ -680,16 +680,28 @@ class MobileUnitTests {
             baseFraction = 0.08f,
             controlsOverlayLift = 0.36f,
             isMobileDevice = true,
+            fontScale = 1.0f,
         )
         assertTrue(
-            mobileLandscapeSrt in 0.21f..0.23f,
-            "Mobile SRT lift should stay compact above seekbar (actual=$mobileLandscapeSrt)",
+            mobileLandscapeSrt in 0.24f..0.26f,
+            "Mobile SRT lift should clear the double-row dock cleanly (actual=$mobileLandscapeSrt)",
+        )
+        val mobileLandscapeSrt130 = io.github.luissuarez.frama.player.computeMobileSrtSubtitleBottomPadding(
+            baseFraction = 0.08f,
+            controlsOverlayLift = 0.36f,
+            isMobileDevice = true,
+            fontScale = 1.3f,
+        )
+        assertTrue(
+            mobileLandscapeSrt130 in 0.265f..0.275f,
+            "Mobile 1.3x SRT lift should give bilingual two-line captions extra margin above dock (actual=$mobileLandscapeSrt130)",
         )
 
         val tvLegacySrt = io.github.luissuarez.frama.player.computeMobileSrtSubtitleBottomPadding(
             baseFraction = 0.08f,
             controlsOverlayLift = 0.36f,
             isMobileDevice = false,
+            fontScale = 1.3f,
         )
         assertEquals(0.36f, tvLegacySrt, 0.001f)
     }
@@ -812,5 +824,59 @@ class MobileUnitTests {
                 nowWallMs = 1_000_000L,
             ),
         )
+    }
+
+    @Test
+    fun parseClipboardServerTextPreservesFullIpv6LiteralDisplayHint() {
+        val parsed = io.github.luissuarez.frama.domain.parseClipboardServerText(
+            "https://[240e:390:1234::1]:8920",
+        )
+        assertNotNull(parsed)
+        assertEquals("https://[240e:390:1234::1]:8920", parsed!!.serverUrl)
+        assertEquals("Emby · 240e:390:1234::1", parsed.displayNameHint)
+    }
+
+    @Test
+    fun encryptedImportSecondaryRoutesAndPendingQueueRemovalPreserveMultiServerMigration() {
+        val secondary = MobileAppStateHolder.extractSecondaryImportEndpointUrls(
+            primaryUrl = "https://cinema.home.example:8920/",
+            candidateUrls = listOf(
+                "https://cinema.home.example:8920",
+                "http://nas.home.example:8096/",
+                "https://[240e:390:1234::1]:8920",
+                "http://nas.home.example:8096",
+                "ftp://ignored.invalid",
+            ),
+        )
+        assertEquals(
+            listOf("http://nas.home.example:8096", "https://[240e:390:1234::1]:8920"),
+            secondary,
+        )
+
+        val h1 = io.github.luissuarez.frama.domain.ImportedServerHint(
+            name = "Emby 主服",
+            serverKind = ServerKind.EMBY,
+            baseUrl = "https://cinema.home.example:8920",
+            username = "alice",
+            endpointUrls = listOf("http://nas.home.example:8096"),
+        )
+        val h2 = io.github.luissuarez.frama.domain.ImportedServerHint(
+            name = "Jellyfin 备服",
+            serverKind = ServerKind.JELLYFIN,
+            baseUrl = "http://nas.home.example:8096",
+            username = "bob",
+            endpointUrls = emptyList(),
+        )
+        val remaining = MobileAppStateHolder.removeLoggedInImportHint(
+            pending = listOf(h1, h2),
+            loggedInRequest = io.github.luissuarez.frama.domain.ServerLoginRequest(
+                serverKind = ServerKind.EMBY,
+                serverUrl = "https://cinema.home.example:8920/",
+                username = "alice",
+                password = "secret",
+            ),
+            matchedHint = h1,
+        )
+        assertEquals(listOf(h2), remaining)
     }
 }

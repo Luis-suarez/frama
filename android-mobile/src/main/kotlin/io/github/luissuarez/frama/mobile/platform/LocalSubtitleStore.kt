@@ -152,8 +152,8 @@ class LocalSubtitleStore(context: Context) {
         val canonical = runCatching { file.canonicalPath }.getOrNull() ?: return false
         if (!canonical.startsWith(subDirCanonicalPrefix)) return false
         val target = File(canonical)
-        val name = target.name.lowercase(Locale.ROOT)
-        if (name.endsWith(".json") || name.endsWith(".tmp") || name.endsWith(".part")) return false
+        val ext = target.extension.lowercase(Locale.ROOT)
+        if (ext !in setOf("ass", "ssa", "srt", "vtt")) return false
         return target.isFile
     }
 
