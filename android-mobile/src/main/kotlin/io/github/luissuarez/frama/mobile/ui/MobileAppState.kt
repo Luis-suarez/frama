@@ -214,7 +214,6 @@ data class MobileUiState(
     val audioOnlyMode: Boolean = false,
     val screenLocked: Boolean = false,
     val sleepTimerPreset: SleepTimerPreset = SleepTimerPreset.OFF,
-    val sleepTimerRemainingSec: Int? = null,
     val aspectMode: VideoAspectMode = VideoAspectMode.FIT,
     val isInPipMode: Boolean = false,
     val lastIntroSkipPositionMs: Long? = null,
@@ -307,9 +306,15 @@ class MobileAppStateHolder(
     private var introUndoClearJob: Job? = null
     private var pendingToastAction: (() -> Unit)? = null
     private var homeNeedsSilentRefresh: Boolean = false
+    // Dedicated 1 Hz sleep-timer countdown flow isolated from root MobileUiState so active
+    // sleep timers never trigger whole-app recomposition every second.
+    private val _sleepTimerRemainingSec = MutableStateFlow<Int?>(null)
+    val sleepTimerRemainingSec: StateFlow<Int?> = _sleepTimerRemainingSec.asStateFlow()
+
     private var parentalChallengeCounter: Int = 0
     private var parentalGateFailCount: Int = prefsStore.getParentalGateFailCount()
     private var parentalGateLockoutUntilMs: Long = prefsStore.getParentalGateLockoutUntilMs()
+    private var parentalGateGraceUntilMs: Long = 0L
     private var allLibsCursorOffsets: MutableMap<String, Int> = mutableMapOf()
     private var allLibsTotalCounts: MutableMap<String, Int> = mutableMapOf()
     private var allLibsExhausted: MutableSet<String> = mutableSetOf()
@@ -704,6 +709,16 @@ class MobileAppStateHolder(
             executeProtectedAction(action, targetId)
             return
         }
+        // Short 60s parent session grace window after unlocking Settings so parents adjusting
+        // multiple settings in Kids Mode don't solve a math/PIN challenge on every single tap.
+        // Exiting Kids Mode or managing PIN always requires explicit verification.
+        val nowMs = System.currentTimeMillis()
+        val eligibleForGrace = action != ParentalGateAction.EXIT_KIDS_MODE &&
+            action != ParentalGateAction.MANAGE_PARENTAL_PIN
+        if (eligibleForGrace && nowMs < parentalGateGraceUntilMs) {
+            executeProtectedAction(action, targetId)
+            return
+        }
         val usePin = _uiState.value.mobileSettings.hasParentalPin
         parentalChallengeCounter += 1
         val pairs = listOf(3 to 7, 4 to 8, 6 to 7, 5 to 9, 7 to 8, 6 to 9, 4 to 7, 8 to 9)
@@ -766,6 +781,11 @@ class MobileAppStateHolder(
         }
         parentalGateFailCount = 0
         parentalGateLockoutUntilMs = 0L
+        parentalGateGraceUntilMs = if (gate.action == ParentalGateAction.EXIT_KIDS_MODE) {
+            0L
+        } else {
+            nowMs + 60_000L
+        }
         prefsStore.clearParentalGateThrottle()
         _uiState.update { it.copy(parentalGate = null) }
         executeProtectedAction(gate.action, gate.targetId)
@@ -1017,6 +1037,9 @@ class MobileAppStateHolder(
         if (_uiState.value.kidsBorrowingPersonalServer) {
             showToast("儿童借用模式不支持查看演职员全库作品")
             return
+        }
+        if (_uiState.value.route is MobileRoute.Player) {
+            exitPlayer()
         }
         dismissTransientToastIfNonActionable()
         val current = _uiState.value.route
@@ -1286,11 +1309,11 @@ class MobileAppStateHolder(
                 }
                 val pageSizePerLib = if (targetLibs.size <= 3) 40 else 24
                 runCatchingCancellable {
-                    val fetchedBatch = mutableListOf<MediaCard>()
+                    val perLibBatches = mutableListOf<List<MediaCard>>()
                     if (reset && st.libraryFavoritesOnly && !st.libraryUnplayedOnly &&
                         st.libraryMinYear == null && st.libraryMaxYear == null && st.librarySelectedGenre == null
                     ) {
-                        st.homeData?.favoriteItems?.let { fetchedBatch.addAll(it) }
+                        st.homeData?.favoriteItems?.takeIf { it.isNotEmpty() }?.let { perLibBatches.add(it) }
                     }
                     val nextOffsets = LinkedHashMap(allLibsCursorOffsets)
                     val nextTotals = LinkedHashMap(allLibsTotalCounts)
@@ -1313,7 +1336,9 @@ class MobileAppStateHolder(
                             )
                         }.getOrNull()
                         if (page != null) {
-                            fetchedBatch.addAll(page.items)
+                            if (page.items.isNotEmpty()) {
+                                perLibBatches.add(page.items)
+                            }
                             val advanced = curOffset + page.items.size
                             nextOffsets[lib.id] = advanced
                             nextTotals[lib.id] = page.totalCount.coerceAtLeast(advanced)
@@ -1324,6 +1349,7 @@ class MobileAppStateHolder(
                             nextExhausted += lib.id
                         }
                     }
+                    val fetchedBatch = interleaveLibraryBatches(perLibBatches)
                     Triple(fetchedBatch, Triple(nextOffsets, nextTotals, nextExhausted), targetLibs)
                 }.onSuccess { (batch, cursors, libs) ->
                     if (libraryGen.get() != gen) return@launch
@@ -2396,6 +2422,13 @@ class MobileAppStateHolder(
                 playerEngine.setVideoTrackDisabled(_uiState.value.audioOnlyMode)
                 sessionController.startSession(plan, startPos, autoPlay = true)
                 startPeriodicProgressReporter()
+                if (plan.seriesId.isNullOrBlank() && safeEpCtx.seasonEpisodes.isEmpty()) {
+                    hydratePlayerMovieDetailIfNeeded(
+                        itemId = plan.itemId,
+                        expectedPlaybackGen = gen,
+                        expectedServerId = _uiState.value.activeServer?.id,
+                    )
+                }
             }.onFailure { err ->
                 if (playbackGen.get() != gen) return@launch
                 MobilePlaybackServiceBridge.setKeepAliveForAudioTransition(false)
@@ -2595,29 +2628,135 @@ class MobileAppStateHolder(
         playerEngine.load(enriched, startPositionMs = startPos, autoPlay = true)
         startPeriodicProgressReporter()
 
-        // Silently enrich full multi-season episode context & intro/outro markers when online.
-        if (isEpisodeRecord &&
-            _uiState.value.activeServer?.id == latestRecord.serverId &&
+        // Silently enrich full multi-season episode context or movie detail metadata when online
+        // (strictly sanitized when Kids Readonly Borrow mode is active).
+        if (_uiState.value.activeServer?.id == latestRecord.serverId &&
             MobileNetworkHelper.isNetworkConnected(appContext)
         ) {
-            scope.launch {
-                val remoteCtx = runCatchingCancellable {
-                    repository.getEpisodePlaybackContext(latestRecord.episodeId!!)
-                }.getOrNull()
-                if (remoteCtx != null &&
-                    playbackGen.get() == gen &&
-                    _uiState.value.route is MobileRoute.Player &&
-                    _uiState.value.playingOfflineRecord?.key == latestRecord.key
-                ) {
-                    _uiState.update { st ->
-                        st.copy(
-                            episodeContext = remoteCtx,
-                            playerSelectedSeasonId = remoteCtx.seasonId ?: st.playerSelectedSeasonId,
-                            playerSeasonEpisodes = remoteCtx.seasonEpisodes.ifEmpty { st.playerSeasonEpisodes },
-                        )
+            if (isEpisodeRecord) {
+                scope.launch {
+                    val remoteCtx = runCatchingCancellable {
+                        repository.getEpisodePlaybackContext(latestRecord.episodeId!!)
+                    }.getOrNull()
+                    if (remoteCtx != null &&
+                        playbackGen.get() == gen &&
+                        _uiState.value.route is MobileRoute.Player &&
+                        _uiState.value.playingOfflineRecord?.key == latestRecord.key
+                    ) {
+                        val safeRemoteCtx = if (_uiState.value.kidsBorrowingPersonalServer) {
+                            remoteCtx.copy(
+                                seasonEpisodes = remoteCtx.seasonEpisodes.map(::sanitizeEpisodeForKidsBorrow),
+                                nextEpisode = remoteCtx.nextEpisode?.let(::sanitizeEpisodeForKidsBorrow),
+                            )
+                        } else {
+                            remoteCtx
+                        }
+                        _uiState.update { st ->
+                            st.copy(
+                                episodeContext = safeRemoteCtx,
+                                playerSelectedSeasonId = safeRemoteCtx.seasonId ?: st.playerSelectedSeasonId,
+                                playerSeasonEpisodes = safeRemoteCtx.seasonEpisodes.ifEmpty { st.playerSeasonEpisodes },
+                            )
+                        }
                     }
                 }
+            } else {
+                hydratePlayerMovieDetailIfNeeded(
+                    itemId = latestRecord.itemId,
+                    expectedPlaybackGen = gen,
+                    expectedServerId = latestRecord.serverId,
+                )
             }
+        }
+    }
+
+    /**
+     * When a movie is launched directly from Home (Continue Watching / Hero) or Offline Manager
+     * without first visiting DetailScreen, hydrate `uiState.detail` asynchronously so the portrait
+     * companion panel always renders full synopsis, genres, cast, favorite & watched actions.
+     */
+    private fun hydratePlayerMovieDetailIfNeeded(
+        itemId: String,
+        expectedPlaybackGen: Long,
+        expectedServerId: String?,
+    ) {
+        val stNow = _uiState.value
+        if (stNow.detail?.id == itemId) return
+        if (expectedServerId != null && stNow.activeServer?.id != expectedServerId) return
+        if (!MobileNetworkHelper.isNetworkConnected(appContext)) return
+        val expectedProfileGen = profileGen.get()
+        scope.launch {
+            val loaded = runCatchingCancellable { repository.getItemDetail(itemId) }.getOrNull()
+                ?: return@launch
+            if (playbackGen.get() != expectedPlaybackGen ||
+                profileGen.get() != expectedProfileGen ||
+                _uiState.value.route !is MobileRoute.Player ||
+                _uiState.value.activePlan?.itemId != itemId
+            ) {
+                return@launch
+            }
+            val safeDetail = if (_uiState.value.kidsBorrowingPersonalServer) {
+                sanitizeDetailForKidsBorrow(loaded)
+            } else {
+                loaded
+            }
+            _uiState.update { it.copy(detail = safeDetail) }
+        }
+    }
+
+    /**
+     * Start/resume an offline cache download directly from the active player session without
+     * forcing the user to back out to the Detail screen.
+     */
+    fun downloadActivePlayingItem() {
+        val st = _uiState.value
+        val plan = st.activePlan ?: return
+        if (st.playingOfflineRecord != null) {
+            showToast("当前正在播放本地离线文件")
+            return
+        }
+        val srvId = plan.serverId ?: st.activeServer?.id ?: return
+        val profileId = activeIsolationProfileId()
+        val isEpisode = !plan.seriesId.isNullOrBlank()
+        val itemId = if (isEpisode) plan.seriesId!! else plan.itemId
+        val episodeId = if (isEpisode) plan.itemId else null
+        val curEp = if (isEpisode) {
+            st.playerSeasonEpisodes.firstOrNull { it.id == plan.itemId }
+                ?: st.episodeContext.seasonEpisodes.firstOrNull { it.id == plan.itemId }
+        } else {
+            null
+        }
+        val existing = offlineManager.findRecord(profileId, srvId, itemId, episodeId)
+        if (existing?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED) {
+            showToast("当前内容已完成离线缓存")
+            return
+        }
+        val title = if (isEpisode) {
+            st.detail?.takeIf { it.id == itemId }?.title ?: plan.title.substringBefore(" · ")
+        } else {
+            plan.title
+        }
+        val subtitle = curEp?.let {
+            "${formatSeasonEpisodeCode(it.seasonNumber, it.episodeNumber)} · ${it.title}"
+        }
+        val blocked = offlineManager.startOrResumeDownload(
+            profileId = profileId,
+            serverId = srvId,
+            itemId = itemId,
+            episodeId = episodeId,
+            mediaSourceId = plan.mediaSourceId,
+            title = title,
+            subtitle = subtitle,
+            posterUrl = plan.posterUrl ?: lookupPosterUrlForItem(plan.itemId, plan.seriesId),
+            durationMs = plan.durationMs ?: playerEngine.state.value.durationMs.takeIf { it > 0L },
+            seasonNumber = curEp?.seasonNumber,
+            episodeNumber = curEp?.episodeNumber,
+            initialResumePositionMs = playerEngine.currentPositionMs().coerceAtLeast(0L),
+        )
+        if (blocked != null) {
+            showToast(blocked, isError = true)
+        } else {
+            showToast(if (isEpisode) "已加入本集离线缓存队列" else "已加入影片离线缓存队列")
         }
     }
 
@@ -2922,26 +3061,21 @@ class MobileAppStateHolder(
         sleepTimerJob?.cancel()
         sleepTimerJob = null
         val mins = preset.durationMinutes
-        _uiState.update {
-            it.copy(
-                sleepTimerPreset = preset,
-                sleepTimerRemainingSec = mins?.times(60),
-            )
-        }
+        _sleepTimerRemainingSec.value = mins?.times(60)
+        _uiState.update { it.copy(sleepTimerPreset = preset) }
         if (mins != null && mins > 0) {
             sleepTimerJob = scope.launch {
                 var remaining = mins * 60
                 while (remaining > 0) {
                     delay(1_000L)
                     remaining -= 1
-                    _uiState.update { it.copy(sleepTimerRemainingSec = remaining) }
+                    _sleepTimerRemainingSec.value = remaining
                 }
                 playerEngine.pause()
                 sessionController.reportPaused(isPaused = true)
                 checkpointOfflineInteraction()
-                _uiState.update {
-                    it.copy(sleepTimerPreset = SleepTimerPreset.OFF, sleepTimerRemainingSec = null)
-                }
+                _sleepTimerRemainingSec.value = null
+                _uiState.update { it.copy(sleepTimerPreset = SleepTimerPreset.OFF) }
                 showToast("定时关闭已触发，已暂停并保存进度")
             }
         }
@@ -3176,10 +3310,15 @@ class MobileAppStateHolder(
         scope.launch {
             runCatchingCancellable { repository.getEpisodes(seriesId, seasonId) }.onSuccess { eps ->
                 if (playbackGen.get() == expectedPlaybackGen && playerSeasonGen.get() == gen) {
+                    val safeEps = if (_uiState.value.kidsBorrowingPersonalServer) {
+                        eps.map(::sanitizeEpisodeForKidsBorrow)
+                    } else {
+                        eps
+                    }
                     _uiState.update {
                         it.copy(
                             playerSeasonEpisodesLoading = false,
-                            playerSeasonEpisodes = eps,
+                            playerSeasonEpisodes = safeEps,
                             playerSeasonEpisodesError = null,
                         )
                     }
@@ -3229,6 +3368,7 @@ class MobileAppStateHolder(
 
         val stack = _uiState.value.backStack
         val target = stack.lastOrNull() ?: MobileRoute.Tab(MobileTopTab.HOME)
+        _sleepTimerRemainingSec.value = null
         _uiState.update {
             it.copy(
                 route = target,
@@ -3245,7 +3385,6 @@ class MobileAppStateHolder(
                 audioOnlyMode = false,
                 screenLocked = false,
                 sleepTimerPreset = SleepTimerPreset.OFF,
-                sleepTimerRemainingSec = null,
                 lastIntroSkipPositionMs = null,
             )
         }
@@ -3492,6 +3631,7 @@ class MobileAppStateHolder(
      * space content can ever leak across profiles.
      */
     fun switchKidsMode(enableKids: Boolean) {
+        parentalGateGraceUntilMs = 0L
         if (_uiState.value.route is MobileRoute.Player) {
             exitPlayer()
         }
@@ -3648,6 +3788,10 @@ class MobileAppStateHolder(
     }
 
     fun addServerEndpoint(label: String, rawUrl: String) {
+        if (_uiState.value.kidsBorrowingPersonalServer) {
+            showToast("儿童只读模式下已锁定线路管理", isError = true)
+            return
+        }
         val srvId = _uiState.value.activeServer?.id ?: return
         val gen = endpointGen.incrementAndGet()
         scope.launch {
@@ -4107,6 +4251,25 @@ class MobileAppStateHolder(
             val s = (seasonNumber ?: 1).coerceAtLeast(0)
             val e = (episodeNumber ?: 1).coerceAtLeast(0)
             return "S${s.toString().padStart(2, '0')}E${e.toString().padStart(2, '0')}"
+        }
+
+        /**
+         * Round-robin interleave per-library batches for `ALL_LIBRARIES_SENTINEL` so newest Series,
+         * Anime, and Documentaries surface right alongside newest Movies instead of concatenating
+         * entire per-library buckets verbatim.
+         */
+        internal fun interleaveLibraryBatches(batches: List<List<MediaCard>>): List<MediaCard> {
+            if (batches.size <= 1) return batches.firstOrNull().orEmpty()
+            val maxSize = batches.maxOfOrNull { it.size } ?: 0
+            val out = ArrayList<MediaCard>(batches.sumOf { it.size })
+            for (idx in 0 until maxSize) {
+                for (batch in batches) {
+                    if (idx < batch.size) {
+                        out.add(batch[idx])
+                    }
+                }
+            }
+            return out
         }
 
         /**

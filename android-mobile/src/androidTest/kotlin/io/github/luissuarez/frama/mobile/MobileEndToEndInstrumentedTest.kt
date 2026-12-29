@@ -167,12 +167,48 @@ class MobileEndToEndInstrumentedTest {
             engine.tracks.value.subtitleTracks.none { it.isSelected }
         }
 
-        composeRule.runOnUiThread { engine.selectSubtitleTrack(assTrack.id) }
+        // 2b. Hot-rebuild ExoPlayer (libass OFF -> ON) after manual non-default audio + explicit subtitle OFF:
+        // MUST preserve BOTH the manual second audio track AND explicit subtitle OFF (never revert to defaults).
+        composeRule.runOnUiThread { engine.setAssLibassEnabled(false) }
+        waitUntil(
+            timeoutMs = 10_000L,
+            diagnostic = {
+                "$deviceLabel after libass=false: transport=${engine.state.value.transport}, " +
+                    "audio=${engine.tracks.value.audioTracks.map { "${it.label}:${it.isSelected}" }}, " +
+                    "subs=${engine.tracks.value.subtitleTracks.map { "${it.label}:${it.isSelected}" }}"
+            },
+        ) {
+            val st = engine.state.value
+            val cat = engine.tracks.value
+            (st.transport == TransportState.PLAYING || st.transport == TransportState.READY) &&
+                cat.audioTracks.any { it.label == secondAudio.label && it.isSelected } &&
+                cat.subtitleTracks.none { it.isSelected }
+        }
+        composeRule.runOnUiThread { engine.setAssLibassEnabled(true) }
+        waitUntil(
+            timeoutMs = 10_000L,
+            diagnostic = {
+                "$deviceLabel after libass=true: transport=${engine.state.value.transport}, " +
+                    "audio=${engine.tracks.value.audioTracks.map { "${it.label}:${it.isSelected}" }}, " +
+                    "subs=${engine.tracks.value.subtitleTracks.map { "${it.label}:${it.isSelected}" }}"
+            },
+        ) {
+            val st = engine.state.value
+            val cat = engine.tracks.value
+            (st.transport == TransportState.PLAYING || st.transport == TransportState.READY) &&
+                cat.audioTracks.any { it.label == secondAudio.label && it.isSelected } &&
+                cat.subtitleTracks.none { it.isSelected } &&
+                cat.subtitleTracks.any { it.isAssSubtitle }
+        }
+
+        val restoredAss = engine.tracks.value.subtitleTracks.firstOrNull { it.isAssSubtitle }
+            ?: engine.tracks.value.subtitleTracks.first()
+        composeRule.runOnUiThread { engine.selectSubtitleTrack(restoredAss.id) }
         waitUntil(
             timeoutMs = 6_000L,
             diagnostic = { "$deviceLabel subs after restoring ASS: ${engine.tracks.value.subtitleTracks}" },
         ) {
-            engine.tracks.value.subtitleTracks.any { it.id == assTrack.id && it.isSelected }
+            engine.tracks.value.subtitleTracks.any { it.id == restoredAss.id && it.isSelected }
         }
 
         // 3. Real accurate Seek to 12,000ms

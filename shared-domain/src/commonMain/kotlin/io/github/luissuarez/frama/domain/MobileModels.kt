@@ -268,9 +268,13 @@ fun isAllowedPrivateLanIp(rawIp: String): Boolean {
     val clean = rawIp.trim().trim('[', ']').substringBefore('%').lowercase()
     if (clean.isEmpty()) return false
 
-    // IPv4 literal check
+    // Strict canonical decimal IPv4 literal check (rejects leading zeros such as `010.0.0.1`
+    // which POSIX parsers may reinterpret in octal as public `8.0.0.1`).
     val v4Parts = clean.split('.')
-    if (v4Parts.size == 4 && v4Parts.all { it.isNotEmpty() && it.all(Char::isDigit) }) {
+    if (v4Parts.size == 4 && v4Parts.all { p ->
+            p.isNotEmpty() && p.all(Char::isDigit) && !(p.length > 1 && p.startsWith('0'))
+        }
+    ) {
         val octets = v4Parts.map { it.toIntOrNull() ?: return false }
         if (octets.any { it !in 0..255 }) return false
         val a = octets[0]
@@ -288,17 +292,70 @@ fun isAllowedPrivateLanIp(rawIp: String): Boolean {
         }
     }
 
-    // IPv6 ULA (`fc00::/7`: `fc` or `fd` first byte) — reject loopback `::1`, unspecified `::`, link-local `fe80::/10`, and global unicast.
+    // Full 16-byte IPv6 ULA (`fc00::/7`) validation — rejects malformed IPv6 syntax, loopback `::1`,
+    // unspecified `::`, link-local `fe80::/10`, global unicast, and AWS IMDSv2 `fd00:ec2::254`.
     if (':' in clean) {
-        if (clean == "::" || clean == "::1") return false
-        val firstHextet = clean.substringBefore(':')
-        if (firstHextet.isEmpty() || firstHextet.length > 4) return false
-        val value = firstHextet.toIntOrNull(16) ?: return false
-        val firstByte = (value ushr 8) and 0xFF
-        return (firstByte and 0xFE) == 0xFC
+        val bytes = parseStrictIpv6Bytes(clean) ?: return false
+        val firstByte = bytes[0].toInt() and 0xFF
+        if ((firstByte and 0xFE) != 0xFC) return false
+        val isAwsImdsV6 = bytes[0] == 0xFD.toByte() &&
+            bytes[1] == 0x00.toByte() &&
+            bytes[2] == 0x0E.toByte() &&
+            bytes[3] == 0xC2.toByte() &&
+            (4..13).all { bytes[it] == 0.toByte() } &&
+            bytes[14] == 0x02.toByte() &&
+            bytes[15] == 0x54.toByte()
+        return !isAwsImdsV6
     }
 
     return false
+}
+
+private fun parseStrictIpv6Bytes(raw: String): ByteArray? {
+    var work = raw
+    val lastColon = work.lastIndexOf(':')
+    if (lastColon >= 0 && '.' in work.substring(lastColon + 1)) {
+        val tail = work.substring(lastColon + 1).split('.')
+        if (tail.size != 4 || tail.any { p ->
+                p.isEmpty() || !p.all(Char::isDigit) || (p.length > 1 && p.startsWith('0'))
+            }
+        ) {
+            return null
+        }
+        val octets = tail.map { it.toIntOrNull() ?: return null }
+        if (octets.any { it !in 0..255 }) return null
+        val hi = (octets[0] shl 8) or octets[1]
+        val lo = (octets[2] shl 8) or octets[3]
+        work = work.substring(0, lastColon + 1) + hi.toString(16) + ":" + lo.toString(16)
+    }
+    val doubleColonParts = work.split("::")
+    if (doubleColonParts.size > 2) return null
+    val left = if (doubleColonParts[0].isEmpty()) emptyList() else doubleColonParts[0].split(':')
+    val right = if (doubleColonParts.size == 2 && doubleColonParts[1].isNotEmpty()) {
+        doubleColonParts[1].split(':')
+    } else {
+        emptyList()
+    }
+    val totalExplicit = left.size + right.size
+    if (doubleColonParts.size == 1 && totalExplicit != 8) return null
+    if (doubleColonParts.size == 2 && totalExplicit > 7) return null
+    val hextets = IntArray(8)
+    var idx = 0
+    for (part in left) {
+        if (part.isEmpty() || part.length > 4) return null
+        hextets[idx++] = part.toIntOrNull(16) ?: return null
+    }
+    idx += (8 - totalExplicit)
+    for (part in right) {
+        if (part.isEmpty() || part.length > 4) return null
+        hextets[idx++] = part.toIntOrNull(16) ?: return null
+    }
+    val out = ByteArray(16)
+    for (i in 0 until 8) {
+        out[i * 2] = ((hextets[i] ushr 8) and 0xFF).toByte()
+        out[i * 2 + 1] = (hextets[i] and 0xFF).toByte()
+    }
+    return out
 }
 
 private val CLIPBOARD_URL_REGEX = Regex("https?://[^\\s\"'<>\\u4e00-\\u9fff]+", RegexOption.IGNORE_CASE)

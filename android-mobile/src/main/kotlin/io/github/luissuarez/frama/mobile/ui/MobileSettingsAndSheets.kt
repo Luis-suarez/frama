@@ -922,7 +922,7 @@ fun MobileSheetHost(
             .imePadding(),
         contentAlignment = Alignment.BottomCenter,
     ) {
-        val sheetMaxContentHeight = (maxHeight * 0.78f).coerceIn(220.dp, 580.dp)
+        val sheetMaxContentHeight = (maxHeight * 0.80f).coerceIn(220.dp, 640.dp)
         // Sibling scrim layer dismisses the sheet when tapped outside without merging sheet semantics.
         Box(
             modifier = Modifier
@@ -1085,24 +1085,40 @@ private fun ServerSwitcherSheetContent(
         )
     }
 
-    MobilePrimaryCtaButton(
-        text = "添加媒体服务器",
-        icon = MobileIcon.PLUS,
-        onClick = { stateHolder.openSheet(MobileSheet.ADD_SERVER) },
-        modifier = Modifier.fillMaxWidth(),
-    )
+    if (uiState.kidsBorrowingPersonalServer) {
+        FeedbackBanner(
+            true to "当前处于儿童只读借用模式，已锁定服务器新增、切换与删除操作；如需调整媒体服务器，请先退出儿童模式。",
+        )
+    } else {
+        MobilePrimaryCtaButton(
+            text = "添加媒体服务器",
+            icon = MobileIcon.PLUS,
+            onClick = { stateHolder.openSheet(MobileSheet.ADD_SERVER) },
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+
+    val visibleServers = if (uiState.kidsBorrowingPersonalServer) {
+        listOfNotNull(uiState.activeServer)
+    } else {
+        uiState.servers
+    }
 
     Text(
-        text = "已保存服务器（${uiState.servers.size} 台）",
+        text = if (uiState.kidsBorrowingPersonalServer) {
+            "当前借用服务器（只读锁定）"
+        } else {
+            "已保存服务器（${visibleServers.size} 台）"
+        },
         fontSize = 12.sp,
         fontWeight = FontWeight.SemiBold,
         color = MobileTokens.TextSecondary,
     )
 
-    uiState.servers.forEach { srv ->
+    visibleServers.forEach { srv ->
         val selected = srv.id == uiState.activeServer?.id
         val dotColor = mobileServerAccent(srv.serverKind)
-        val confirmingDelete = pendingDeleteServerId == srv.id
+        val confirmingDelete = !uiState.kidsBorrowingPersonalServer && pendingDeleteServerId == srv.id
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1120,7 +1136,13 @@ private fun ServerSwitcherSheetContent(
                             if (selected) Color(0x8CF5C542) else MobileTokens.HairlineSubtle,
                             RoundedCornerShape(14.dp),
                         )
-                        .clickable { stateHolder.switchServer(srv.id) }
+                        .then(
+                            if (uiState.kidsBorrowingPersonalServer) {
+                                Modifier
+                            } else {
+                                Modifier.clickable { stateHolder.switchServer(srv.id) }
+                            },
+                        )
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1171,17 +1193,19 @@ private fun ServerSwitcherSheetContent(
                         }
                     }
                 }
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color(0x1EFF6B6B))
-                        .border(1.dp, Color(0x55FF6B6B), RoundedCornerShape(12.dp))
-                        .clickable { pendingDeleteServerId = if (confirmingDelete) null else srv.id }
-                        .semantics { contentDescription = "删除服务器 ${srv.name}" },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    MobileVectorIcon(MobileIcon.TRASH, MobileTokens.Error, size = 18.dp)
+                if (!uiState.kidsBorrowingPersonalServer) {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x1EFF6B6B))
+                            .border(1.dp, Color(0x55FF6B6B), RoundedCornerShape(12.dp))
+                            .clickable { pendingDeleteServerId = if (confirmingDelete) null else srv.id }
+                            .semantics { contentDescription = "删除服务器 ${srv.name}" },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        MobileVectorIcon(MobileIcon.TRASH, MobileTokens.Error, size = 18.dp)
+                    }
                 }
             }
 
@@ -1554,7 +1578,7 @@ private fun AddServerSheetContent(
                 modifier = Modifier.fillMaxWidth(),
             )
             MobileTonalButton(
-                text = if (showManualPlexForm) "收起手动地址与 Token 连接" else "或手动填写服务器地址与 X-Plex-Token",
+                text = if (showManualPlexForm) "收起手动地址与令牌连接" else "或手动填写服务器地址与访问令牌",
                 onClick = { showManualPlexForm = !showManualPlexForm },
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -1577,7 +1601,7 @@ private fun AddServerSheetContent(
             MobileTextField(
                 value = password,
                 onValueChange = { password = it },
-                label = "X-Plex-Token",
+                label = "Plex 访问令牌（X-Plex-Token）",
                 placeholder = "请输入 Plex 访问令牌",
                 isPassword = !showPassword,
                 imeAction = ImeAction.Done,
@@ -1818,7 +1842,16 @@ private fun OfflineManagerSheetContent(
         return
     }
 
-    records.forEach { rec ->
+    val groupedRecords = remember(records) {
+        records.sortedWith(
+            compareBy<OfflineDownloadRecord> { it.title.lowercase(java.util.Locale.ROOT) }
+                .thenBy { it.seasonNumber ?: Int.MAX_VALUE }
+                .thenBy { it.episodeNumber ?: Int.MAX_VALUE }
+                .thenByDescending { it.createdAtMs },
+        )
+    }
+
+    groupedRecords.forEach { rec ->
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1883,11 +1916,23 @@ private fun OfflineManagerSheetContent(
                     trackColor = Color(0x26FFFFFF),
                     modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(99.dp)),
                 )
+            } else if (rec.status == OfflineDownloadStatus.COMPLETED && rec.lastPositionMs > 5_000L && (rec.durationMs ?: 0L) > 0L) {
+                val watchProgress = (rec.lastPositionMs.toFloat() / rec.durationMs!!.toFloat()).coerceIn(0f, 1f)
+                LinearProgressIndicator(
+                    progress = { watchProgress },
+                    color = MobileTokens.AccentGold,
+                    trackColor = Color(0x22FFFFFF),
+                    modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(99.dp)),
+                )
             }
 
             val sizeLine = buildString {
                 append(formatByteSize(rec.downloadedBytes))
                 rec.totalBytes?.let { append(" / ${formatByteSize(it)}") }
+                if (rec.status == OfflineDownloadStatus.COMPLETED && rec.lastPositionMs > 5_000L) {
+                    append(" · 已看 ${formatMobileTimeMs(rec.lastPositionMs)}")
+                    rec.durationMs?.takeIf { it > 0L }?.let { append(" / ${formatMobileTimeMs(it)}") }
+                }
                 rec.errorMessage?.let { append(" · $it") }
             }
             Text(text = sizeLine, fontSize = 11.5.sp, color = MobileTokens.TextMuted)
@@ -1896,7 +1941,7 @@ private fun OfflineManagerSheetContent(
                 when (rec.status) {
                     OfflineDownloadStatus.COMPLETED -> {
                         MobilePrimaryCtaButton(
-                            text = "离线播放",
+                            text = if (rec.lastPositionMs > 5_000L) "继续离线播放" else "离线播放",
                             icon = MobileIcon.PLAY,
                             onClick = { stateHolder.playOfflineRecord(rec) },
                             modifier = Modifier.weight(1f),
@@ -1925,6 +1970,9 @@ private fun OfflineManagerSheetContent(
                                     subtitle = rec.subtitle,
                                     posterUrl = rec.posterUrl,
                                     durationMs = rec.durationMs,
+                                    seasonNumber = rec.seasonNumber,
+                                    episodeNumber = rec.episodeNumber,
+                                    initialResumePositionMs = rec.lastPositionMs,
                                 )
                                 if (blocked != null) stateHolder.showToast(blocked, isError = true)
                             },
@@ -2002,8 +2050,8 @@ private fun PushToTvSheetLayout(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(scrollState)
-                    .padding(horizontal = 18.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                    .padding(horizontal = 18.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 // Compact selected server summary card at top (zero redundant form clutter on first screen)
                 if (active != null) {
@@ -2246,12 +2294,12 @@ private fun PushToTvSheetLayout(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(18.dp)
+                        .height(32.dp)
                         .background(
                             Brush.verticalGradient(
                                 0.0f to Color.Transparent,
-                                0.65f to Color(0x99111218),
-                                1.0f to Color(0xCC111218),
+                                0.58f to Color(0xCC111218),
+                                1.0f to Color(0xFA111218),
                             ),
                         ),
                 )

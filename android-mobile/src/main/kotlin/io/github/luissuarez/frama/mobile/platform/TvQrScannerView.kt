@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -82,10 +83,11 @@ fun TvQrScannerView(
         }
     }
 
+    val containerHeight = if (hasCameraPermission) 168.dp else 108.dp
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(128.dp)
+            .height(containerHeight)
             .clip(RoundedCornerShape(16.dp))
             .background(Color(0xFF0E0E14))
             .border(1.dp, Color(0x24FFFFFF), RoundedCornerShape(16.dp)),
@@ -93,14 +95,14 @@ fun TvQrScannerView(
     ) {
         if (!hasCameraPermission) {
             Column(
-                modifier = Modifier.padding(16.dp),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
                     text = cameraError ?: "需要相机权限以扫描客厅 Android TV 屏幕上的配服二维码",
                     color = Color(0xFFA8A8B8),
-                    fontSize = 13.sp,
+                    fontSize = 12.5.sp,
                 )
                 Button(
                     onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
@@ -174,12 +176,13 @@ fun TvQrScannerView(
                                     .build()
                                     .also { imageAnalysis ->
                                         imageAnalysis.setAnalyzer(analyzerExecutor) { image ->
-                                            if (disposed.get()) {
-                                                image.close()
-                                                return@setAnalyzer
+                                            val decoded = try {
+                                                if (disposed.get()) null else decodeQrFromImageProxy(image, reader)
+                                            } catch (_: Throwable) {
+                                                null
+                                            } finally {
+                                                runCatching { image.close() }
                                             }
-                                            val decoded = decodeQrFromImageProxy(image, reader)
-                                            image.close()
                                             if (!decoded.isNullOrBlank() &&
                                                 !disposed.get() &&
                                                 !delivered.get()
@@ -230,11 +233,10 @@ fun TvQrScannerView(
                 },
             )
 
-            // Subtle amber-gold viewfinder frame
+            // Properly proportioned square amber-gold QR viewfinder with clean breathing margin
             Box(
                 modifier = Modifier
-                    .height(126.dp)
-                    .fillMaxWidth(0.54f)
+                    .size(124.dp)
                     .border(2.dp, Color(0xCCF5C542), RoundedCornerShape(14.dp)),
             )
 
@@ -255,25 +257,71 @@ fun TvQrScannerView(
 
 private fun decodeQrFromImageProxy(image: ImageProxy, reader: MultiFormatReader): String? {
     val plane = image.planes.firstOrNull() ?: return null
+    val width = image.width
+    val height = image.height
+    if (width <= 0 || height <= 0) return null
     val buffer = plane.buffer
-    val bytes = ByteArray(buffer.remaining())
-    buffer.get(bytes)
-    val source = PlanarYUVLuminanceSource(
-        bytes,
-        plane.rowStride,
-        image.height,
-        0,
-        0,
-        image.width,
-        image.height,
-        false,
-    )
-    val bitmap = BinaryBitmap(HybridBinarizer(source))
+    val rawBytes = ByteArray(buffer.remaining())
+    buffer.get(rawBytes)
+    val compactLuma = extractCompactLumaPlane(
+        src = rawBytes,
+        width = width,
+        height = height,
+        rowStride = plane.rowStride,
+        pixelStride = plane.pixelStride,
+    ) ?: return null
     return try {
+        val source = PlanarYUVLuminanceSource(
+            compactLuma,
+            width,
+            height,
+            0,
+            0,
+            width,
+            height,
+            false,
+        )
+        val bitmap = BinaryBitmap(HybridBinarizer(source))
         reader.decodeWithState(bitmap).text
     } catch (_: Throwable) {
         null
     } finally {
         reader.reset()
     }
+}
+
+/**
+ * Safely repack a CameraX `YUV_420_888` Y plane (where `rowStride > width` and many Qualcomm /
+ * Samsung HALs omit trailing row padding on the final scanline) into a tight `width * height`
+ * buffer so `PlanarYUVLuminanceSource` NEVER throws `IllegalArgumentException` or OOB.
+ */
+internal fun extractCompactLumaPlane(
+    src: ByteArray,
+    width: Int,
+    height: Int,
+    rowStride: Int,
+    pixelStride: Int = 1,
+): ByteArray? {
+    if (width <= 0 || height <= 0 || rowStride < width || pixelStride <= 0) return null
+    val minRequired = (height - 1).toLong() * rowStride.toLong() + (width - 1).toLong() * pixelStride.toLong() + 1L
+    if (src.size.toLong() < minRequired) return null
+    if (rowStride == width && pixelStride == 1) {
+        return if (src.size == width * height) src else src.copyOf(width * height)
+    }
+    val out = ByteArray(width * height)
+    if (pixelStride == 1) {
+        for (row in 0 until height) {
+            System.arraycopy(src, row * rowStride, out, row * width, width)
+        }
+    } else {
+        var dstIdx = 0
+        for (row in 0 until height) {
+            var srcIdx = row * rowStride
+            for (col in 0 until width) {
+                out[dstIdx++] = src[srcIdx]
+                srcIdx += pixelStride
+            }
+        }
+    }
+    return out
 }

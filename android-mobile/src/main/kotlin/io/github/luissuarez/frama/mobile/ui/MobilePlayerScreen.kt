@@ -192,10 +192,26 @@ fun MobilePlayerScreen(
     // (appScope) so background audio-only listening continues cleanly even when the screen is locked.
 
     // Keep player controls & lock-screen unlock button persistently reachable when TalkBack
-    // touch exploration is enabled so screen-reader users never lose focus mid-traversal.
-    val touchExplorationEnabled = remember(context) {
+    // touch exploration is enabled — listen dynamically so toggling TalkBack mid-playback
+    // immediately updates controls auto-hide and lock-screen unlock reachability.
+    val localFontScale = androidx.compose.ui.platform.LocalConfiguration.current.fontScale
+    var touchExplorationEnabled by remember(context) {
         val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
-        am?.isTouchExplorationEnabled == true
+        mutableStateOf(am?.isTouchExplorationEnabled == true)
+    }
+    DisposableEffect(context) {
+        val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+        val listener = AccessibilityManager.TouchExplorationStateChangeListener { enabled ->
+            touchExplorationEnabled = enabled
+        }
+        am?.addTouchExplorationStateChangeListener(listener)
+        touchExplorationEnabled = am?.isTouchExplorationEnabled == true
+        onDispose {
+            am?.removeTouchExplorationStateChangeListener(listener)
+        }
+    }
+    LaunchedEffect(localFontScale) {
+        stateHolder.playerEngine.applySubtitleAppearance(stateHolder.playerEngine.state.value.subtitleAppearance)
     }
 
     // Auto-hide controls after 4.5s while playing (exempt under TalkBack touch exploration)
@@ -260,12 +276,12 @@ fun MobilePlayerScreen(
     // - Idle (controls hidden): 0.0f so native libass top signs & bottom bilingual captions render 1:1 with zero top clipping.
     // - Tablet 16:10 full-screen controls: 0.20f around 0.44H so bottom captions clear SeekBar by > 35dp and top signs clear header by > 39dp.
     // - Phone landscape controls: 0.28f around 0.44H so top signs clear title bar and bottom captions float cleanly above SeekBar.
-    // - Phone portrait 16:9 single-row controls: gentle 0.12f lift around 0.28H so bottom ASS clears SeekBar without shrinking captions tiny.
+    // - Phone portrait 16:9 single-row controls: 0.24f lift around 0.14H (`scale = 0.724`) so bilingual bottom ASS clears the 52dp SeekBar by > 24dp while top signs stay cleanly inside 0.075H.
     LaunchedEffect(controlsVisible, activeSideSheet, isFullCinemaStage, isTablet) {
         val (lift, pivotY) = when {
             controlsVisible && activeSideSheet == null && isFullCinemaStage && isTablet -> 0.20f to 0.44f
             controlsVisible && activeSideSheet == null && isFullCinemaStage -> 0.28f to 0.44f
-            controlsVisible && activeSideSheet == null && !isFullCinemaStage -> 0.12f to 0.28f
+            controlsVisible && activeSideSheet == null && !isFullCinemaStage -> 0.24f to 0.14f
             else -> 0.0f to 0.44f
         }
         (stateHolder.playerEngine as? Media3PlayerEngine)?.setMobileAssPivotRatioY(pivotY)
@@ -1233,11 +1249,11 @@ fun MobilePlayerScreen(
                                     .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
                                     .drawWithContent {
                                         drawContent()
-                                        if (dockToolsScroll.canScrollForward) {
+                                        if (dockToolsScroll.canScrollForward && dockToolsScroll.maxValue > 8) {
                                             drawRect(
                                                 brush = Brush.horizontalGradient(
                                                     0.0f to Color.Black,
-                                                    0.88f to Color.Black,
+                                                    0.91f to Color.Black,
                                                     1.0f to Color.Transparent,
                                                 ),
                                                 blendMode = BlendMode.DstIn,
@@ -1246,7 +1262,9 @@ fun MobilePlayerScreen(
                                     },
                             ) {
                                 Row(
-                                    modifier = Modifier.horizontalScroll(dockToolsScroll),
+                                    modifier = Modifier
+                                        .horizontalScroll(dockToolsScroll)
+                                        .padding(end = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     val hasEpisodes = uiState.episodeContext.seasonEpisodes.isNotEmpty() || !plan?.seriesId.isNullOrBlank()
@@ -1306,6 +1324,17 @@ fun MobilePlayerScreen(
                                         contentDesc = "播放与解码信息",
                                         onClick = { stateHolder.openSheet(MobileSheet.PLAYER_DIAGNOSTICS) },
                                     )
+                                    if (uiState.playingOfflineRecord == null && plan != null) {
+                                        PlayerDockButton(
+                                            icon = MobileIcon.DOWNLOAD,
+                                            label = null,
+                                            contentDesc = "离线缓存当前内容",
+                                            onClick = {
+                                                stateHolder.downloadActivePlayingItem()
+                                                bumpControls()
+                                            },
+                                        )
+                                    }
                                 }
                             }
                             // Pin Exit Fullscreen strictly OUTSIDE horizontalScroll so it NEVER clips on
@@ -1389,26 +1418,68 @@ fun MobilePlayerScreen(
                 },
             )
             if (!isFullCinemaStage) {
-                val hideCompanionA11y = activeSideSheet != null ||
+                val hideCompanionA11y = uiState.screenLocked ||
+                    activeSideSheet != null ||
                     (uiState.meteredPlaybackPauseNotice && uiState.playingOfflineRecord == null && !uiState.isInPipMode) ||
                     (uiState.playerError ?: playerState.errorMessage) != null
-                PortraitPlayerCompanionPanel(
-                    uiState = uiState,
-                    playerState = playerState,
-                    tracks = tracks,
-                    stateHolder = stateHolder,
-                    onPickLocalSubtitle = { subtitlePickerLauncher.launch(arrayOf("*/*")) },
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f)
-                        .then(
-                            if (hideCompanionA11y) {
-                                Modifier.clearAndSetSemantics { hideFromAccessibility() }
-                            } else {
-                                Modifier
-                            },
-                        ),
-                )
+                        .weight(1f),
+                ) {
+                    PortraitPlayerCompanionPanel(
+                        uiState = uiState,
+                        playerState = playerState,
+                        tracks = tracks,
+                        stateHolder = stateHolder,
+                        onPickLocalSubtitle = { subtitlePickerLauncher.launch(arrayOf("*/*")) },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .then(
+                                if (hideCompanionA11y) {
+                                    Modifier.clearAndSetSemantics { hideFromAccessibility() }
+                                } else {
+                                    Modifier
+                                },
+                            ),
+                    )
+                    if (uiState.screenLocked) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0xC8070709))
+                                .pointerInput(Unit) {
+                                    awaitPointerEventScope {
+                                        while (true) {
+                                            val ev = awaitPointerEvent()
+                                            ev.changes.forEach { it.consume() }
+                                            unlockHintVisible = true
+                                        }
+                                    }
+                                }
+                                .padding(24.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                MobileVectorIcon(MobileIcon.LOCK, MobileTokens.AccentGold, size = 24.dp)
+                                Text(
+                                    text = "屏幕已锁定防误触",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MobileTokens.TextPrimary,
+                                )
+                                Text(
+                                    text = "请点击上方视频画面中的解锁按钮恢复操作",
+                                    fontSize = 12.sp,
+                                    color = MobileTokens.TextMuted,
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1881,7 +1952,7 @@ private fun PlayerDockButton(
             .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
             .semantics { contentDescription = contentDesc }
-            .padding(horizontal = 8.dp),
+            .padding(horizontal = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -1916,6 +1987,21 @@ private fun PortraitPlayerCompanionPanel(
     modifier: Modifier = Modifier,
 ) {
     val plan = uiState.activePlan
+    val allOffline by stateHolder.offlineManager.records.collectAsState()
+    val isolationProfileId = stateHolder.activeIsolationProfileId()
+    val activeServerId = plan?.serverId ?: uiState.activeServer?.id.orEmpty()
+    val cachedEpisodeIds = remember(allOffline, isolationProfileId, activeServerId) {
+        allOffline.values
+            .filter {
+                it.profileId == isolationProfileId &&
+                    it.serverId == activeServerId &&
+                    it.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED
+            }
+            .mapNotNull { it.episodeId ?: it.itemId }
+            .toSet()
+    }
+    val currentAlreadyCached = uiState.playingOfflineRecord != null ||
+        (plan != null && plan.itemId in cachedEpisodeIds)
     LaunchedEffect(plan?.seriesId) {
         if (!plan?.seriesId.isNullOrBlank()) {
             stateHolder.ensurePlayerSeasonsLoaded()
@@ -2036,6 +2122,16 @@ private fun PortraitPlayerCompanionPanel(
                         activeColor = if (uiState.audioOnlyMode) MobileTokens.AccentGold else null,
                         onClick = stateHolder::toggleAudioOnlyMode,
                     )
+                    if (uiState.playingOfflineRecord == null && plan != null) {
+                        MobileTonalButton(
+                            text = if (currentAlreadyCached) "已缓存" else "离线缓存",
+                            icon = if (currentAlreadyCached) MobileIcon.CHECK else MobileIcon.DOWNLOAD,
+                            activeColor = if (currentAlreadyCached) MobileTokens.Success else null,
+                            activeBg = if (currentAlreadyCached) Color(0x244ADE80) else null,
+                            activeBorder = if (currentAlreadyCached) Color(0x6B4ADE80) else null,
+                            onClick = stateHolder::downloadActivePlayingItem,
+                        )
+                    }
                     MobileTonalButton(
                         text = "导入本地字幕",
                         icon = MobileIcon.FOLDER_OPEN,
@@ -2126,6 +2222,7 @@ private fun PortraitPlayerCompanionPanel(
                         PlayerEpisodeCompactRow(
                             episode = ep,
                             isCurrent = isCurrent,
+                            isCachedOffline = ep.id in cachedEpisodeIds,
                             onClick = { if (!isCurrent) stateHolder.playItem(ep.id) },
                         )
                     }
@@ -2212,7 +2309,11 @@ private fun PortraitPlayerCompanionPanel(
                         ) {
                             movieDetail.people.take(10).forEach { person ->
                                 Column(
-                                    modifier = Modifier.width(64.dp),
+                                    modifier = Modifier
+                                        .width(64.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { stateHolder.openPerson(person.id, person.name) }
+                                        .padding(vertical = 2.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
@@ -2249,6 +2350,57 @@ private fun PortraitPlayerCompanionPanel(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        } else if (plan != null) {
+            // Direct launch from Home Continue Watching / Hero or Offline Manager before detail
+            // metadata resolves (or fully offline): always show informative movie card (zero dead black void).
+            item(key = "portrait_movie_fallback_card") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MobileTokens.Surface)
+                        .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(14.dp))
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val isOfflinePlay = uiState.playingOfflineRecord != null
+                    Text(
+                        text = if (isOfflinePlay) "本地离线播放" else "正在播放影片",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MobileTokens.TextPrimary,
+                    )
+                    Text(
+                        text = if (isOfflinePlay) {
+                            "当前正在离线直读本机缓存文件，免流量播放且已自动记忆音轨、字幕与观影进度。"
+                        } else {
+                            "已直接进入续播，正在同步影片详情与演职员信息；可点击上方快捷栏切换音轨、字幕、倍速或一键离线缓存。"
+                        },
+                        fontSize = 12.5.sp,
+                        color = MobileTokens.TextSecondary,
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val durMs = playerState.durationMs.takeIf { it > 0L } ?: plan.durationMs
+                        if (durMs != null && durMs > 0L) {
+                            MobileSpecPill(text = "片长 ${formatDurationBadge(durMs)}")
+                        }
+                        if (isOfflinePlay) {
+                            MobileSpecPill(
+                                text = "已离线缓存",
+                                textColor = MobileTokens.Success,
+                                borderColor = Color(0x664ADE80),
+                            )
+                        }
+                        tracks.audioTracks.firstOrNull { it.isSelected }?.let { audio ->
+                            MobileSpecPill(text = audio.label)
                         }
                     }
                 }
@@ -2528,11 +2680,25 @@ private fun PlayerSideFloatingCard(
                                 Text("当前影片暂无分集列表", fontSize = 12.5.sp, color = MobileTokens.TextMuted, modifier = Modifier.padding(8.dp))
                             }
                             else -> {
+                                val allOffline by stateHolder.offlineManager.records.collectAsState()
+                                val isoProf = stateHolder.activeIsolationProfileId()
+                                val srvId = plan?.serverId ?: uiState.activeServer?.id.orEmpty()
+                                val cachedIds = remember(allOffline, isoProf, srvId) {
+                                    allOffline.values
+                                        .filter {
+                                            it.profileId == isoProf &&
+                                                it.serverId == srvId &&
+                                                it.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED
+                                        }
+                                        .mapNotNull { it.episodeId ?: it.itemId }
+                                        .toSet()
+                                }
                                 eps.forEach { ep ->
                                     val isCurrent = ep.id == plan?.itemId
                                     PlayerEpisodeCompactRow(
                                         episode = ep,
                                         isCurrent = isCurrent,
+                                        isCachedOffline = ep.id in cachedIds,
                                         onClick = {
                                             if (!isCurrent) {
                                                 onClose()
@@ -2835,9 +3001,7 @@ private fun PlayerSideFloatingCard(
                             )
                         }
                     }
-                    uiState.sleepTimerRemainingSec?.let { rem ->
-                        Text("剩余 ${rem / 60} 分 ${rem % 60} 秒后自动暂停", fontSize = 11.sp, color = MobileTokens.AccentGold)
-                    }
+                    PlayerSleepTimerCountdownLeaf(stateHolder)
 
                     Text("画面比例", fontSize = 11.sp, color = MobileTokens.TextMuted)
                     Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
@@ -3007,9 +3171,22 @@ private fun PlayerSideFloatingCard(
 }
 
 @Composable
+private fun PlayerSleepTimerCountdownLeaf(stateHolder: MobileAppStateHolder) {
+    val remaining by stateHolder.sleepTimerRemainingSec.collectAsState()
+    remaining?.let { rem ->
+        Text(
+            text = "剩余 ${rem / 60} 分 ${rem % 60} 秒后自动暂停",
+            fontSize = 11.sp,
+            color = MobileTokens.AccentGold,
+        )
+    }
+}
+
+@Composable
 private fun PlayerEpisodeCompactRow(
     episode: io.github.luissuarez.frama.domain.EpisodeItem,
     isCurrent: Boolean,
+    isCachedOffline: Boolean = false,
     onClick: () -> Unit,
 ) {
     val watched = (episode.playedPercentage ?: 0.0) >= 95.0
@@ -3072,11 +3249,24 @@ private fun PlayerEpisodeCompactRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text(
-                    text = MobileAppStateHolder.formatSeasonEpisodeCode(episode.seasonNumber, episode.episodeNumber),
-                    fontSize = 11.sp,
-                    color = MobileTokens.TextMuted,
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = MobileAppStateHolder.formatSeasonEpisodeCode(episode.seasonNumber, episode.episodeNumber),
+                        fontSize = 11.sp,
+                        color = MobileTokens.TextMuted,
+                    )
+                    if (isCachedOffline) {
+                        Text(
+                            text = "已缓存",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MobileTokens.Success,
+                        )
+                    }
+                }
                 Text(
                     text = when {
                         isCurrent -> "播放中"

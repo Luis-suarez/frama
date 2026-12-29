@@ -57,7 +57,9 @@ class MobileOfflineDownloadManager(
         runCatching { baseDir.canonicalPath }.getOrDefault(baseDir.absolutePath) + File.separator
     private val indexFile = File(baseDir, "index.json")
 
-    private val _records = MutableStateFlow<Map<String, OfflineDownloadRecord>>(loadIndex())
+    private val _records = MutableStateFlow<Map<String, OfflineDownloadRecord>>(
+        loadIndex().also(::sweepOrphanedDiskFiles),
+    )
     val records: StateFlow<Map<String, OfflineDownloadRecord>> = _records.asStateFlow()
 
     private val activeJobs = ConcurrentHashMap<String, Job>()
@@ -641,6 +643,7 @@ class MobileOfflineDownloadManager(
             }
         }
         _records.update { it - key }
+        prefsStore.clearOfflineTrackSelection(key)
         persistIndex()
         notifyActiveDownloads()
     }
@@ -709,6 +712,7 @@ class MobileOfflineDownloadManager(
         fileSlug: String,
     ): List<OfflineSubtitleEntry> {
         val out = mutableListOf<OfflineSubtitleEntry>()
+        val createdFiles = mutableListOf<File>()
         val prioritized = plan.externalSubtitles.sortedBy { sub ->
             val lang = sub.language.orEmpty().lowercase(Locale.ROOT)
             val lbl = sub.label.lowercase(Locale.ROOT)
@@ -716,55 +720,90 @@ class MobileOfflineDownloadManager(
                 lbl.contains("中") || lbl.contains("简") || lbl.contains("繁") || lbl.contains("双语")
             if (isZh) 0 else 1
         }
-        prioritized.take(8).forEachIndexed { idx, sub ->
-            if (baseDir.usableSpace < MIN_FREE_STORAGE_BYTES + MAX_EXTERNAL_SUBTITLE_BYTES) return@forEachIndexed
-            val url = selectEffectiveSubtitleUrl(sub)
-            val scheme = url.substringBefore("://", "").lowercase(Locale.ROOT)
-            if (scheme != "http" && scheme != "https") return@forEachIndexed
-            val ext = sub.format.lowercase(Locale.ROOT).takeIf { it in setOf("ass", "ssa", "srt", "vtt") } ?: "srt"
-            val dest = File(baseDir, "${fileSlug}_sub$idx.$ext")
-            val succeeded = try {
-                val req = Request.Builder().url(url).build()
-                httpHandle.client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use false
-                    val body = resp.body ?: return@use false
-                    var written = 0L
-                    body.byteStream().use { input ->
-                        FileOutputStream(dest).use { output ->
-                            val buf = ByteArray(16 * 1024)
-                            while (true) {
-                                val read = input.read(buf)
-                                if (read <= 0) break
-                                written += read
-                                if (written > MAX_EXTERNAL_SUBTITLE_BYTES) {
-                                    error("Subtitle exceeded 20 MB cap")
+        try {
+            prioritized.take(8).forEachIndexed { idx, sub ->
+                if (baseDir.usableSpace < MIN_FREE_STORAGE_BYTES + MAX_EXTERNAL_SUBTITLE_BYTES) return@forEachIndexed
+                val url = selectEffectiveSubtitleUrl(sub)
+                val scheme = url.substringBefore("://", "").lowercase(Locale.ROOT)
+                if (scheme != "http" && scheme != "https") return@forEachIndexed
+                val ext = sub.format.lowercase(Locale.ROOT).takeIf { it in setOf("ass", "ssa", "srt", "vtt") } ?: "srt"
+                val dest = File(baseDir, "${fileSlug}_sub$idx.$ext")
+                createdFiles += dest
+                val succeeded = try {
+                    val req = Request.Builder().url(url).build()
+                    httpHandle.client.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use false
+                        val body = resp.body ?: return@use false
+                        var written = 0L
+                        body.byteStream().use { input ->
+                            FileOutputStream(dest).use { output ->
+                                val buf = ByteArray(16 * 1024)
+                                while (true) {
+                                    val read = input.read(buf)
+                                    if (read <= 0) break
+                                    written += read
+                                    if (written > MAX_EXTERNAL_SUBTITLE_BYTES) {
+                                        error("Subtitle exceeded 20 MB cap")
+                                    }
+                                    output.write(buf, 0, read)
                                 }
-                                output.write(buf, 0, read)
+                                output.flush()
                             }
-                            output.flush()
                         }
+                        written > 0L
                     }
-                    written > 0L
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    false
                 }
-            } catch (ce: CancellationException) {
-                runCatching { dest.delete() }
-                throw ce
-            } catch (_: Throwable) {
-                false
+                if (succeeded && dest.isFile && dest.length() > 0L) {
+                    out += OfflineSubtitleEntry(
+                        localFilePath = dest.absolutePath,
+                        label = sub.label.takeIf { it.isNotBlank() } ?: "离线字幕 ${idx + 1}",
+                        language = sub.language?.takeIf { it.isNotBlank() }
+                            ?: LocalSubtitleStore.inferSubtitleLanguage(sub.label),
+                        format = ext.uppercase(Locale.ROOT),
+                    )
+                } else {
+                    runCatching { dest.delete() }
+                }
             }
-            if (succeeded && dest.isFile && dest.length() > 0L) {
-                out += OfflineSubtitleEntry(
-                    localFilePath = dest.absolutePath,
-                    label = sub.label.takeIf { it.isNotBlank() } ?: "离线字幕 ${idx + 1}",
-                    language = sub.language?.takeIf { it.isNotBlank() }
-                        ?: LocalSubtitleStore.inferSubtitleLanguage(sub.label),
-                    format = ext.uppercase(Locale.ROOT),
-                )
-            } else {
-                runCatching { dest.delete() }
+            return out
+        } catch (ce: CancellationException) {
+            createdFiles.forEach { f ->
+                if (isWithinBaseDirForDelete(f)) runCatching { f.delete() }
+            }
+            throw ce
+        }
+    }
+
+    /**
+     * Startup hygiene sweep: delete orphaned media/subtitle files left behind by process force-kills
+     * during external subtitle downloads or incomplete writes that are not referenced by `index.json`.
+     */
+    private fun sweepOrphanedDiskFiles(indexed: Map<String, OfflineDownloadRecord>) {
+        runCatching {
+            val referenced = buildSet {
+                indexed.values.forEach { rec ->
+                    runCatching { File(rec.localFilePath).canonicalPath }.getOrNull()?.let(::add)
+                    runCatching { File("${rec.localFilePath}.part").canonicalPath }.getOrNull()?.let(::add)
+                    rec.localSubtitlePaths.forEach { p ->
+                        runCatching { File(p).canonicalPath }.getOrNull()?.let(::add)
+                    }
+                    rec.localSubtitleEntries.forEach { e ->
+                        runCatching { File(e.localFilePath).canonicalPath }.getOrNull()?.let(::add)
+                    }
+                }
+            }
+            baseDir.listFiles()?.forEach { file ->
+                if (!isWithinBaseDirForDelete(file)) return@forEach
+                val canonical = runCatching { file.canonicalPath }.getOrNull() ?: return@forEach
+                if (canonical !in referenced) {
+                    runCatching { file.delete() }
+                }
             }
         }
-        return out
     }
 
     private fun upsertRecord(record: OfflineDownloadRecord, persist: Boolean = true) {

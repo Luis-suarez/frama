@@ -253,6 +253,10 @@ class MobilePreferencesStore(context: Context) {
         }.getOrNull()
     }
 
+    fun clearOfflineTrackSelection(recordKey: String) {
+        prefs.edit().remove(offlineTrackSelectionKey(recordKey)).apply()
+    }
+
     private fun offlineTrackSelectionKey(recordKey: String): String =
         "offline_track_sel_${recordKey.trim()}"
 

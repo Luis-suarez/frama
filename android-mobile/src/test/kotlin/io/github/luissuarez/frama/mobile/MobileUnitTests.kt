@@ -439,4 +439,75 @@ class MobileUnitTests {
         assertEquals("S01E02", MobileAppStateHolder.formatSeasonEpisodeCode(1, 2))
         assertEquals("S12E10", MobileAppStateHolder.formatSeasonEpisodeCode(12, 10))
     }
+
+    @Test
+    fun extractCompactLumaPlaneHandlesStridedRowsWithoutFinalPadding() {
+        val width = 4
+        val height = 3
+        val rowStride = 6
+        // Real Qualcomm/Samsung CameraX HAL quirk: final scanline omits trailing 2 padding bytes!
+        val src = ByteArray(rowStride * (height - 1) + width)
+        for (r in 0 until height) {
+            for (c in 0 until width) {
+                src[r * rowStride + c] = (r * 10 + c + 1).toByte()
+            }
+        }
+        val compact = io.github.luissuarez.frama.mobile.platform.extractCompactLumaPlane(
+            src = src,
+            width = width,
+            height = height,
+            rowStride = rowStride,
+            pixelStride = 1,
+        )
+        assertNotNull(compact)
+        assertEquals(width * height, compact!!.size)
+        for (r in 0 until height) {
+            for (c in 0 until width) {
+                assertEquals((r * 10 + c + 1).toByte(), compact[r * width + c])
+            }
+        }
+        // Truncated buffer returns null cleanly instead of throwing OOB
+        assertNull(
+            io.github.luissuarez.frama.mobile.platform.extractCompactLumaPlane(
+                src = ByteArray(5),
+                width = width,
+                height = height,
+                rowStride = rowStride,
+            ),
+        )
+    }
+
+    @Test
+    fun privateLanIpValidatorRejectsLeadingZerosMalformedIpv6AndAwsImdsV6() {
+        assertTrue(isAllowedPrivateLanIp("10.0.0.1"))
+        assertTrue(isAllowedPrivateLanIp("192.168.1.50"))
+        assertTrue(isAllowedPrivateLanIp("172.16.0.9"))
+        assertTrue(isAllowedPrivateLanIp("100.64.0.10"))
+        assertTrue(isAllowedPrivateLanIp("fd12:3456:789a::1"))
+        assertTrue(isAllowedPrivateLanIp("fc00::10"))
+
+        assertFalse(isAllowedPrivateLanIp("010.0.0.1"))
+        assertFalse(isAllowedPrivateLanIp("0192.168.1.1"))
+        assertFalse(isAllowedPrivateLanIp("100.100.100.200"))
+        assertFalse(isAllowedPrivateLanIp("169.254.169.254"))
+        assertFalse(isAllowedPrivateLanIp("fd00:ec2::254"))
+        assertFalse(isAllowedPrivateLanIp("fd00:xyz::1"))
+        assertFalse(isAllowedPrivateLanIp("fd00:1:2:3:4:5:6:7:8"))
+        assertFalse(isAllowedPrivateLanIp("fe80::1"))
+        assertFalse(isAllowedPrivateLanIp("::1"))
+    }
+
+    @Test
+    fun interleaveLibraryBatchesMergesNewestAcrossLibrariesInsteadOfBucketConcatenation() {
+        val movies = listOf(
+            MediaCard("m1", "Movie 1", null, "Movie", 2025, 8.5f, null, null, null),
+            MediaCard("m2", "Movie 2", null, "Movie", 2024, 8.1f, null, null, null),
+        )
+        val series = listOf(
+            MediaCard("s1", "Series 1", null, "Series", 2025, 9.2f, null, null, null),
+            MediaCard("s2", "Series 2", null, "Series", 2024, 8.8f, null, null, null),
+        )
+        val merged = MobileAppStateHolder.interleaveLibraryBatches(listOf(movies, series))
+        assertEquals(listOf("m1", "s1", "m2", "s2"), merged.map { it.id })
+    }
 }

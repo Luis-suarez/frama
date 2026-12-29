@@ -471,8 +471,9 @@ fun MobileTonalButton(
     modifier: Modifier = Modifier,
 ) {
     val bg = if (enabled) (activeBg ?: Color(0x1CFFFFFF)) else Color(0x0DF4F4F8)
-    val border = if (enabled) (activeBorder ?: MobileTokens.Hairline) else Color(0x12FFFFFF)
-    val fg = if (enabled) (activeColor ?: MobileTokens.TextPrimary) else Color(0x52F4F4F8)
+    val border = if (enabled) (activeBorder ?: MobileTokens.Hairline) else Color(0x1CFFFFFF)
+    // Disabled tonal/blocking buttons maintain >= 5.1:1 WCAG contrast on obsidian sheet surfaces (#1D1E23)
+    val fg = if (enabled) (activeColor ?: MobileTokens.TextPrimary) else Color(0xA6F4F4F8)
     Row(
         modifier = modifier
             .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)

@@ -848,7 +848,8 @@ class Media3PlayerEngine(
             _state.update { it.copy(playbackSpeed = clamped) }
 
             val activePlan = currentPlan
-            val mustRebuildPcm = !pcmOnlyForSpeed &&
+            val mustRebuildPcm = !isMobileDevice &&
+                !pcmOnlyForSpeed &&
                 activePlan != null &&
                 shouldForcePcmForPlaybackSpeed(
                     speed = clamped,
@@ -860,37 +861,7 @@ class Media3PlayerEngine(
                 // Switch seamlessly from encoded passthrough (AC3/EAC3/DTS) to PCM + Sonic time-stretch
                 // at the exact millisecond so speed changes work reliably on TV devices.
                 pcmOnlyForSpeed = true
-                val planForRebuild = snapshotActiveTrackSelectionIntoPlan(activePlan)
-                val resumePos = player?.currentPosition?.coerceAtLeast(0L) ?: _state.value.positionMs
-                val wasPlaying = player?.playWhenReady ?: true
-                releasePlayerInternal(clearPlan = false, replacingPlayer = true)
-                currentPlan = planForRebuild
-                appliedInitialAudioPreference = false
-                appliedInitialSubtitlePreference = false
-                subtitleMatchWasExact = false
-                val exo = ensurePlayer()
-                val sessionHandle = activeSessionHttpHandle
-                    ?: EmbyOriginSafeHttp.createSessionMediaClientHandle(
-                        boundAuth = activeBoundAuth,
-                        followSystemProxy = followSystemProxy,
-                    ).also {
-                        activeSessionHttpHandle = it
-                    }
-                if (videoTrackDisabled) {
-                    exo.trackSelectionParameters = exo.trackSelectionParameters
-                        .buildUpon()
-                        .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
-                        .build()
-                }
-                withInternalSeekMutation {
-                    exo.setMediaSource(buildSessionMediaSource(planForRebuild, sessionHandle), resumePos)
-                }
-                exo.playbackParameters = PlaybackParameters(clamped, 1.0f)
-                exo.prepare()
-                withInternalPlayWhenReadyMutation {
-                    exo.playWhenReady = wasPlaying
-                }
-                restartProgressTicker()
+                rebuildPlayerPreservingSessionState(activePlan, targetSpeed = clamped)
             } else {
                 player?.playbackParameters = PlaybackParameters(clamped, 1.0f)
             }
@@ -947,38 +918,7 @@ class Media3PlayerEngine(
             _state.update { it.copy(bufferPreset = preset) }
 
             val activePlan = currentPlan ?: return@runOnMain
-            val planForRebuild = snapshotActiveTrackSelectionIntoPlan(activePlan)
-            val resumePos = player?.currentPosition?.coerceAtLeast(0L) ?: _state.value.positionMs
-            val wasPlaying = player?.playWhenReady ?: true
-
-            releasePlayerInternal(clearPlan = false, replacingPlayer = true)
-            currentPlan = planForRebuild
-            appliedInitialAudioPreference = false
-            appliedInitialSubtitlePreference = false
-            subtitleMatchWasExact = false
-            val exo = ensurePlayer()
-            val sessionHandle = activeSessionHttpHandle
-                ?: EmbyOriginSafeHttp.createSessionMediaClientHandle(
-                    boundAuth = activeBoundAuth,
-                    followSystemProxy = followSystemProxy,
-                ).also {
-                    activeSessionHttpHandle = it
-                }
-            if (videoTrackDisabled) {
-                exo.trackSelectionParameters = exo.trackSelectionParameters
-                    .buildUpon()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
-                    .build()
-            }
-            withInternalSeekMutation {
-                exo.setMediaSource(buildSessionMediaSource(planForRebuild, sessionHandle), resumePos)
-            }
-            exo.playbackParameters = PlaybackParameters(currentSpeed, 1.0f)
-            exo.prepare()
-            withInternalPlayWhenReadyMutation {
-                exo.playWhenReady = wasPlaying
-            }
-            restartProgressTicker()
+            rebuildPlayerPreservingSessionState(activePlan, targetSpeed = currentSpeed)
         }
     }
 
@@ -1063,39 +1003,70 @@ class Media3PlayerEngine(
             _state.update { it.copy(assLibassEnabled = enabled) }
 
             val activePlan = currentPlan ?: return@runOnMain
-            val planForRebuild = snapshotActiveTrackSelectionIntoPlan(activePlan)
-            val resumePos = player?.currentPosition?.coerceAtLeast(0L) ?: _state.value.positionMs
-            val wasPlaying = player?.playWhenReady ?: true
-
-            releasePlayerInternal(clearPlan = false, replacingPlayer = true)
-            currentPlan = planForRebuild
-            appliedInitialAudioPreference = false
-            appliedInitialSubtitlePreference = false
-            subtitleMatchWasExact = false
-            val exo = ensurePlayer()
-            val sessionHandle = activeSessionHttpHandle
-                ?: EmbyOriginSafeHttp.createSessionMediaClientHandle(
-                    boundAuth = activeBoundAuth,
-                    followSystemProxy = followSystemProxy,
-                ).also {
-                    activeSessionHttpHandle = it
-                }
-            if (videoTrackDisabled) {
-                exo.trackSelectionParameters = exo.trackSelectionParameters
-                    .buildUpon()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
-                    .build()
-            }
-            withInternalSeekMutation {
-                exo.setMediaSource(buildSessionMediaSource(planForRebuild, sessionHandle), resumePos)
-            }
-            exo.playbackParameters = PlaybackParameters(currentSpeed, 1.0f)
-            exo.prepare()
-            withInternalPlayWhenReadyMutation {
-                exo.playWhenReady = wasPlaying
-            }
-            restartProgressTicker()
+            rebuildPlayerPreservingSessionState(activePlan, targetSpeed = currentSpeed)
         }
+    }
+
+    /**
+     * Unified hot-rebuild path (used by `setAssLibassEnabled`, `setBufferPreset`, and TV passthrough->PCM
+     * speed transitions):
+     * - Snapshots the active audio/subtitle track (or explicit subtitle OFF) into `plan.rememberedSelection`.
+     * - Resets `userOverrodeAudio` / `userOverrodeSubtitle` AFTER releasing the old ExoPlayer so the new
+     *   ExoPlayer instance actually re-applies `planForRebuild.rememberedSelection` on `onTracksChanged`.
+     * - Pre-disables `C.TRACK_TYPE_TEXT` when `subtitleMode == "off"` so captions never flash back during rebuild.
+     */
+    private fun rebuildPlayerPreservingSessionState(
+        activePlan: PlaybackPlan,
+        targetSpeed: Float,
+    ) {
+        val planForRebuild = snapshotActiveTrackSelectionIntoPlan(activePlan)
+        val resumePos = player?.currentPosition?.coerceAtLeast(0L) ?: _state.value.positionMs
+        val wasPlaying = player?.playWhenReady ?: true
+
+        releasePlayerInternal(clearPlan = false, replacingPlayer = true)
+        currentPlan = planForRebuild
+        userOverrodeAudio = false
+        userOverrodeSubtitle = false
+        appliedInitialAudioPreference = false
+        appliedInitialSubtitlePreference = false
+        subtitleMatchWasExact = false
+
+        val exo = ensurePlayer()
+        val sessionHandle = activeSessionHttpHandle
+            ?: EmbyOriginSafeHttp.createSessionMediaClientHandle(
+                boundAuth = activeBoundAuth,
+                followSystemProxy = followSystemProxy,
+            ).also {
+                activeSessionHttpHandle = it
+            }
+
+        val disableSubtitlesOnRebuild = planForRebuild.rememberedSelection?.subtitleMode
+            .equals("off", ignoreCase = true)
+        val paramsBuilder = exo.trackSelectionParameters.buildUpon()
+        var paramsDirty = false
+        if (videoTrackDisabled) {
+            paramsBuilder.setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+            paramsDirty = true
+        }
+        if (disableSubtitlesOnRebuild) {
+            paramsBuilder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            boundSubtitleView?.setCues(emptyList())
+            appliedInitialSubtitlePreference = true
+            paramsDirty = true
+        }
+        if (paramsDirty) {
+            exo.trackSelectionParameters = paramsBuilder.build()
+        }
+
+        withInternalSeekMutation {
+            exo.setMediaSource(buildSessionMediaSource(planForRebuild, sessionHandle), resumePos)
+        }
+        exo.playbackParameters = PlaybackParameters(targetSpeed, 1.0f)
+        exo.prepare()
+        withInternalPlayWhenReadyMutation {
+            exo.playWhenReady = wasPlaying
+        }
+        restartProgressTicker()
     }
 
     /**
@@ -1105,29 +1076,12 @@ class Media3PlayerEngine(
      */
     private fun snapshotActiveTrackSelectionIntoPlan(plan: PlaybackPlan): PlaybackPlan {
         val catalog = _tracks.value
-        val selAudio = catalog.audioTracks.firstOrNull { it.isSelected }
-        val selSub = catalog.subtitleTracks.firstOrNull { it.isSelected }
-        val subExplicitlyDisabled = player?.trackSelectionParameters?.disabledTrackTypes?.contains(C.TRACK_TYPE_TEXT) == true ||
-            (catalog.subtitleTracks.isNotEmpty() && selSub == null)
-        val prev = plan.rememberedSelection
-        val merged = io.github.luissuarez.frama.domain.RememberedTrackSelection(
-            exactSourceMatch = true,
-            audioLanguage = selAudio?.language ?: prev?.audioLanguage,
-            audioLabel = selAudio?.label ?: prev?.audioLabel,
-            audioCodec = selAudio?.codec ?: prev?.audioCodec,
-            audioTrackIndex = selAudio?.streamIndex ?: prev?.audioTrackIndex,
-            subtitleMode = when {
-                subExplicitlyDisabled -> "off"
-                selSub != null -> "track"
-                else -> prev?.subtitleMode
-            },
-            subtitleLanguage = selSub?.language ?: if (subExplicitlyDisabled) null else prev?.subtitleLanguage,
-            subtitleLabel = selSub?.label ?: if (subExplicitlyDisabled) null else prev?.subtitleLabel,
-            subtitleCodec = selSub?.codec ?: if (subExplicitlyDisabled) null else prev?.subtitleCodec,
-            subtitleTrackIndex = selSub?.streamIndex ?: if (subExplicitlyDisabled) null else prev?.subtitleTrackIndex,
-            subtitleExternalId = selSub?.formatId ?: if (subExplicitlyDisabled) null else prev?.subtitleExternalId,
+        val textDisabled = player?.trackSelectionParameters?.disabledTrackTypes?.contains(C.TRACK_TYPE_TEXT) == true
+        return buildRebuildTrackSnapshotPlan(
+            plan = plan,
+            catalog = catalog,
+            isTextTrackDisabled = textDisabled,
         )
-        return plan.copy(rememberedSelection = merged)
     }
 
     override fun setAutoFrameRateEnabled(enabled: Boolean) {
@@ -1209,9 +1163,13 @@ class Media3PlayerEngine(
     private fun computeEffectiveSubtitleTextFraction(endPaddingPx: Int): Float {
         val baseFraction = if (endPaddingPx > 0) 0.050f else 0.058f
         // SubtitleView.setFractionalTextSize uses FRACTIONAL_IGNORE_PADDING (physical viewport height
-        // fraction, ignoring sp fontScale), so multiply by sqrt(fontScale) to honor 1.3x a11y text size.
+        // fraction, ignoring sp fontScale), so multiply by sqrt(fontScale) from the active Activity/View
+        // configuration to honor live 1.3x a11y font changes without restarting the Activity.
+        val fontScale = (boundSubtitleView?.context?.resources?.configuration?.fontScale
+            ?: appContext.resources.configuration.fontScale)
+            .coerceIn(1.0f, 1.35f)
         val fontBoost = if (isMobileDevice) {
-            kotlin.math.sqrt(appContext.resources.configuration.fontScale.coerceIn(1.0f, 1.35f).toDouble()).toFloat()
+            kotlin.math.sqrt(fontScale.toDouble()).toFloat()
         } else {
             1.0f
         }
@@ -2361,4 +2319,40 @@ internal fun formatMedia3HdrLabel(
         C.COLOR_TRANSFER_HLG -> "HLG"
         else -> null
     }
+}
+
+/**
+ * Pure snapshot helper for hot ExoPlayer rebuilds (`setAssLibassEnabled`, `setBufferPreset`,
+ * TV passthrough->PCM speed transitions). Captures currently selected non-default audio/subtitle
+ * tracks or explicit subtitle OFF into `plan.rememberedSelection` with normalized external IDs.
+ */
+internal fun buildRebuildTrackSnapshotPlan(
+    plan: PlaybackPlan,
+    catalog: TrackCatalog,
+    isTextTrackDisabled: Boolean,
+): PlaybackPlan {
+    val selAudio = catalog.audioTracks.firstOrNull { it.isSelected }
+    val selSub = catalog.subtitleTracks.firstOrNull { it.isSelected }
+    val subExplicitlyDisabled = isTextTrackDisabled ||
+        (catalog.subtitleTracks.isNotEmpty() && selSub == null)
+    val prev = plan.rememberedSelection
+    val merged = io.github.luissuarez.frama.domain.RememberedTrackSelection(
+        exactSourceMatch = true,
+        audioLanguage = selAudio?.language ?: prev?.audioLanguage,
+        audioLabel = selAudio?.label ?: prev?.audioLabel,
+        audioCodec = selAudio?.codec ?: prev?.audioCodec,
+        audioTrackIndex = selAudio?.streamIndex ?: prev?.audioTrackIndex,
+        subtitleMode = when {
+            subExplicitlyDisabled -> "off"
+            selSub != null -> "track"
+            else -> prev?.subtitleMode
+        },
+        subtitleLanguage = selSub?.language ?: if (subExplicitlyDisabled) null else prev?.subtitleLanguage,
+        subtitleLabel = selSub?.label ?: if (subExplicitlyDisabled) null else prev?.subtitleLabel,
+        subtitleCodec = selSub?.codec ?: if (subExplicitlyDisabled) null else prev?.subtitleCodec,
+        subtitleTrackIndex = selSub?.streamIndex ?: if (subExplicitlyDisabled) null else prev?.subtitleTrackIndex,
+        subtitleExternalId = normalizeSubtitleExternalId(selSub?.formatId)
+            ?: if (subExplicitlyDisabled) null else normalizeSubtitleExternalId(prev?.subtitleExternalId),
+    )
+    return plan.copy(rememberedSelection = merged)
 }

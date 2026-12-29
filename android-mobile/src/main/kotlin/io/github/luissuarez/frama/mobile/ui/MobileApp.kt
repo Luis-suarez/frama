@@ -140,19 +140,30 @@ fun FramaMobileApp(
                                 onRequestEnterPip = onRequestEnterPip,
                             )
                             // Unified tablet bottom Taskbar collision guard across ALL non-player routes
-                            // (Home, 5-column Library, Search, Detail, Person, Settings).
+                            // (Home, 5-column Library, Search, Detail, Person, Settings):
+                            // Anchor the 28dp obsidian dissolve STRICTLY ABOVE the opaque system Taskbar
+                            // (`padding(bottom = tabletNavBottom)`) so scrolled headings/posters fade smoothly
+                            // into `#070709` BEFORE reaching the Taskbar top edge (zero hard-cut glyphs).
                             val tabletNavBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
                             if (tabletNavBottom > 0.dp) {
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.BottomCenter)
                                         .fillMaxWidth()
-                                        .height(tabletNavBottom + 12.dp)
+                                        .height(tabletNavBottom)
+                                        .background(MobileTokens.Bg),
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(bottom = tabletNavBottom)
+                                        .fillMaxWidth()
+                                        .height(28.dp)
                                         .background(
                                             Brush.verticalGradient(
                                                 0.0f to Color.Transparent,
-                                                0.35f to Color(0xBF070709),
-                                                0.58f to MobileTokens.Bg,
+                                                0.55f to Color(0xB8070709),
+                                                0.86f to Color(0xEE070709),
                                                 1.0f to MobileTokens.Bg,
                                             ),
                                         ),

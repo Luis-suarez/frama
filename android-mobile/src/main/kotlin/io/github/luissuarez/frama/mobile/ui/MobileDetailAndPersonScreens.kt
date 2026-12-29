@@ -436,7 +436,7 @@ fun MobileDetailScreen(
             LazyColumn(
                 state = phoneListState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = navBottom + 36.dp),
+                contentPadding = PaddingValues(bottom = navBottom + 8.dp),
             ) {
                 item(key = "phone_hero") {
                     Box(
@@ -732,9 +732,15 @@ private fun DetailCoreActions(
             if (canMarkPlayed) {
                 val playedText = when {
                     isSeriesContext && detail.isPlayed -> "全剧已看"
-                    isSeriesContext -> "全剧标已看"
+                    isSeriesContext -> "标为已看"
                     detail.isPlayed -> "已观看"
                     else -> "标已看"
+                }
+                val playedA11y = when {
+                    isSeriesContext && detail.isPlayed -> "取消全剧已观看标记"
+                    isSeriesContext -> "全剧标记为已观看"
+                    detail.isPlayed -> "取消已观看标记"
+                    else -> "标记为已观看"
                 }
                 MobileTonalButton(
                     text = playedText,
@@ -744,18 +750,24 @@ private fun DetailCoreActions(
                     activeBorder = if (detail.isPlayed) Color(0x6B4ADE80) else null,
                     onClick = onTogglePlayed,
                     horizontalPadding = 8.dp,
-                    iconSpacing = 5.dp,
+                    iconSpacing = 4.dp,
                     modifier = Modifier
                         .weight(1f)
+                        .semantics { contentDescription = playedA11y }
                         .testTag("btn_detail_played"),
                 )
             }
             val dlDone = offlineRecord?.status == OfflineDownloadStatus.COMPLETED
             val dlBusy = offlineRecord?.status == OfflineDownloadStatus.DOWNLOADING
             val dlText = when {
-                dlDone -> if (isSeriesContext) "本集已缓" else "已缓存"
-                dlBusy -> "缓存 ${(offlineRecord!!.progressFraction * 100).toInt()}%"
+                dlDone -> "已缓存"
+                dlBusy -> "${(offlineRecord!!.progressFraction * 100).toInt()}%"
                 else -> if (isSeriesContext) "缓存本集" else "离线缓存"
+            }
+            val dlA11y = when {
+                dlDone -> if (isSeriesContext) "本集已完成离线缓存" else "影片已完成离线缓存"
+                dlBusy -> "正在离线缓存 ${(offlineRecord!!.progressFraction * 100).toInt()}%"
+                else -> if (isSeriesContext) "离线缓存本集" else "离线缓存影片"
             }
             MobileTonalButton(
                 text = dlText,
@@ -765,9 +777,10 @@ private fun DetailCoreActions(
                 activeBorder = if (dlDone) Color(0x6B4ADE80) else null,
                 onClick = onDownload,
                 horizontalPadding = 8.dp,
-                iconSpacing = 5.dp,
+                iconSpacing = 4.dp,
                 modifier = Modifier
                     .weight(1f)
+                    .semantics { contentDescription = dlA11y }
                     .testTag("btn_detail_offline"),
             )
         }
