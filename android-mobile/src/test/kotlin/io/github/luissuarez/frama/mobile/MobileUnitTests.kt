@@ -586,4 +586,24 @@ class MobileUnitTests {
             ),
         )
     }
+
+    @Test
+    fun formatFriendlyPlaybackErrorHidesRawExoErrorCodeNames() {
+        val msg = io.github.luissuarez.frama.mobile.ui.formatFriendlyPlaybackError(
+            rawUiError = null,
+            engineErrorMessage = "播放失败（ERROR_CODE_IO_BAD_HTTP_STATUS）：Response code: 502",
+            failureCategory = io.github.luissuarez.frama.domain.PlaybackFailureCategory.NETWORK_HTTP,
+        )
+        assertNotNull(msg)
+        assertFalse(msg!!.contains("ERROR_CODE_"))
+        assertTrue(msg.contains("网络") || msg.contains("服务器"))
+
+        val unknownMsg = io.github.luissuarez.frama.mobile.ui.formatFriendlyPlaybackError(
+            rawUiError = null,
+            engineErrorMessage = "播放失败（ERROR_CODE_UNSPECIFIED）：unexpected",
+            failureCategory = io.github.luissuarez.frama.domain.PlaybackFailureCategory.UNKNOWN,
+        )
+        assertNotNull(unknownMsg)
+        assertFalse(unknownMsg!!.contains("ERROR_CODE_"))
+    }
 }

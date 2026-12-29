@@ -155,7 +155,10 @@ fun MobileHomeScreen(
                     Spacer(Modifier.width(8.dp))
                     Box(
                         modifier = Modifier
-                            .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                            .defaultMinSize(
+                                minWidth = MobileTokens.MinTouchTarget,
+                                minHeight = MobileTokens.MinTouchTarget,
+                            )
                             .clip(RoundedCornerShape(999.dp))
                             .clickable(onClick = onExitKidsMode)
                             .padding(horizontal = 12.dp),
@@ -333,7 +336,10 @@ fun MobileHomeScreen(
                         Spacer(Modifier.width(8.dp))
                         Box(
                             modifier = Modifier
-                                .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                                .defaultMinSize(
+                                    minWidth = MobileTokens.MinTouchTarget,
+                                    minHeight = MobileTokens.MinTouchTarget,
+                                )
                                 .clip(RoundedCornerShape(999.dp))
                                 .clickable(onClick = onExitKidsMode)
                                 .padding(horizontal = 12.dp),

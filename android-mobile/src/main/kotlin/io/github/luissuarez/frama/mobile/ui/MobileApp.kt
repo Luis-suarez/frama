@@ -63,6 +63,7 @@ import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -572,9 +573,11 @@ private fun PhoneBottomNavigationBar(
                         .clickable { onSelectTab(tab) }
                         .testTag("nav_tab_${tab.name.lowercase()}")
                         .semantics {
-                            contentDescription = tab.label
                             role = Role.Tab
                             this.selected = selected
+                            if (tab == MobileTopTab.SETTINGS && hasUpdateDot) {
+                                stateDescription = "有新版本可更新"
+                            }
                         },
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
@@ -681,9 +684,11 @@ private fun TabletNavigationRail(
                         .clickable { onSelectTab(tab) }
                         .testTag("rail_tab_${tab.name.lowercase()}")
                         .semantics {
-                            contentDescription = tab.label
                             role = Role.Tab
                             this.selected = selected
+                            if (tab == MobileTopTab.SETTINGS && uiState.updateInfo?.hasUpdate == true) {
+                                stateDescription = "有新版本可更新"
+                            }
                         },
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,

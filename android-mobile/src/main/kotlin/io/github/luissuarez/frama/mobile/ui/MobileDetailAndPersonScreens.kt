@@ -62,6 +62,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -679,8 +680,13 @@ private fun DetailMetaLine(
                         borderColor = Color(0x78F5C542),
                     )
                 }
-                activeSource?.container?.takeIf { it.isNotBlank() }?.let { c ->
-                    MobileSpecPill(text = "${c.uppercase(Locale.ROOT)} · 原画直出")
+                activeSource.container?.takeIf { it.isNotBlank() }?.let { c ->
+                    val playbackModeLabel = if (activeSource.supportsDirectPlay && !c.equals("iso", ignoreCase = true)) {
+                        "原画直出"
+                    } else {
+                        "兼容播放"
+                    }
+                    MobileSpecPill(text = "${c.uppercase(Locale.ROOT)} · $playbackModeLabel")
                 }
             }
         }
@@ -701,20 +707,29 @@ private fun DetailCoreActions(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         val isSeriesContext = primaryEpisode != null
+        val offlineResumeMs = offlineRecord
+            ?.takeIf { it.status == OfflineDownloadStatus.COMPLETED }
+            ?.lastPositionMs
+            ?: 0L
         val playLabel = if (primaryEpisode != null) {
             val epTag = MobileAppStateHolder.formatSeasonEpisodeCode(
                 primaryEpisode.seasonNumber,
                 primaryEpisode.episodeNumber,
             )
-            if (primaryEpisode.resumePositionMs > 5_000L && (primaryEpisode.playedPercentage ?: 0.0) < 95.0) {
-                "继续播放 $epTag · ${formatMobileTimeMs(primaryEpisode.resumePositionMs)}"
+            val epNotWatched = (primaryEpisode.playedPercentage ?: 0.0) < 95.0
+            val mergedResumeMs = if (epNotWatched) maxOf(primaryEpisode.resumePositionMs, offlineResumeMs) else 0L
+            if (mergedResumeMs > 5_000L) {
+                "继续播放 $epTag · ${formatMobileTimeMs(mergedResumeMs)}"
             } else {
                 "播放 $epTag"
             }
-        } else if (detail.resumePositionMs > 5_000L && !detail.isPlayed) {
-            "继续播放 · ${formatMobileTimeMs(detail.resumePositionMs)}"
         } else {
-            "播放正片"
+            val mergedMovieResumeMs = if (!detail.isPlayed) maxOf(detail.resumePositionMs, offlineResumeMs) else 0L
+            if (mergedMovieResumeMs > 5_000L) {
+                "继续播放 · ${formatMobileTimeMs(mergedMovieResumeMs)}"
+            } else {
+                "播放正片"
+            }
         }
         MobilePrimaryCtaButton(
             text = playLabel,
@@ -767,7 +782,9 @@ private fun DetailCoreActions(
                     iconSpacing = 4.dp,
                     modifier = Modifier
                         .weight(1f)
-                        .semantics { contentDescription = playedA11y }
+                        .semantics(mergeDescendants = true) {
+                            stateDescription = playedA11y
+                        }
                         .testTag("btn_detail_played"),
                 )
             }
@@ -794,7 +811,9 @@ private fun DetailCoreActions(
                 iconSpacing = 4.dp,
                 modifier = Modifier
                     .weight(1f)
-                    .semantics { contentDescription = dlA11y }
+                    .semantics(mergeDescendants = true) {
+                        stateDescription = dlA11y
+                    }
                     .testTag("btn_detail_offline"),
             )
         }
@@ -843,7 +862,14 @@ private fun SourceSummaryCard(
                 val spec = listOfNotNull(
                     source.bitrate?.takeIf { it > 0L }?.let { String.format(Locale.US, "%.1f Mbps", it / 1_000_000.0) },
                     source.sizeBytes?.takeIf { it > 0L }?.let(::formatByteSize),
-                    source.container?.uppercase(Locale.ROOT)?.let { "$it · 原画直出" },
+                    source.container?.uppercase(Locale.ROOT)?.let { c ->
+                        val mode = if (source.supportsDirectPlay && !c.equals("ISO", ignoreCase = true)) {
+                            "原画直出"
+                        } else {
+                            "兼容播放"
+                        }
+                        "$c · $mode"
+                    },
                 ).joinToString(" · ")
                 if (spec.isNotEmpty()) {
                     Text(text = spec, fontSize = 11.5.sp, color = MobileTokens.TextSecondary)

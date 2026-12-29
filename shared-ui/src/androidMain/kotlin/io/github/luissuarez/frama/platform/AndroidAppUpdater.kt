@@ -751,7 +751,7 @@ private fun parseNumericIpv4Octets(host: String): IntArray? {
         val raw = parts[i]
         if (raw.isEmpty()) return null
         nums[i] = when {
-            raw.startsWith("0x") && raw.length > 2 -> raw.substring(2).toLongOrNull(16)
+            raw.startsWith("0x", ignoreCase = true) && raw.length > 2 -> raw.substring(2).toLongOrNull(16)
             raw.all { it.isDigit() } -> {
                 if (raw.length > 1 && raw.startsWith("0")) raw.toLongOrNull(8) else raw.toLongOrNull(10)
             }

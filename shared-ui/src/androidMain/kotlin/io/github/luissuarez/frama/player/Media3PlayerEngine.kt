@@ -1021,7 +1021,10 @@ class Media3PlayerEngine(
     ) {
         val planForRebuild = snapshotActiveTrackSelectionIntoPlan(activePlan)
         val resumePos = player?.currentPosition?.coerceAtLeast(0L) ?: _state.value.positionMs
-        val wasPlaying = player?.playWhenReady ?: true
+        val wasPlaying = shouldAutoPlayOnHotReload(
+            playWhenReady = player?.playWhenReady ?: true,
+            transport = _state.value.transport,
+        )
 
         releasePlayerInternal(clearPlan = false, replacingPlayer = true)
         currentPlan = planForRebuild

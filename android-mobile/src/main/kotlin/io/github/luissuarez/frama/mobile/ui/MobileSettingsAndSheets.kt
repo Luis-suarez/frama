@@ -2290,7 +2290,13 @@ private fun PushToTvSheetLayout(
                 }
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                        .clickable(role = Role.Switch) { includeTvProxy = !includeTvProxy }
+                        .semantics(mergeDescendants = true) {
+                            stateDescription = if (includeTvProxy) "已开启" else "已关闭"
+                        },
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
@@ -2298,7 +2304,12 @@ private fun PushToTvSheetLayout(
                         Text("附带电视专用局域网代理", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = MobileTokens.TextPrimary)
                         Text("仅发给客厅电视，绝不影响本机网络设置", fontSize = 11.5.sp, color = MobileTokens.TextMuted)
                     }
-                    MobileToggleSwitch(checked = includeTvProxy, onCheckedChange = { includeTvProxy = it }, label = "附带电视专用代理")
+                    MobileToggleSwitch(
+                        checked = includeTvProxy,
+                        onCheckedChange = { includeTvProxy = it },
+                        label = "附带电视专用代理",
+                        interactive = false,
+                    )
                 }
 
                 if (includeTvProxy) {
@@ -2799,6 +2810,27 @@ private fun KidsLibraryAuthSheetContent(
     }
     var pinDraft by remember { mutableStateOf("") }
     var pinFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+
+    val hasDedicatedKidsServer = uiState.kidsModeActive &&
+        !uiState.kidsBorrowingPersonalServer &&
+        uiState.activeServer != null
+    if (hasDedicatedKidsServer) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0x1FF5C542))
+                .border(1.dp, Color(0x66F5C542), RoundedCornerShape(12.dp))
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+        ) {
+            Text(
+                text = "当前儿童空间已连接独立儿童服务器，系统会优先使用独立服务器；下方主空间片库授权仅在未配置独立儿童服务器时作为只读借用生效。",
+                fontSize = 12.sp,
+                color = MobileTokens.TextPrimary,
+                lineHeight = 17.sp,
+            )
+        }
+    }
 
     Text(
         text = "方式一 · 授权主空间儿童/动画片库（推荐）",

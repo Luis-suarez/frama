@@ -146,6 +146,7 @@ fun MobilePlayerScreen(
 
     val playerState by stateHolder.playerEngine.state.collectAsState()
     val tracks by stateHolder.playerEngine.tracks.collectAsState()
+    val allOffline by stateHolder.offlineManager.records.collectAsState()
 
     val isFullCinemaStage = isLandscape || isTablet || uiState.isInPipMode
     val activeSideSheet = uiState.activeSheet?.takeIf {
@@ -274,13 +275,13 @@ fun MobilePlayerScreen(
 
     // Dynamic subtitle vertical lift & mobile ASS pivot when controls are visible:
     // - Idle (controls hidden): 0.0f so native libass top signs & bottom bilingual captions render 1:1 with zero top clipping.
-    // - Tablet 16:10 full-screen controls: 0.20f around 0.44H so bottom captions clear SeekBar by > 35dp and top signs clear header by > 39dp.
-    // - Phone landscape controls: 0.28f around 0.44H so top signs clear title bar and bottom captions float cleanly above SeekBar.
-    // - Phone portrait 16:9 single-row controls: 0.24f lift around 0.14H (`scale = 0.724`) so bilingual bottom ASS clears the 52dp SeekBar by > 24dp while top signs stay cleanly inside 0.075H.
+    // - Tablet 16:10 full-screen controls: 0.16f around 0.44H (controls now sit cleanly in the 40dp letterbox/screen edge so video stays maximally clear).
+    // - Phone landscape controls: 0.36f around 0.40H so bottom bilingual ASS captions clear the SeekBar thumb by >= 22dp with zero collision.
+    // - Phone portrait 16:9 single-row controls: 0.24f lift around 0.14H (`scale = 0.724`) so bilingual bottom ASS clears the SeekBar cleanly.
     LaunchedEffect(controlsVisible, activeSideSheet, isFullCinemaStage, isTablet) {
         val (lift, pivotY) = when {
-            controlsVisible && activeSideSheet == null && isFullCinemaStage && isTablet -> 0.20f to 0.44f
-            controlsVisible && activeSideSheet == null && isFullCinemaStage -> 0.28f to 0.44f
+            controlsVisible && activeSideSheet == null && isFullCinemaStage && isTablet -> 0.16f to 0.44f
+            controlsVisible && activeSideSheet == null && isFullCinemaStage -> 0.36f to 0.40f
             controlsVisible && activeSideSheet == null && !isFullCinemaStage -> 0.24f to 0.14f
             else -> 0.0f to 0.44f
         }
@@ -289,7 +290,26 @@ fun MobilePlayerScreen(
     }
 
     val plan = uiState.activePlan
-    val errText = uiState.playerError ?: playerState.errorMessage
+    val errText = formatFriendlyPlaybackError(
+        rawUiError = uiState.playerError,
+        engineErrorMessage = playerState.errorMessage,
+        failureCategory = playerState.lastFailureReport?.category,
+    )
+    val isolationProfileId = stateHolder.activeIsolationProfileId()
+    val activePlanServerId = plan?.serverId ?: uiState.activeServer?.id.orEmpty()
+    val currentDockOfflineRec = remember(allOffline, isolationProfileId, activePlanServerId, plan?.itemId, plan?.seriesId) {
+        if (plan == null || activePlanServerId.isBlank()) {
+            null
+        } else {
+            val itemKey = io.github.luissuarez.frama.domain.offlineIsolationKey(
+                profileId = isolationProfileId,
+                serverId = activePlanServerId,
+                itemId = plan.seriesId ?: plan.itemId,
+                episodeId = if (!plan.seriesId.isNullOrBlank()) plan.itemId else null,
+            )
+            allOffline[itemKey]
+        }
+    }
     // Read duration from low-frequency PlayerUiState / plan so root MobilePlayerScreen NEVER
     // subscribes to the 500ms high-frequency progress tick during idle full-screen playback.
     val effectiveDurationMs = playerState.durationMs.takeIf { it > 0L } ?: plan?.durationMs ?: 0L
@@ -309,9 +329,6 @@ fun MobilePlayerScreen(
             if (w != null && h != null && w > 0f && h > 0f) w / h else (16f / 9f)
         }
     }
-    // Exact dynamic letterbox & pillarbox bar dimensions (e.g. 40dp top/bottom on 16:10 tablet,
-    // 91.4dp left/right on 20:9 landscape phone) so gradients, chrome bars, and circular icon
-    // buttons stay symmetrically aligned inside active video bounds with zero black-bar seam splits.
     val verticalLetterboxDp = remember(stageSize, videoAspectRatio, uiState.aspectMode, isFullCinemaStage, density) {
         if (!isFullCinemaStage || uiState.aspectMode == VideoAspectMode.FILL || stageSize.width <= 0 || stageSize.height <= 0) {
             0.dp
@@ -321,30 +338,13 @@ fun MobilePlayerScreen(
             with(density) { barPx.toDp() }
         }
     }
-    val horizontalPillarboxDp = remember(stageSize, videoAspectRatio, uiState.aspectMode, isFullCinemaStage, density) {
-        if (!isFullCinemaStage || uiState.aspectMode == VideoAspectMode.FILL || stageSize.width <= 0 || stageSize.height <= 0) {
-            0.dp
-        } else {
-            val videoW = stageSize.height.toFloat() * videoAspectRatio
-            val barPx = ((stageSize.width.toFloat() - videoW) / 2f).coerceAtLeast(0f)
-            with(density) { barPx.toDp() }
-        }
-    }
-    // Symmetrically frame top/bottom/horizontal player chrome inside active video bounds when
-    // standard 16:10 letterbox (<= 56dp) or 20:9 pillarbox (<= 110dp) bars are present, so circular
-    // buttons and timestamps NEVER straddle the bright-video / black-bar boundary.
-    val topVideoPadDp = if (isFullCinemaStage && isTablet && verticalLetterboxDp in 20.dp..56.dp) {
-        verticalLetterboxDp
-    } else {
-        0.dp
-    }
-    val sideVideoPadDp = if (isFullCinemaStage && !isTablet && horizontalPillarboxDp in 20.dp..110.dp) {
-        horizontalPillarboxDp
-    } else {
-        0.dp
-    }
-    val topChromeInset = if (isFullCinemaStage) maxOf(statusTop + 8.dp, topVideoPadDp + 10.dp) else 4.dp
-    val bottomChromeInset = if (isFullCinemaStage) maxOf(navBottom + 8.dp, topVideoPadDp + 10.dp) else 4.dp
+    // Anchor full-screen HUD strictly to physical screen safe insets (displayCutout / statusBars /
+    // navigationBars) — NEVER boxed into 16:9 letterbox/pillarbox columns — so:
+    // 1) 16:10 tablets naturally place chrome in the 40dp top/bottom edges maximizing clear video;
+    // 2) 20:9 landscape phones unlock ~180dp of extra horizontal breathing room (spacious even at 1.3x);
+    // 3) Switching aspect ratio (Fit / Fill / 4:3) NEVER shifts button positions under the user's thumb.
+    val topChromeInset = if (isFullCinemaStage) statusTop + 8.dp else 4.dp
+    val bottomChromeInset = if (isFullCinemaStage) navBottom + 8.dp else 4.dp
     val layoutDirection = LocalLayoutDirection.current
     val cutoutInsets = WindowInsets.displayCutout.asPaddingValues()
     val symmetricCutout = maxOf(
@@ -352,8 +352,8 @@ fun MobilePlayerScreen(
         cutoutInsets.calculateEndPadding(layoutDirection),
     )
     val horizontalChromeStart = if (isFullCinemaStage) {
-        val baseMargin = if (isTablet) 24.dp else 18.dp
-        maxOf(baseMargin, symmetricCutout + 14.dp, sideVideoPadDp + 14.dp)
+        val baseMargin = if (isTablet) 24.dp else 20.dp
+        maxOf(baseMargin, symmetricCutout + 12.dp)
     } else {
         10.dp
     }
@@ -975,20 +975,19 @@ fun MobilePlayerScreen(
                 )
             }
 
-            // Light-translucent player chrome (CENTER 60%-70% COMPLETELY CLEAR, ZERO SCRIM!)
+            // Light-translucent player chrome (CENTER 60%-70%+ COMPLETELY CLEAR, ZERO SCRIM!)
             if (controlsVisible && !uiState.screenLocked && !uiState.isInPipMode && activeSideSheet == null && errText == null) {
-                // Top soft exponential gradient framed cleanly inside active video bounds (zero black-bar step).
-                // On phone landscape: 72dp top + 90dp bottom = 162dp total so central 0%-scrim region stays >= 60.6% (411dp Pixel 7).
+                // Full-width top soft exponential gradient spanning 100% physical width (zero vertical boxed cut).
+                // On phone landscape: 70dp top + 90dp bottom = 160dp total -> central 0%-scrim region is 61.1% on Pixel 7.
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
-                        .padding(top = topVideoPadDp, start = sideVideoPadDp, end = sideVideoPadDp)
-                        .height(if (isTablet) 92.dp else if (isFullCinemaStage) 72.dp else 44.dp)
+                        .height(if (isTablet) 96.dp else if (isFullCinemaStage) 70.dp else 48.dp)
                         .background(
                             Brush.verticalGradient(
-                                0.0f to if (isFullCinemaStage) Color(0x88000000) else Color(0x5C000000),
-                                0.56f to if (isFullCinemaStage) Color(0x36000000) else Color(0x18000000),
+                                0.0f to if (isFullCinemaStage) Color(0x88000000) else Color(0x66000000),
+                                0.56f to if (isFullCinemaStage) Color(0x36000000) else Color(0x1C000000),
                                 1.0f to Color.Transparent,
                             ),
                         ),
@@ -1111,25 +1110,25 @@ fun MobilePlayerScreen(
                     }
                 }
 
-                // Bottom soft gradient framed cleanly inside active video bounds (zero black-bar seam step).
+                // Full-width bottom soft gradient spanning 100% physical width (zero vertical boxed cut).
+                // Portrait 16:9 uses a 76dp bottom feather so white timestamps stay crisp on pure snow frames.
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .padding(bottom = topVideoPadDp, start = sideVideoPadDp, end = sideVideoPadDp)
-                        .height(if (isTablet) 128.dp else if (isFullCinemaStage) 90.dp else 64.dp)
+                        .height(if (isTablet) 116.dp else if (isFullCinemaStage) 90.dp else 76.dp)
                         .background(
                             if (isFullCinemaStage) {
                                 Brush.verticalGradient(
                                     0.0f to Color.Transparent,
-                                    0.45f to Color(0x45000000), // 0.27 alpha
-                                    1.0f to Color(0x99000000), // 0.60 alpha pure black
+                                    0.45f to Color(0x4A000000),
+                                    1.0f to Color(0xA6000000),
                                 )
                             } else {
                                 Brush.verticalGradient(
                                     0.0f to Color.Transparent,
-                                    0.55f to Color(0x45070709),
-                                    1.0f to Color(0x99070709),
+                                    0.46f to Color(0x6B070709),
+                                    1.0f to Color(0xCC070709),
                                 )
                             },
                         ),
@@ -1187,14 +1186,9 @@ fun MobilePlayerScreen(
                         )
                     }
                 } else {
-                // Keep BOTH SeekBar and bottom tool-buttons row symmetrically inside active 16:9 video bounds
-                // (`sideVideoPadDp + 6dp`) so zero icons ever cross the Pillarbox boundary, while compact
-                // phone-landscape labels fit ALL 12 buttons cleanly even at 130% accessibility font scale!
-                val horizontalDockEdge = if (isFullCinemaStage) {
-                    maxOf(if (isTablet) 24.dp else 14.dp, symmetricCutout + 12.dp, sideVideoPadDp + 6.dp)
-                } else {
-                    10.dp
-                }
+                // Full-width cinema dock aligned strictly to physical screen safe insets (displayCutout + margin),
+                // giving generous spacing on 20:9 phones (even at 1.3x font scale) and stable muscle memory across aspect ratios.
+                val horizontalDockEdge = horizontalChromeStart
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -1360,12 +1354,24 @@ fun MobilePlayerScreen(
                                         onClick = { stateHolder.openSheet(MobileSheet.PLAYER_DIAGNOSTICS) },
                                     )
                                     if (uiState.playingOfflineRecord == null && plan != null) {
+                                        val isCached = currentDockOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED
+                                        val isDownloading = currentDockOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.DOWNLOADING
                                         PlayerDockButton(
-                                            icon = MobileIcon.DOWNLOAD,
-                                            label = null,
-                                            contentDesc = "离线缓存当前内容",
+                                            icon = if (isCached) MobileIcon.CHECK else MobileIcon.DOWNLOAD,
+                                            label = if (isDownloading) "${(currentDockOfflineRec!!.progressFraction * 100).toInt()}%" else null,
+                                            contentDesc = when {
+                                                isCached -> "当前内容已离线缓存，点击管理缓存"
+                                                isDownloading -> "正在离线缓存"
+                                                else -> "离线缓存当前内容"
+                                            },
+                                            highlighted = isCached || isDownloading,
+                                            highlightColor = if (isCached) MobileTokens.Success else MobileTokens.AccentGold,
                                             onClick = {
-                                                stateHolder.downloadActivePlayingItem()
+                                                if (isCached) {
+                                                    stateHolder.openSheet(MobileSheet.OFFLINE_MANAGER)
+                                                } else {
+                                                    stateHolder.downloadActivePlayingItem()
+                                                }
                                                 bumpControls()
                                             },
                                         )
@@ -1409,6 +1415,7 @@ fun MobilePlayerScreen(
                         playerState = playerState,
                         tracks = tracks,
                         stateHolder = stateHolder,
+                        isTablet = isTablet,
                         onPickLocalSubtitle = {
                             subtitlePickerLauncher.launch(arrayOf("*/*"))
                         },
@@ -1695,6 +1702,7 @@ fun MobilePlayerScreen(
                     playerState = playerState,
                     tracks = tracks,
                     stateHolder = stateHolder,
+                    isTablet = false,
                     onPickLocalSubtitle = { subtitlePickerLauncher.launch(arrayOf("*/*")) },
                     onClose = stateHolder::closeSheet,
                     modifier = Modifier
@@ -1979,10 +1987,11 @@ private fun PlayerDockButton(
     label: String?,
     contentDesc: String,
     highlighted: Boolean = false,
+    highlightColor: Color = MobileTokens.AccentGold,
     onClick: () -> Unit,
     testTagName: String? = null,
 ) {
-    val tint = if (highlighted) MobileTokens.AccentGold else Color.White
+    val tint = if (highlighted) highlightColor else Color.White
     Row(
         modifier = Modifier
             .defaultMinSize(minWidth = MobileTokens.MinTouchTarget, minHeight = MobileTokens.MinTouchTarget)
@@ -2041,7 +2050,10 @@ private fun PortraitPlayerCompanionPanel(
     val currentAlreadyCached = uiState.playingOfflineRecord != null ||
         (plan != null && plan.itemId in cachedEpisodeIds)
     LaunchedEffect(plan?.seriesId) {
-        if (!plan?.seriesId.isNullOrBlank()) {
+        if (!plan?.seriesId.isNullOrBlank() &&
+            uiState.playerSeasons.isEmpty() &&
+            !uiState.playerSeasonEpisodesLoading
+        ) {
             stateHolder.ensurePlayerSeasonsLoaded()
         }
     }
@@ -2122,45 +2134,41 @@ private fun PortraitPlayerCompanionPanel(
         }
 
         item(key = "portrait_quick_actions") {
-            val quickActionsScroll = rememberScrollState()
-            Box(
+            // Compact 2-row cinema action grid (4 primary + 3 secondary) so ALL 7 core companion
+            // tools — including Audio-Only background listening and Offline Cache — stay 100%
+            // visible on screen with zero right-edge horizontal clipping.
+            val aspectShort = when (uiState.aspectMode) {
+                VideoAspectMode.FIT -> "比例"
+                VideoAspectMode.FILL -> "铺满"
+                VideoAspectMode.RATIO_16_9 -> "16:9"
+            }
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(IntrinsicSize.Min)
-                    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
-                    .drawWithContent {
-                        drawContent()
-                        if (quickActionsScroll.canScrollForward) {
-                            drawRect(
-                                brush = Brush.horizontalGradient(
-                                    0.0f to Color.Black,
-                                    0.86f to Color.Black,
-                                    1.0f to Color.Transparent,
-                                ),
-                                blendMode = BlendMode.DstIn,
-                            )
-                        }
-                    },
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(quickActionsScroll)
-                        .padding(start = 16.dp, end = 24.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    MobileTonalButton(
+                    PortraitActionGridTile(
                         text = "音轨·字幕",
                         icon = MobileIcon.SUBTITLE,
                         onClick = { stateHolder.openSheet(MobileSheet.PLAYER_TRACKS) },
+                        modifier = Modifier.weight(1f),
                     )
-                    MobileTonalButton(
+                    PortraitActionGridTile(
                         text = "倍速·定时",
                         icon = MobileIcon.SPEED,
+                        activeColor = if (kotlin.math.abs(playerState.playbackSpeed - 1.0f) > 0.01f ||
+                            uiState.sleepTimerPreset != SleepTimerPreset.OFF
+                        ) MobileTokens.AccentGold else null,
                         onClick = { stateHolder.openSheet(MobileSheet.PLAYER_SPEED_SLEEP) },
+                        modifier = Modifier.weight(1f),
                     )
-                    MobileTonalButton(
-                        text = uiState.aspectMode.label,
+                    PortraitActionGridTile(
+                        text = aspectShort,
                         icon = MobileIcon.ASPECT,
                         activeColor = if (uiState.aspectMode != VideoAspectMode.FIT) MobileTokens.AccentGold else null,
                         onClick = {
@@ -2169,32 +2177,48 @@ private fun PortraitPlayerCompanionPanel(
                             stateHolder.setAspectMode(next)
                             stateHolder.showToast("画面比例：${next.label}")
                         },
+                        modifier = Modifier.weight(1f),
                     )
-                    MobileTonalButton(
+                    PortraitActionGridTile(
                         text = if (uiState.audioOnlyMode) "恢复画面" else "后台听剧",
                         icon = MobileIcon.HEADPHONES,
                         activeColor = if (uiState.audioOnlyMode) MobileTokens.AccentGold else null,
                         onClick = stateHolder::toggleAudioOnlyMode,
+                        modifier = Modifier.weight(1f),
                     )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     if (uiState.playingOfflineRecord == null && plan != null) {
-                        MobileTonalButton(
+                        PortraitActionGridTile(
                             text = if (currentAlreadyCached) "已缓存" else "离线缓存",
                             icon = if (currentAlreadyCached) MobileIcon.CHECK else MobileIcon.DOWNLOAD,
                             activeColor = if (currentAlreadyCached) MobileTokens.Success else null,
                             activeBg = if (currentAlreadyCached) Color(0x244ADE80) else null,
                             activeBorder = if (currentAlreadyCached) Color(0x6B4ADE80) else null,
-                            onClick = stateHolder::downloadActivePlayingItem,
+                            onClick = {
+                                if (currentAlreadyCached) {
+                                    stateHolder.openSheet(MobileSheet.OFFLINE_MANAGER)
+                                } else {
+                                    stateHolder.downloadActivePlayingItem()
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
                         )
                     }
-                    MobileTonalButton(
-                        text = "导入本地字幕",
+                    PortraitActionGridTile(
+                        text = "导入字幕",
                         icon = MobileIcon.FOLDER_OPEN,
                         onClick = onPickLocalSubtitle,
+                        modifier = Modifier.weight(1f),
                     )
-                    MobileTonalButton(
+                    PortraitActionGridTile(
                         text = "播放详情",
                         icon = MobileIcon.INFO,
                         onClick = { stateHolder.openSheet(MobileSheet.PLAYER_DIAGNOSTICS) },
+                        modifier = Modifier.weight(1f),
                     )
                 }
             }
@@ -2517,10 +2541,49 @@ private fun PortraitHeaderSkipPillLeaf(
     }
 }
 
+@Composable
+private fun PortraitActionGridTile(
+    text: String,
+    icon: MobileIcon,
+    onClick: () -> Unit,
+    activeColor: Color? = null,
+    activeBg: Color? = null,
+    activeBorder: Color? = null,
+    modifier: Modifier = Modifier,
+) {
+    val contentColor = activeColor ?: MobileTokens.TextPrimary
+    val bg = activeBg ?: MobileTokens.SurfaceElevated
+    val border = activeBorder ?: if (activeColor != null) activeColor.copy(alpha = 0.55f) else MobileTokens.Hairline
+    Column(
+        modifier = modifier
+            .defaultMinSize(minWidth = MobileTokens.MinTouchTarget, minHeight = 52.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(bg)
+            .border(1.dp, border, RoundedCornerShape(12.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 7.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
+    ) {
+        MobileVectorIcon(icon = icon, tint = contentColor, size = 16.dp)
+        Text(
+            text = text,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = contentColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
 /**
  * Right-side `300dp` rounded translucent glass floating card for landscape phone & tablet playback:
  * - Merges top tabs / season switcher with the 48dp close button in ONE compact header row.
- * - Air gap `10dp`, corner radius `18dp`, translucent obsidian glass (`PlayerCardGlass`).
+ * - Air gap `10dp`, corner radius `18dp`.
+ * - Tablet (full-bleed 16:10) uses translucent frosted obsidian (`0xD912121C`, ~85% opacity) matching
+ *   `DESIGN_SYSTEM.md`; 20:9 phone landscape uses high-contrast subtle glass (`0xF014141E`, ~94%) so
+ *   crossing the 16:9 video / pillarbox seam stays smooth without harsh two-tone banding.
  */
 @Composable
 private fun PlayerSideFloatingCard(
@@ -2529,6 +2592,7 @@ private fun PlayerSideFloatingCard(
     playerState: io.github.luissuarez.frama.player.PlayerUiState,
     tracks: io.github.luissuarez.frama.player.TrackCatalog,
     stateHolder: MobileAppStateHolder,
+    isTablet: Boolean = false,
     onPickLocalSubtitle: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
@@ -2548,15 +2612,16 @@ private fun PlayerSideFloatingCard(
         MobileSheet.PLAYER_DIAGNOSTICS -> "播放与解码信息面板"
         else -> "播放设置面板"
     }
+    val cardGlassBg = if (isTablet) Color(0xD912121C) else Color(0xF014141E)
 
     Column(
         modifier = modifier
             .semantics { paneTitle = cardPaneTitle }
             .clip(RoundedCornerShape(MobileTokens.LandscapeSideCardCorner))
-            .background(MobileTokens.PlayerCardGlass)
+            .background(cardGlassBg)
             .background(
                 Brush.verticalGradient(
-                    listOf(Color(0x0AFFFFFF), Color.Transparent),
+                    listOf(Color(0x14FFFFFF), Color.Transparent),
                 ),
             )
             .border(
@@ -3561,4 +3626,43 @@ private fun readCurrentBrightnessFraction(context: Context, window: android.view
         else -> 255f
     }
     return (raw.toFloat() / maxScale).coerceIn(0.05f, 1.0f)
+}
+
+/**
+ * Map raw Media3/ExoPlayer error messages (which may embed `ERROR_CODE_*` enum constants for TV
+ * diagnostics) into natural user-facing Chinese guidance for the mobile playback error modal,
+ * keeping low-level diagnostic codes inside the Playback Diagnostics sheet.
+ */
+internal fun formatFriendlyPlaybackError(
+    rawUiError: String?,
+    engineErrorMessage: String?,
+    failureCategory: io.github.luissuarez.frama.domain.PlaybackFailureCategory?,
+): String? {
+    val uiErr = rawUiError?.takeIf { it.isNotBlank() }
+    if (uiErr != null) {
+        return io.github.luissuarez.frama.domain.redactSensitiveText(uiErr)
+    }
+    val engErr = engineErrorMessage?.takeIf { it.isNotBlank() } ?: return null
+    val mapped = when (failureCategory) {
+        io.github.luissuarez.frama.domain.PlaybackFailureCategory.DECODER_UNSUPPORTED ->
+            "当前设备暂不支持该视频编码，可尝试在片源菜单中切换其他版本。"
+        io.github.luissuarez.frama.domain.PlaybackFailureCategory.AUDIO_SINK ->
+            "音频输出初始化失败，请尝试切换其他音轨或重新连接耳机。"
+        io.github.luissuarez.frama.domain.PlaybackFailureCategory.SUBTITLE_RENDER ->
+            "当前外挂或特效字幕渲染异常，可尝试切换其他字幕轨道后重试。"
+        io.github.luissuarez.frama.domain.PlaybackFailureCategory.CONTAINER_DEMUX ->
+            "媒体封装格式解析失败，文件可能损坏或暂不支持直连播放。"
+        io.github.luissuarez.frama.domain.PlaybackFailureCategory.NETWORK_HTTP ->
+            "视频流连接中断或服务器响应异常，请检查当前网络线路后重试。"
+        io.github.luissuarez.frama.domain.PlaybackFailureCategory.LINK_EXPIRED ->
+            "直连播放链接已过期，点击下方「重试起播」将重新获取最新播放地址。"
+        io.github.luissuarez.frama.domain.PlaybackFailureCategory.UNKNOWN, null -> {
+            if (engErr.contains("ERROR_CODE_", ignoreCase = true)) {
+                "播放遇到异常，请检查网络连接或切换片源版本后重试。"
+            } else {
+                io.github.luissuarez.frama.domain.redactSensitiveText(engErr)
+            }
+        }
+    }
+    return mapped
 }

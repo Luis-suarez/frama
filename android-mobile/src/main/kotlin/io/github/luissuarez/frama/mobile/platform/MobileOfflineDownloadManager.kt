@@ -582,6 +582,7 @@ class MobileOfflineDownloadManager(
                 // pause / 5G switch / process kill during subtitle fetches preserves the full `.part`
                 // checkpoint instead of forcing a multi-GB full redownload from byte 0.
                 val savedSubEntries = downloadExternalSubtitles(
+                    key = key,
                     plan = plan,
                     httpHandle = sessionHandle,
                     fileSlug = fileSlug,
@@ -772,7 +773,22 @@ class MobileOfflineDownloadManager(
         )
     }
 
+    fun resetPlaybackProgressForUnplayed(
+        profileId: String,
+        serverId: String,
+        itemId: String,
+        episodeId: String?,
+        targetPositionMs: Long = 0L,
+    ) {
+        val key = offlineIsolationKey(profileId, serverId, itemId, episodeId)
+        val safePos = targetPositionMs.coerceAtLeast(0L)
+        updateIfPresent(key) { cur ->
+            if (cur.lastPositionMs == safePos) cur else cur.copy(lastPositionMs = safePos)
+        }
+    }
+
     private fun downloadExternalSubtitles(
+        key: String,
         plan: PlaybackPlan,
         httpHandle: EmbyOriginSafeHttp.MediaHttpClientHandle,
         fileSlug: String,
@@ -787,17 +803,35 @@ class MobileOfflineDownloadManager(
             if (isZh) 0 else 1
         }
         try {
-            prioritized.take(8).forEachIndexed { idx, sub ->
-                if (baseDir.usableSpace < MIN_FREE_STORAGE_BYTES + MAX_EXTERNAL_SUBTITLE_BYTES) return@forEachIndexed
+            for ((idx, sub) in prioritized.take(8).withIndex()) {
+                val curRec = _records.value[key]
+                if (curRec == null || curRec.status != OfflineDownloadStatus.DOWNLOADING) {
+                    break
+                }
+                if (prefsStore.settings.value.wifiOnlyDownload &&
+                    MobileNetworkHelper.isOnMeteredCellular(appContext)
+                ) {
+                    updateIfPresent(key) { cur ->
+                        cur.copy(
+                            status = OfflineDownloadStatus.PAUSED,
+                            pausedByWifiPolicy = true,
+                            errorMessage = "已切至移动网络，等待 Wi-Fi 自动续传",
+                        )
+                    }
+                    break
+                }
+                if (baseDir.usableSpace < MIN_FREE_STORAGE_BYTES + MAX_EXTERNAL_SUBTITLE_BYTES) continue
                 val url = selectEffectiveSubtitleUrl(sub)
                 val scheme = url.substringBefore("://", "").lowercase(Locale.ROOT)
-                if (scheme != "http" && scheme != "https") return@forEachIndexed
+                if (scheme != "http" && scheme != "https") continue
                 val ext = sub.format.lowercase(Locale.ROOT).takeIf { it in setOf("ass", "ssa", "srt", "vtt") } ?: "srt"
                 val dest = File(baseDir, "${fileSlug}_sub$idx.$ext")
                 createdFiles += dest
                 val succeeded = try {
                     val req = Request.Builder().url(url).build()
-                    httpHandle.client.newCall(req).execute().use { resp ->
+                    val subCall = httpHandle.client.newCall(req)
+                    activeCalls[key] = subCall
+                    subCall.execute().use { resp ->
                         if (!resp.isSuccessful) return@use false
                         val body = resp.body ?: return@use false
                         var written = 0L
@@ -805,6 +839,22 @@ class MobileOfflineDownloadManager(
                             FileOutputStream(dest).use { output ->
                                 val buf = ByteArray(16 * 1024)
                                 while (true) {
+                                    val live = _records.value[key]
+                                    if (live == null || live.status != OfflineDownloadStatus.DOWNLOADING) {
+                                        return@use false
+                                    }
+                                    if (prefsStore.settings.value.wifiOnlyDownload &&
+                                        MobileNetworkHelper.isOnMeteredCellular(appContext)
+                                    ) {
+                                        updateIfPresent(key) { cur ->
+                                            cur.copy(
+                                                status = OfflineDownloadStatus.PAUSED,
+                                                pausedByWifiPolicy = true,
+                                                errorMessage = "已切至移动网络，等待 Wi-Fi 自动续传",
+                                            )
+                                        }
+                                        return@use false
+                                    }
                                     val read = input.read(buf)
                                     if (read <= 0) break
                                     written += read

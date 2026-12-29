@@ -284,6 +284,10 @@ class MobilePreferencesStore(context: Context) {
         prefs.edit().putString(KEY_PARENT_LIBRARIES_SNAPSHOT, payload.toString()).apply()
     }
 
+    fun clearParentLibrariesSnapshot() {
+        prefs.edit().remove(KEY_PARENT_LIBRARIES_SNAPSHOT).apply()
+    }
+
     fun getParentLibrariesSnapshot(): Pair<List<io.github.luissuarez.frama.domain.MediaLibraryView>, String?> {
         val raw = prefs.getString(KEY_PARENT_LIBRARIES_SNAPSHOT, null) ?: return emptyList<io.github.luissuarez.frama.domain.MediaLibraryView>() to null
         return runCatching {

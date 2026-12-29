@@ -75,8 +75,7 @@ fun MobilePosterCard(
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
-            .semantics { contentDescription = item.title },
+            .clickable(onClick = onClick),
     ) {
         Box(
             modifier = Modifier
