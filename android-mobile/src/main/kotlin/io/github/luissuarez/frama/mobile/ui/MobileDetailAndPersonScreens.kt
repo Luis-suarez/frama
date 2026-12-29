@@ -358,7 +358,7 @@ fun MobileDetailScreen(
                         end = 28.dp,
                         bottom = navBottom + 32.dp,
                     ),
-                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(22.dp),
                 ) {
                     item(key = "tablet_backdrop") {
                         Box(
@@ -732,7 +732,6 @@ private fun DetailCoreActions(
             if (canMarkPlayed) {
                 val playedText = when {
                     isSeriesContext && detail.isPlayed -> "全剧已看"
-                    isSeriesContext -> "标为已看"
                     detail.isPlayed -> "已观看"
                     else -> "标已看"
                 }

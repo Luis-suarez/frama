@@ -184,6 +184,23 @@ fun FramaMobileApp(
                                 onRequestToggleFullscreen = onRequestToggleFullscreen,
                                 onRequestEnterPip = onRequestEnterPip,
                             )
+                            if (showBottomNav) {
+                                // Smooth 18dp obsidian dissolve directly above the fixed bottom nav divider
+                                // so scrolled settings/list subtitles NEVER get hard-clipped waist-high.
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .fillMaxWidth()
+                                        .height(18.dp)
+                                        .background(
+                                            Brush.verticalGradient(
+                                                0.0f to Color.Transparent,
+                                                0.60f to Color(0xB8070709),
+                                                1.0f to MobileTokens.Bg,
+                                            ),
+                                        ),
+                                )
+                            }
                         }
                         if (showBottomNav) {
                             PhoneBottomNavigationBar(

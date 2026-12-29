@@ -91,7 +91,7 @@ jobs:
 
           for apk in frama-*-release.apk; do
             CERT_INFO="$("${APKSIGNER}" verify --print-certs "${apk}")"
-            if printf '%s\n' "${CERT_INFO}" | grep -q "CN=Android Debug"; then
+            if [[ "${CERT_INFO}" == *"CN=Android Debug"* ]]; then
               echo "::error::Refusing to sync debug-signed APK: ${apk}"
               exit 1
             fi

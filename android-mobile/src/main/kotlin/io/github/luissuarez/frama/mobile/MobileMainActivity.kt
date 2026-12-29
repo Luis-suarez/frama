@@ -17,6 +17,7 @@ import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
+import android.view.OrientationEventListener
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
@@ -26,8 +27,19 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.WindowHeightSizeClass
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
@@ -54,23 +66,25 @@ import io.github.luissuarez.frama.mobile.platform.LanServerDiscoveryManager
 import io.github.luissuarez.frama.mobile.platform.MobilePlaybackServiceBridge
 import io.github.luissuarez.frama.mobile.ui.FramaBrandLogoMark
 import io.github.luissuarez.frama.mobile.ui.FramaMobileApp
+import io.github.luissuarez.frama.mobile.ui.FramaMobileTheme
 import io.github.luissuarez.frama.mobile.ui.MobileAppStateHolder
+import io.github.luissuarez.frama.mobile.ui.MobilePrimaryCtaButton
 import io.github.luissuarez.frama.mobile.ui.MobileRoute
 import io.github.luissuarez.frama.mobile.ui.MobileTokens
+import io.github.luissuarez.frama.mobile.ui.MobileTonalButton
 import io.github.luissuarez.frama.platform.AndroidAppUpdater
 import io.github.luissuarez.frama.platform.FramaImageLoader
 import io.github.luissuarez.frama.player.Media3PlayerEngine
 import io.github.luissuarez.frama.player.PlaybackSessionController
 import io.github.luissuarez.frama.player.TransportState
-import io.github.luissuarez.frama.ui.FramaStartupRecoveryScreen
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeoutOrNull
 
 @OptIn(UnstableApi::class)
 class MobileMainActivity : ComponentActivity() {
@@ -194,25 +208,14 @@ class MobileMainActivity : ComponentActivity() {
                         resources.configuration.smallestScreenWidthDp < 600 &&
                         resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
                     if (isPhoneLandscapePlayer) {
-                        if (st.screenLocked) {
+                        val hasPlayerErr = st.playerError != null ||
+                            holder.playerEngine.state.value.errorMessage != null
+                        if (st.screenLocked && !hasPlayerErr) {
                             holder.showToast("屏幕已锁定，请先点按解锁")
+                        } else if (hasPlayerErr) {
+                            holder.exitPlayer()
                         } else {
-                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                            setImmersiveSystemBars(false)
-                            // Unlock back to sensor-unspecified after 1.5s so tilting phone horizontal again auto-rotates.
-                            window.decorView.postDelayed(
-                                {
-                                    val cur = stateHolder?.uiState?.value
-                                    if (!isDestroyed && !isFinishing &&
-                                        cur?.route is MobileRoute.Player &&
-                                        !cur.screenLocked &&
-                                        requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                                    ) {
-                                        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                                    }
-                                },
-                                1_500L,
-                            )
+                            exitPhoneFullscreenHoldPortraitUntilUpright()
                         }
                         return
                     }
@@ -333,6 +336,7 @@ class MobileMainActivity : ComponentActivity() {
                             windowSizeClass.heightSizeClass != WindowHeightSizeClass.Compact
                         setImmersiveSystemBars(isTabletExpanded || isLand)
                     } else {
+                        clearPortraitHoldOrientationListener()
                         orientationBeforeScreenLock = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                         setImmersiveSystemBars(false)
@@ -346,36 +350,71 @@ class MobileMainActivity : ComponentActivity() {
                     windowSizeClass = windowSizeClass,
                     onRequestToggleFullscreen = { fullscreen ->
                         if (fullscreen) {
+                            clearPortraitHoldOrientationListener()
                             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                             setImmersiveSystemBars(true)
                         } else {
-                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                            setImmersiveSystemBars(false)
-                            // Briefly hold portrait to prevent immediate snap-back while user holds phone
-                            // tilted, then unlock back to sensor-unspecified after 1.5s so auto-rotate works again.
-                            window.decorView.postDelayed(
-                                {
-                                    val cur = stateHolder?.uiState?.value
-                                    if (!isDestroyed && !isFinishing &&
-                                        cur?.route is MobileRoute.Player &&
-                                        !cur.screenLocked &&
-                                        requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                                    ) {
-                                        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                                    }
-                                },
-                                1_500L,
-                            )
+                            exitPhoneFullscreenHoldPortraitUntilUpright()
                         }
                     },
                     onRequestEnterPip = { enterMobilePipIfEligible() },
                 )
             } else if (bootstrapError != null) {
-                FramaStartupRecoveryScreen(
-                    errorMessage = bootstrapError,
-                    onRetry = { bootstrapAttempt += 1 },
-                    onExit = { finish() },
-                )
+                FramaMobileTheme {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MobileTokens.Bg)
+                            .statusBarsPadding()
+                            .navigationBarsPadding()
+                            .padding(20.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .widthIn(max = 420.dp)
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(20.dp))
+                                .background(MobileTokens.Surface)
+                                .border(1.dp, MobileTokens.Hairline, RoundedCornerShape(20.dp))
+                                .padding(20.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            FramaBrandLogoMark(size = 44.dp)
+                            Text(
+                                text = "本地影库初始化失败",
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MobileTokens.TextPrimary,
+                            )
+                            Text(
+                                text = bootstrapError ?: "应用密钥或本地数据库暂不可用，请稍后重试启动或重启设备。",
+                                fontSize = 13.5.sp,
+                                color = MobileTokens.TextSecondary,
+                            )
+                            Text(
+                                text = "请稍后重试启动或重启设备；您的云端片库与收藏数据不会受到影响。",
+                                fontSize = 12.5.sp,
+                                color = MobileTokens.TextMuted,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                MobilePrimaryCtaButton(
+                                    text = "重试启动",
+                                    onClick = { bootstrapAttempt += 1 },
+                                    modifier = Modifier.weight(1f),
+                                )
+                                MobileTonalButton(
+                                    text = "退出应用",
+                                    onClick = { finish() },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+                }
             } else {
                 Box(
                     modifier = Modifier
@@ -412,6 +451,45 @@ class MobileMainActivity : ComponentActivity() {
 
     @Volatile
     private var pipDismissedPendingStop: Boolean = false
+
+    private var portraitHoldListener: OrientationEventListener? = null
+
+    private fun clearPortraitHoldOrientationListener() {
+        portraitHoldListener?.disable()
+        portraitHoldListener = null
+    }
+
+    /**
+     * When exiting landscape fullscreen on a phone (including side-lying bed viewing), hold
+     * portrait cleanly until the user physically returns the phone to an upright portrait angle
+     * (within ±28° of 0°) — never snapping back to landscape after an arbitrary 1.5s timeout!
+     */
+    private fun exitPhoneFullscreenHoldPortraitUntilUpright() {
+        clearPortraitHoldOrientationListener()
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        setImmersiveSystemBars(false)
+        val listener = object : OrientationEventListener(this) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN) return
+                val cur = stateHolder?.uiState?.value
+                if (isDestroyed || isFinishing || cur?.route !is MobileRoute.Player) {
+                    clearPortraitHoldOrientationListener()
+                    return
+                }
+                val isUprightPortrait = orientation <= 28 || orientation >= 332
+                if (isUprightPortrait && !cur.screenLocked &&
+                    requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                ) {
+                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    clearPortraitHoldOrientationListener()
+                }
+            }
+        }
+        if (listener.canDetectOrientation()) {
+            listener.enable()
+            portraitHoldListener = listener
+        }
+    }
 
     override fun onPictureInPictureModeChanged(
         isInPictureInPictureMode: Boolean,
@@ -461,6 +539,7 @@ class MobileMainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        clearPortraitHoldOrientationListener()
         runCatching { unregisterReceiver(pipActionReceiver) }
         val app = application as FramaMobileApplication
         app.uiNetworkRestoredListener = null
@@ -474,23 +553,9 @@ class MobileMainActivity : ComponentActivity() {
         val keepAudioAlive = !isChangingConfigurations &&
             holder?.shouldKeepAudioPlaybackAliveInBackground() == true
         if (!keepAudioAlive && !isChangingConfigurations) {
-            // Checkpoint offline playback progress BEFORE releasing the Media3 engine so
-            // currentPositionMs() is never sampled as 0L after playerEngine.release().
-            val offlineCheckpointJob = holder?.checkpointActiveOfflineProgress(
-                markStopped = true,
-                flushIfOnline = true,
-            )
-            val controller = sessionController
-            controller?.finishSession(releaseEngine = true)
-            runBlocking {
-                withTimeoutOrNull(1_000L) {
-                    offlineCheckpointJob?.join()
-                }
-                withTimeoutOrNull(1_500L) {
-                    controller?.lastFinalizationJob?.join()
-                }
-                controller?.shutdownDiagnostics(timeoutMs = 1_000L)
-            }
+            // Single non-blocking teardown entry point on FramaMobileApplication: checkpoints
+            // local offline progress synchronously in memory and completes network STOPPED sync +
+            // diagnostics flush asynchronously on process-lived IO scope (zero main-thread ANR risk).
             app.releaseSharedPlayerResources()
         }
         appUpdater = null

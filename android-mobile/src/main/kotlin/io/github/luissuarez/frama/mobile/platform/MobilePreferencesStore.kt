@@ -257,6 +257,59 @@ class MobilePreferencesStore(context: Context) {
         prefs.edit().remove(offlineTrackSelectionKey(recordKey)).apply()
     }
 
+    /**
+     * Cache non-sensitive personal-space library metadata (id / title / collectionType + serverId)
+     * so opening "Authorize Kids Libraries" inside Kids Mode reads locally without switching
+     * SQLite `active_profile` to the adult profile.
+     */
+    fun saveParentLibrariesSnapshot(
+        serverId: String,
+        libraries: List<io.github.luissuarez.frama.domain.MediaLibraryView>,
+    ) {
+        if (serverId.isBlank() || libraries.isEmpty()) return
+        val arr = JSONArray()
+        libraries.forEach { lib ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", lib.id)
+                    put("name", lib.name)
+                    lib.collectionType?.let { put("type", it) }
+                },
+            )
+        }
+        val payload = JSONObject().apply {
+            put("serverId", serverId)
+            put("libraries", arr)
+        }
+        prefs.edit().putString(KEY_PARENT_LIBRARIES_SNAPSHOT, payload.toString()).apply()
+    }
+
+    fun getParentLibrariesSnapshot(): Pair<List<io.github.luissuarez.frama.domain.MediaLibraryView>, String?> {
+        val raw = prefs.getString(KEY_PARENT_LIBRARIES_SNAPSHOT, null) ?: return emptyList<io.github.luissuarez.frama.domain.MediaLibraryView>() to null
+        return runCatching {
+            val obj = JSONObject(raw)
+            val serverId = obj.optString("serverId").takeIf { it.isNotBlank() }
+            val arr = obj.optJSONArray("libraries") ?: return emptyList<io.github.luissuarez.frama.domain.MediaLibraryView>() to serverId
+            val list = buildList {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val id = item.optString("id").takeIf { it.isNotBlank() } ?: continue
+                    val name = item.optString("name").takeIf { it.isNotBlank() } ?: continue
+                    val type = item.optString("type").takeIf { it.isNotBlank() }
+                    add(
+                        io.github.luissuarez.frama.domain.MediaLibraryView(
+                            id = id,
+                            name = name,
+                            collectionType = type,
+                            posterUrl = null,
+                        ),
+                    )
+                }
+            }
+            list to serverId
+        }.getOrDefault(emptyList<io.github.luissuarez.frama.domain.MediaLibraryView>() to null)
+    }
+
     private fun offlineTrackSelectionKey(recordKey: String): String =
         "offline_track_sel_${recordKey.trim()}"
 
@@ -284,6 +337,7 @@ class MobilePreferencesStore(context: Context) {
         private const val KEY_PARENTAL_LOCKOUT_UNTIL_MS = "parental_gate_lockout_until_ms"
         private const val KEY_KIDS_ALLOWED_LIBRARIES = "kids_allowed_library_ids"
         private const val KEY_KIDS_AUTH_SERVER_ID = "kids_authorized_server_id"
+        private const val KEY_PARENT_LIBRARIES_SNAPSHOT = "kids_parent_libraries_snapshot_v1"
         private const val MAX_RECENT_SEARCHES = 10
         private const val PIN_V2_PREFIX = "pbkdf2_v2:"
         private const val PBKDF2_ITERATIONS = 10_000

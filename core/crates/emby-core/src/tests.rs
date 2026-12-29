@@ -7873,3 +7873,67 @@ async fn ios_mkv_remux_offline_download_and_inflight_kids_borrow_aborts_offline_
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn offline_source_picker_inherits_series_remembered_lightweight_version_and_skip_markers() {
+    use crate::apple_playback::pick_offline_media_source_dto;
+    use crate::session::resolve_effective_skip_markers;
+    use emby_api::{ChapterDto, MediaSourceDto};
+
+    let sample_source = |id: &str, name: &str, bitrate: u64, container: &str| MediaSourceDto {
+        id: id.to_string(),
+        name: Some(name.to_string()),
+        container: Some(container.to_string()),
+        bitrate: Some(bitrate),
+        run_time_ticks: Some(27_000_000_000),
+        supports_direct_play: true,
+        supports_direct_stream: true,
+        supports_transcoding: true,
+        ..Default::default()
+    };
+
+    let sources = vec![
+        sample_source("src-4k", "4K REMUX 原盘", 65_000_000, "mkv"),
+        sample_source("src-1080", "1080p 轻量版", 6_000_000, "mkv"),
+    ];
+    let series_mem = emby_store::PlaybackTrackMemoryRecord {
+        server_id: "srv-1".to_string(),
+        scope_key: "series:1".to_string(),
+        media_source_id: Some("ep1-src-1080".to_string()),
+        media_source_name: Some("1080p 轻量版".to_string()),
+        media_source_badge: None,
+        audio_language: None,
+        audio_label: None,
+        audio_codec: None,
+        audio_track_index: None,
+        subtitle_mode: None,
+        subtitle_language: None,
+        subtitle_label: None,
+        subtitle_codec: None,
+        subtitle_track_index: None,
+        subtitle_external_id: None,
+        updated_at: 0,
+    };
+    let picked = pick_offline_media_source_dto(&sources, None, None, Some(&series_mem), false)
+        .expect("should pick remembered lightweight source");
+    assert_eq!(picked.id, "src-1080");
+
+    let chapters = vec![
+        ChapterDto {
+            start_position_ticks: 0,
+            name: Some("Intro".to_string()),
+        },
+        ChapterDto {
+            start_position_ticks: 900_000_000,
+            name: Some("Part 1".to_string()),
+        },
+        ChapterDto {
+            start_position_ticks: 24_000_000_000,
+            name: Some("Credits".to_string()),
+        },
+    ];
+    let markers = resolve_effective_skip_markers(&chapters, Some(2_700_000), None, None);
+    assert_eq!(markers.intro_start_ms, Some(0));
+    assert_eq!(markers.intro_end_ms, Some(90_000));
+    assert_eq!(markers.outro_start_ms, Some(2_400_000));
+}

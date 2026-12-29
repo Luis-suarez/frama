@@ -187,14 +187,22 @@ class FramaMobileApplication : Application() {
             sharedStateHolderScope = null
             sharedAppUpdater = null
         }
-        // Flush active offline playback progress & Stopped sync BEFORE cancelling holderScope / releasing engine.
-        holder?.checkpointActiveOfflineProgress(markStopped = true, flushIfOnline = true)
+        // Single unified teardown: flush offline bookmark & STOPPED sync BEFORE releasing Media3,
+        // then finish session and shut down diagnostics off the main thread on process-lived IO scope.
+        val offlineJob = holder?.checkpointActiveOfflineProgress(markStopped = true, flushIfOnline = true)
         holderScope?.cancel()
         updater?.cancel()
         MobilePlaybackServiceBridge.setKeepAliveForAudioTransition(false)
         MobilePlaybackServiceBridge.attachPlayer(applicationContext, null)
         controller?.finishSession(releaseEngine = true)
         engine?.release()
+        if (offlineJob != null || controller != null) {
+            applicationIoScope.launch {
+                kotlinx.coroutines.withTimeoutOrNull(1_500L) { offlineJob?.join() }
+                kotlinx.coroutines.withTimeoutOrNull(1_500L) { controller?.lastFinalizationJob?.join() }
+                runCatching { controller?.shutdownDiagnostics(timeoutMs = 1_000L) }
+            }
+        }
     }
 
     suspend fun getOrCreateCoreServices(): Pair<RustEmbyRepository, MobileOfflineDownloadManager> {

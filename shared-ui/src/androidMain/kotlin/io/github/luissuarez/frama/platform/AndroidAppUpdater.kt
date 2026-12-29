@@ -532,6 +532,11 @@ class AndroidAppUpdater(
             if (resolved.isNullOrBlank()) {
                 error("更新服务器重定向缺少有效目标地址")
             }
+            if (currentUrl.startsWith("https://", ignoreCase = true) &&
+                resolved.startsWith("http://", ignoreCase = true)
+            ) {
+                error("拒绝从 HTTPS 更新源降级重定向至明文 HTTP 地址")
+            }
             if (hop == MAX_OTA_REDIRECT_HOPS) {
                 error("更新下载重定向次数过多，已中止")
             }
@@ -654,7 +659,7 @@ internal fun isBlockedOtaResolvedAddress(addr: java.net.InetAddress): Boolean {
 private fun isBlockedOtaMetadataOrLinkLocalHost(normalizedHost: String): Boolean {
     val clean = normalizedHost.trim().trim('[', ']').substringBefore('%').trimEnd('.').lowercase()
     if (clean.isEmpty()) return true
-    if (clean == "localhost") return true
+    if (clean == "localhost" || clean.endsWith(".localhost")) return true
     parseNumericIpv4Octets(clean)?.let { octets ->
         return isBlockedMetadataOrLinkLocalIpv4(octets)
     }

@@ -2869,8 +2869,9 @@ fn is_allowed_lan_pairing_ip(ip: std::net::IpAddr) -> bool {
             if let Some(mapped_v4) = v6.to_ipv4_mapped() {
                 return is_allowed_lan_pairing_ip(std::net::IpAddr::V4(mapped_v4));
             }
-            let seg0 = v6.segments()[0];
-            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let segs = v6.segments();
+            let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00 && !is_aws_imds_v6;
             !v6.is_unspecified() && (v6.is_loopback() || is_ula)
         }
     }
@@ -3866,6 +3867,7 @@ mod tests {
             "100.100.100.200",
             "fe80::1",
             "fe80::dead:beef",
+            "fd00:ec2::254",
             "::ffff:169.254.169.254",
             "::ffff:100.100.100.200",
             "8.8.8.8",

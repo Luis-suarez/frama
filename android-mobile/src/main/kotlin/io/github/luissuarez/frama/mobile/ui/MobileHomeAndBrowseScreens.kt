@@ -842,7 +842,10 @@ private fun SectionHeaderRow(
         if (actionLabel != null && onActionClick != null) {
             Row(
                 modifier = Modifier
-                    .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                    .defaultMinSize(
+                        minWidth = MobileTokens.MinTouchTarget,
+                        minHeight = MobileTokens.MinTouchTarget,
+                    )
                     .clickable(onClick = onActionClick)
                     .padding(horizontal = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,

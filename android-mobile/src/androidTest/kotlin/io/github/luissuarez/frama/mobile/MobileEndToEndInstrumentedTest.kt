@@ -901,7 +901,7 @@ class MobileEndToEndInstrumentedTest {
         }
         captureStage("tablet_05_player_floating_card", settleMs = 800L)
 
-        // Tablet Screen Lock guard verification
+        // Tablet Screen Lock guard verification (both tap suppression AND back/edge-swipe interception)
         composeRule.runOnUiThread {
             holder.closeSheet()
             holder.toggleScreenLock()
@@ -912,6 +912,12 @@ class MobileEndToEndInstrumentedTest {
         assertTrue(
             "Tablet controls must remain suppressed while screen is locked",
             composeRule.onAllNodesWithTag("player_landscape_controls").fetchSemanticsNodes().isEmpty(),
+        )
+        composeRule.runOnUiThread { holder.navigateBack() }
+        Thread.sleep(250L)
+        assertTrue(
+            "Tablet locked screen MUST intercept system back / edge-swipe instead of calling exitPlayer()",
+            holder.uiState.value.route is MobileRoute.Player && holder.uiState.value.screenLocked,
         )
         composeRule.runOnUiThread { holder.toggleScreenLock() }
         waitUntil(4_000L) { !holder.uiState.value.screenLocked }

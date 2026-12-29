@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -916,13 +917,16 @@ fun MobileSheetHost(
         else -> ""
     }
 
+    val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .imePadding(),
         contentAlignment = Alignment.BottomCenter,
     ) {
-        val sheetMaxContentHeight = (maxHeight * 0.80f).coerceIn(220.dp, 640.dp)
+        // Account for top status bar + sheet drag handle/header/footer so non-player landscape
+        // phone sheets NEVER push into the status bar or get clipped at top edge.
+        val sheetMaxContentHeight = (maxHeight - statusTop - navBottom - 104.dp).coerceIn(148.dp, 640.dp)
         // Sibling scrim layer dismisses the sheet when tapped outside without merging sheet semantics.
         Box(
             modifier = Modifier
@@ -936,6 +940,8 @@ fun MobileSheetHost(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .padding(top = statusTop + 12.dp)
+                .displayCutoutPadding()
                 .widthIn(max = 540.dp)
                 .semantics { paneTitle = title }
                 .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
@@ -1601,7 +1607,7 @@ private fun AddServerSheetContent(
             MobileTextField(
                 value = password,
                 onValueChange = { password = it },
-                label = "Plex 访问令牌（X-Plex-Token）",
+                label = "Plex 访问令牌",
                 placeholder = "请输入 Plex 访问令牌",
                 isPassword = !showPassword,
                 imeAction = ImeAction.Done,
@@ -1885,6 +1891,23 @@ private fun OfflineManagerSheetContent(
                     } else {
                         MobileVectorIcon(MobileIcon.PLAY, MobileTokens.TextMuted, size = 14.dp)
                     }
+                    if (rec.status == OfflineDownloadStatus.COMPLETED && rec.lastPositionMs > 5_000L && (rec.durationMs ?: 0L) > 0L) {
+                        val watchProgress = (rec.lastPositionMs.toFloat() / rec.durationMs!!.toFloat()).coerceIn(0f, 1f)
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .fillMaxWidth()
+                                .height(2.5.dp)
+                                .background(Color(0x55000000)),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(watchProgress)
+                                    .fillMaxHeight()
+                                    .background(MobileTokens.AccentGold),
+                            )
+                        }
+                    }
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(rec.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -1915,14 +1938,6 @@ private fun OfflineManagerSheetContent(
                     color = MobileTokens.AccentGold,
                     trackColor = Color(0x26FFFFFF),
                     modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(99.dp)),
-                )
-            } else if (rec.status == OfflineDownloadStatus.COMPLETED && rec.lastPositionMs > 5_000L && (rec.durationMs ?: 0L) > 0L) {
-                val watchProgress = (rec.lastPositionMs.toFloat() / rec.durationMs!!.toFloat()).coerceIn(0f, 1f)
-                LinearProgressIndicator(
-                    progress = { watchProgress },
-                    color = MobileTokens.AccentGold,
-                    trackColor = Color(0x22FFFFFF),
-                    modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(99.dp)),
                 )
             }
 
@@ -2190,7 +2205,7 @@ private fun PushToTvSheetLayout(
                         value = password,
                         onValueChange = { password = it },
                         label = if (serverKind == ServerKind.PLEX) "Plex 访问令牌" else "确认登录密码（仅用于电视独立登录）",
-                        placeholder = if (serverKind == ServerKind.PLEX) "请输入 X-Plex-Token" else "请输入 $username 的登录密码",
+                        placeholder = if (serverKind == ServerKind.PLEX) "请输入 Plex 访问令牌" else "请输入 $username 的登录密码",
                         isPassword = !showPushPassword,
                         trailing = {
                             Box(
@@ -2214,10 +2229,9 @@ private fun PushToTvSheetLayout(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
-                                .clickable { allowEmptyPassword = !allowEmptyPassword }
-                                .semantics {
-                                    role = Role.Checkbox
-                                    stateDescription = if (allowEmptyPassword) "已勾选无密码账号" else "未勾选无密码账号"
+                                .clickable(role = Role.Switch) { allowEmptyPassword = !allowEmptyPassword }
+                                .semantics(mergeDescendants = true) {
+                                    stateDescription = if (allowEmptyPassword) "已开启无密码账号推送" else "未开启无密码账号推送"
                                 },
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -2231,6 +2245,7 @@ private fun PushToTvSheetLayout(
                                 checked = allowEmptyPassword,
                                 onCheckedChange = { allowEmptyPassword = it },
                                 label = "允许空密码推送",
+                                interactive = false,
                             )
                         }
                     }

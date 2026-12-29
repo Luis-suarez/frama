@@ -34,6 +34,7 @@ import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -210,10 +211,12 @@ fun CinemaDualShadowText(
     modifier: Modifier = Modifier,
 ) {
     Box(modifier = modifier) {
+        // Hide purely decorative stroke layer from TalkBack so screen readers never speak text twice.
         Text(
             text = text,
             maxLines = maxLines,
             overflow = overflow,
+            modifier = Modifier.clearAndSetSemantics {},
             style = TextStyle(
                 color = Color(0xC4000000),
                 fontSize = fontSize,
@@ -372,19 +375,27 @@ fun MobileToggleSwitch(
     label: String,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    interactive: Boolean = true,
 ) {
     Box(
         modifier = modifier
             .defaultMinSize(minWidth = 56.dp, minHeight = MobileTokens.MinTouchTarget)
-            .clickable(enabled = enabled, role = Role.Switch, onClick = { onCheckedChange(!checked) })
-            .semantics {
-                contentDescription = label
-                stateDescription = when {
-                    !enabled -> if (checked) "已开启（只读锁定）" else "已关闭（只读锁定）"
-                    checked -> "已开启"
-                    else -> "已关闭"
-                }
-            },
+            .then(
+                if (interactive) {
+                    Modifier
+                        .clickable(enabled = enabled, role = Role.Switch, onClick = { onCheckedChange(!checked) })
+                        .semantics {
+                            contentDescription = label
+                            stateDescription = when {
+                                !enabled -> if (checked) "已开启（只读锁定）" else "已关闭（只读锁定）"
+                                checked -> "已开启"
+                                else -> "已关闭"
+                            }
+                        }
+                } else {
+                    Modifier.clearAndSetSemantics {}
+                },
+            ),
         contentAlignment = Alignment.CenterEnd,
     ) {
         val alphaFactor = if (enabled) 1f else 0.42f

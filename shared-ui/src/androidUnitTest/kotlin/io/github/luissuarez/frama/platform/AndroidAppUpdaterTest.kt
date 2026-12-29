@@ -277,6 +277,7 @@ class AndroidAppUpdaterTest {
         kotlin.test.assertFalse(isAllowedOtaDownloadUrl("https://169.254.169.254./meta"))
         kotlin.test.assertFalse(isAllowedOtaDownloadUrl("https://127.0.0.1/meta"))
         kotlin.test.assertFalse(isAllowedOtaDownloadUrl("https://localhost/meta"))
+        kotlin.test.assertFalse(isAllowedOtaDownloadUrl("https://sub.localhost/meta"))
         kotlin.test.assertFalse(isAllowedOtaDownloadUrl("https://[::1]/meta"))
         kotlin.test.assertFalse(isAllowedOtaDownloadUrl("https://[::a9fe:a9fe]/meta"))
         kotlin.test.assertFalse(isAllowedOtaDownloadUrl("https://[64:ff9b::a9fe:a9fe]/meta"))

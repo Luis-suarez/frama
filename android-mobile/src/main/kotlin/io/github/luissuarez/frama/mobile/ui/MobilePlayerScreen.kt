@@ -761,12 +761,17 @@ fun MobilePlayerScreen(
                 }
             }
 
-            // Release hold-2x when user taps pill or lifts finger
+            // Release hold-2x when user taps pill or lifts finger — clears top chrome, cutout, and top ASS signs
             if (holdFast2x && !uiState.screenLocked) {
+                val holdPillTopPad = if (controlsVisible) {
+                    topChromeInset + 52.dp
+                } else {
+                    maxOf(topChromeInset + 10.dp, 46.dp)
+                }
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(top = 18.dp)
+                        .padding(top = holdPillTopPad)
                         .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
                         .clip(RoundedCornerShape(999.dp))
                         .background(Color(0xEB101016))
@@ -960,12 +965,13 @@ fun MobilePlayerScreen(
             // Light-translucent player chrome (CENTER 60%-70% COMPLETELY CLEAR, ZERO SCRIM!)
             if (controlsVisible && !uiState.screenLocked && !uiState.isInPipMode && activeSideSheet == null && errText == null) {
                 // Top soft exponential gradient framed cleanly inside active video bounds (zero black-bar step).
+                // On phone landscape: 62dp top + 92dp bottom = 154dp total so central 0%-scrim region is >= 60.5% (62.6% on 411dp Pixel 7).
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
                         .padding(top = topVideoPadDp, start = sideVideoPadDp, end = sideVideoPadDp)
-                        .height(if (isTablet) 92.dp else if (isFullCinemaStage) 82.dp else 44.dp)
+                        .height(if (isTablet) 92.dp else if (isFullCinemaStage) 62.dp else 44.dp)
                         .background(
                             Brush.verticalGradient(
                                 0.0f to if (isFullCinemaStage) Color(0x7A000000) else Color(0x5C000000),
@@ -1098,7 +1104,7 @@ fun MobilePlayerScreen(
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .padding(bottom = topVideoPadDp, start = sideVideoPadDp, end = sideVideoPadDp)
-                        .height(if (isTablet) 128.dp else if (isFullCinemaStage) 120.dp else 64.dp)
+                        .height(if (isTablet) 128.dp else if (isFullCinemaStage) 92.dp else 64.dp)
                         .background(
                             if (isFullCinemaStage) {
                                 Brush.verticalGradient(
@@ -1168,16 +1174,20 @@ fun MobilePlayerScreen(
                         )
                     }
                 } else {
+                // Keep BOTH SeekBar and bottom tool-buttons row symmetrically inside active 16:9 video bounds
+                // (`sideVideoPadDp + 6dp`) so zero icons ever cross the Pillarbox boundary, while compact
+                // phone-landscape labels fit ALL 12 buttons cleanly even at 130% accessibility font scale!
+                val horizontalDockEdge = if (isFullCinemaStage) {
+                    maxOf(if (isTablet) 24.dp else 14.dp, symmetricCutout + 12.dp, sideVideoPadDp + 6.dp)
+                } else {
+                    10.dp
+                }
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .testTag("player_landscape_controls")
-                        .padding(
-                            start = horizontalChromeStart,
-                            end = horizontalChromeEnd,
-                            bottom = bottomChromeInset,
-                        ),
+                        .padding(bottom = bottomChromeInset),
                 ) {
                     // Isolated progress leaf so 500ms timeline updates ONLY recompose this seekbar row
                     // and NEVER trigger full-tree recomposition of MobilePlayerScreen.
@@ -1187,10 +1197,13 @@ fun MobilePlayerScreen(
                         playWhenReady = playerState.playWhenReady,
                         isTablet = isTablet,
                         onInteraction = { lastInteractionNonce += 1 },
+                        modifier = Modifier.padding(start = horizontalChromeStart, end = horizontalChromeEnd),
                     )
 
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = horizontalDockEdge, end = horizontalDockEdge),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
@@ -1227,7 +1240,7 @@ fun MobilePlayerScreen(
                             if (uiState.episodeContext.nextEpisode != null) {
                                 PlayerDockButton(
                                     icon = MobileIcon.NEXT_EPISODE,
-                                    label = "下一集",
+                                    label = if (isTablet) "下一集" else null,
                                     contentDesc = "播放下一集",
                                     onClick = {
                                         uiState.episodeContext.nextEpisode?.let { stateHolder.playItem(it.id) }
@@ -1264,7 +1277,7 @@ fun MobilePlayerScreen(
                                 Row(
                                     modifier = Modifier
                                         .horizontalScroll(dockToolsScroll)
-                                        .padding(end = 10.dp),
+                                        .padding(end = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     val hasEpisodes = uiState.episodeContext.seasonEpisodes.isNotEmpty() || !plan?.seriesId.isNullOrBlank()
@@ -1304,9 +1317,18 @@ fun MobilePlayerScreen(
                                         contentDesc = "音轨与版本选择",
                                         onClick = { stateHolder.openSheet(MobileSheet.PLAYER_TRACKS, initialTracksTab = 0) },
                                     )
+                                    val aspectDockLabel = if (isTablet) {
+                                        uiState.aspectMode.label
+                                    } else {
+                                        when (uiState.aspectMode) {
+                                            VideoAspectMode.FIT -> "比例"
+                                            VideoAspectMode.FILL -> "铺满"
+                                            VideoAspectMode.RATIO_16_9 -> "16:9"
+                                        }
+                                    }
                                     PlayerDockButton(
                                         icon = MobileIcon.ASPECT,
-                                        label = uiState.aspectMode.label,
+                                        label = aspectDockLabel,
                                         contentDesc = "切换画面比例，当前${uiState.aspectMode.label}",
                                         highlighted = uiState.aspectMode != VideoAspectMode.FIT,
                                         onClick = {
@@ -1448,6 +1470,9 @@ fun MobilePlayerScreen(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .background(Color(0xC8070709))
+                                .semantics(mergeDescendants = true) {
+                                    contentDescription = "屏幕已锁定防误触，请点击上方视频画面中的解锁按钮恢复操作"
+                                }
                                 .pointerInput(Unit) {
                                     awaitPointerEventScope {
                                         while (true) {
@@ -1952,7 +1977,7 @@ private fun PlayerDockButton(
             .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
             .semantics { contentDescription = contentDesc }
-            .padding(horizontal = 6.dp),
+            .padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -2897,6 +2922,13 @@ private fun PlayerSideFloatingCard(
                         }
 
                         TrackSideTab.SYNC -> {
+                            if (uiState.kidsBorrowingPersonalServer) {
+                                Text(
+                                    text = "儿童只读模式：当前偏移与样式调整仅本次播放生效，不修改主空间默认配置",
+                                    fontSize = 11.sp,
+                                    color = MobileTokens.TextMuted,
+                                )
+                            }
                             OffsetStepperCard(
                                 title = "音画偏移",
                                 valueLabel = "${if (playerState.audioOffsetMs >= 0) "+" else ""}${playerState.audioOffsetMs} ms",
@@ -3137,6 +3169,13 @@ private fun PlayerSideFloatingCard(
                         DiagLine("字幕偏移", "${playerState.subtitleOffsetMs} ms")
                     }
                     Text("缓冲策略预设", fontSize = 11.sp, color = MobileTokens.TextMuted)
+                    if (uiState.kidsBorrowingPersonalServer) {
+                        Text(
+                            text = "儿童只读模式：切换仅本次播放生效，不修改主空间默认设置",
+                            fontSize = 10.5.sp,
+                            color = MobileTokens.TextMuted,
+                        )
+                    }
                     BufferPreset.entries.forEach { preset ->
                         val (presetTitle, presetDesc) = mobileBufferPresetLabels(preset)
                         SideOptionTile(

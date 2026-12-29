@@ -52,6 +52,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -429,7 +432,7 @@ class MobileAppStateHolder(
             runCatchingCancellable {
                 val rawProfiles = repository.listProfiles()
                 val profiles = rawProfiles.map(::normalizeDisplayProfile)
-                val activeProfile = profiles.firstOrNull { it.isActive }
+                var activeProfile = profiles.firstOrNull { it.isActive }
                     ?: profiles.firstOrNull()
                     ?: UserProfile("default", "个人空间", true)
                 val kidsSettingOn = prefsStore.settings.value.kidsModeEnabled
@@ -441,7 +444,19 @@ class MobileAppStateHolder(
                 var kidsBorrowing = false
                 val allowedKidsLibs = prefsStore.settings.value.kidsAllowedLibraryIds
                 val kidsAuthServerId = prefsStore.settings.value.kidsAuthorizedServerId
-                if (kidsActive && servers.isEmpty() && allowedKidsLibs.isNotEmpty()) {
+                if (kidsActive && !isKidsProfile(activeProfile) && (allowedKidsLibs.isEmpty() || servers.isEmpty())) {
+                    // Fail-closed recovery: if a previous process was killed while temporarily inspecting
+                    // personal space OR authorized kids libraries were cleared, NEVER expose the adult
+                    // profile under a Kids Mode banner — force-switch SQLite active_profile back to Kids!
+                    val kidsProfile = profiles.firstOrNull(::isKidsProfile)
+                        ?: repository.createProfile(KIDS_PROFILE_NAME)
+                    prefsStore.setKidsProfileId(kidsProfile.id)
+                    repository.setKidsReadonlyBorrowMode(false)
+                    val recovered = profileCoordinator.switchAndLoadProfile(kidsProfile.id)
+                    activeProfile = kidsProfile
+                    servers = recovered.servers
+                    kidsBorrowing = false
+                } else if (kidsActive && servers.isEmpty() && allowedKidsLibs.isNotEmpty()) {
                     // Safely borrow the personal profile's server in strict read-only mode (Rust
                     // blocks all watch/favorite/config writes) and hard-filter by allowedKidsLibs.
                     val personal = profiles.firstOrNull { !isKidsProfile(it) }
@@ -821,6 +836,18 @@ class MobileAppStateHolder(
     fun openKidsLibraryAuthSheet() {
         openSheetInternal(MobileSheet.KIDS_LIBRARY_AUTH)
         if (_uiState.value.parentLibrariesForKids.isEmpty()) {
+            // Fast & safe path: load persisted personal-space library snapshot WITHOUT touching
+            // SQLite active_profile at all (zero kill-race exposure).
+            val (cachedLibs, cachedSrvId) = prefsStore.getParentLibrariesSnapshot()
+            if (cachedLibs.isNotEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        parentLibrariesForKids = cachedLibs,
+                        parentServerIdForKids = cachedSrvId ?: it.parentServerIdForKids,
+                    )
+                }
+                return
+            }
             val startProfileGen = profileGen.get()
             scope.launch {
                 val fetched: Pair<List<MediaLibraryView>, String?> = runCatchingCancellable {
@@ -837,6 +864,9 @@ class MobileAppStateHolder(
                                 val activePersonalServerId = personalServers.firstOrNull { it.isActive }?.id
                                     ?: personalServers.firstOrNull()?.id
                                 val libs = runCatchingCancellable { repository.getHomeData() }.getOrNull()?.libraries.orEmpty()
+                                if (!activePersonalServerId.isNullOrBlank() && libs.isNotEmpty()) {
+                                    prefsStore.saveParentLibrariesSnapshot(activePersonalServerId, libs)
+                                }
                                 libs to activePersonalServerId
                             } finally {
                                 withContext(NonCancellable) {
@@ -848,7 +878,12 @@ class MobileAppStateHolder(
                             emptyList<MediaLibraryView>() to null
                         }
                     } else {
-                        repository.getHomeData().libraries to stNow.activeServer?.id
+                        val libs = repository.getHomeData().libraries
+                        val srvId = stNow.activeServer?.id
+                        if (!srvId.isNullOrBlank() && libs.isNotEmpty()) {
+                            prefsStore.saveParentLibrariesSnapshot(srvId, libs)
+                        }
+                        libs to srvId
                     }
                 }.getOrDefault(emptyList<MediaLibraryView>() to null)
                 val (libs, parentSrvId) = fetched
@@ -1085,6 +1120,11 @@ class MobileAppStateHolder(
             return true
         }
         if (st.route is MobileRoute.Player) {
+            val hasPlayerError = st.playerError != null || playerEngine.state.value.errorMessage != null
+            if (st.screenLocked && !hasPlayerError) {
+                showToast("屏幕已锁定，请先点按解锁")
+                return true
+            }
             exitPlayer()
             return true
         }
@@ -1153,6 +1193,12 @@ class MobileAppStateHolder(
                     )
                 } else {
                     rawData
+                }
+                if ((!stNow.kidsModeActive || borrowingKids) && rawData.libraries.isNotEmpty()) {
+                    val srvId = _uiState.value.activeServer?.id
+                    if (!srvId.isNullOrBlank()) {
+                        prefsStore.saveParentLibrariesSnapshot(srvId, rawData.libraries)
+                    }
                 }
                 val firstLibId = _uiState.value.selectedLibraryId
                     ?.takeIf { id -> data.libraries.any { it.id == id } }
@@ -1318,24 +1364,35 @@ class MobileAppStateHolder(
                     val nextOffsets = LinkedHashMap(allLibsCursorOffsets)
                     val nextTotals = LinkedHashMap(allLibsTotalCounts)
                     val nextExhausted = HashSet(allLibsExhausted)
-                    activeLibsToFetch.forEach { lib ->
+                    // Fetch active libraries concurrently to avoid N * RTT serial latency and keep real errors.
+                    val results = coroutineScope {
+                        activeLibsToFetch.map { lib ->
+                            val curOffset = nextOffsets[lib.id] ?: 0
+                            async {
+                                lib to runCatchingCancellable {
+                                    repository.getLibraryItems(
+                                        LibraryQuery(
+                                            parentId = lib.id,
+                                            startIndex = curOffset,
+                                            limit = pageSizePerLib,
+                                            sortBy = st.librarySort.sortBy,
+                                            sortOrder = if (st.librarySortAscending) "Ascending" else "Descending",
+                                            filters = filterList,
+                                            minYear = st.libraryMinYear,
+                                            maxYear = st.libraryMaxYear,
+                                            genre = st.librarySelectedGenre,
+                                        ),
+                                    )
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                    var succeededCount = 0
+                    var firstFailure: Throwable? = null
+                    results.forEach { (lib, res) ->
                         val curOffset = nextOffsets[lib.id] ?: 0
-                        val page = runCatchingCancellable {
-                            repository.getLibraryItems(
-                                LibraryQuery(
-                                    parentId = lib.id,
-                                    startIndex = curOffset,
-                                    limit = pageSizePerLib,
-                                    sortBy = st.librarySort.sortBy,
-                                    sortOrder = if (st.librarySortAscending) "Ascending" else "Descending",
-                                    filters = filterList,
-                                    minYear = st.libraryMinYear,
-                                    maxYear = st.libraryMaxYear,
-                                    genre = st.librarySelectedGenre,
-                                ),
-                            )
-                        }.getOrNull()
-                        if (page != null) {
+                        res.onSuccess { page ->
+                            succeededCount += 1
                             if (page.items.isNotEmpty()) {
                                 perLibBatches.add(page.items)
                             }
@@ -1345,9 +1402,13 @@ class MobileAppStateHolder(
                             if (page.items.isEmpty() || advanced >= page.totalCount) {
                                 nextExhausted += lib.id
                             }
-                        } else {
-                            nextExhausted += lib.id
+                        }.onFailure { err ->
+                            // NEVER mark a transient failed library as exhausted!
+                            if (firstFailure == null) firstFailure = err
                         }
+                    }
+                    if (succeededCount == 0 && firstFailure != null) {
+                        throw firstFailure!!
                     }
                     val fetchedBatch = interleaveLibraryBatches(perLibBatches)
                     Triple(fetchedBatch, Triple(nextOffsets, nextTotals, nextExhausted), targetLibs)
@@ -1357,12 +1418,18 @@ class MobileAppStateHolder(
                     allLibsTotalCounts = cursors.second
                     allLibsExhausted = cursors.third
                     val sanitizedBatch = if (borrowingKids) batch.map(::sanitizeCardForKidsBorrow) else batch
-                    val base = if (reset) emptyList() else st.libraryItems
-                    val merged = sortMergedLibraryItems(
-                        items = (base + sanitizedBatch).distinctBy { it.id },
+                    val sortedNewBatch = sortMergedLibraryItems(
+                        items = sanitizedBatch.distinctBy { it.id },
                         sort = st.librarySort,
                         ascending = st.librarySortAscending,
                     )
+                    // Append sorted new page strictly AFTER already-viewed items so scrolling to
+                    // load more NEVER jumps or shuffles posters currently on screen.
+                    val merged = if (reset) {
+                        sortedNewBatch
+                    } else {
+                        (st.libraryItems + sortedNewBatch).distinctBy { it.id }
+                    }
                     val estimatedTotal = libs.sumOf { allLibsTotalCounts[it.id] ?: 0 }
                         .coerceAtLeast(merged.size)
                     val hasMore = libs.any { it.id !in allLibsExhausted }
@@ -1453,29 +1520,31 @@ class MobileAppStateHolder(
             runCatchingCancellable {
                 val stNow = _uiState.value
                 if (stNow.kidsModeActive && stNow.kidsBorrowingPersonalServer) {
-                    // Strictly scope borrowed Kids Space search inside parent-authorized libraries
-                    // with multi-page traversal (up to 500 items/library) so large anime libraries
-                    // never drop matches past item #60 while guaranteeing zero unauthorized leaks.
+                    // Strictly scope borrowed Kids Space search inside parent-authorized libraries.
+                    // Use an explicit `for` loop with real `break` (NEVER `repeat { return@repeat }`,
+                    // which acts as `continue`) and align `pageSize = 60` with RustEmbyRepository's
+                    // 60-item ceiling so small libraries issue 1 exact request and large libraries reach 480 items.
                     val allowedLibs = stNow.mobileSettings.kidsAllowedLibraryIds.toList()
                     val scoped = mutableListOf<MediaCard>()
+                    val pageSize = 60
                     for (libId in allowedLibs) {
                         var offset = 0
-                        val pageSize = 100
-                        repeat(5) {
+                        for (pageIdx in 0 until 8) {
                             val page = runCatchingCancellable {
                                 repository.getLibraryItems(
                                     LibraryQuery(parentId = libId, startIndex = offset, limit = pageSize),
                                 )
-                            }.getOrNull() ?: return@repeat
+                            }.getOrNull() ?: break
                             scoped += page.items.filter { card ->
                                 card.title.contains(trimmed, ignoreCase = true) ||
                                     card.subtitle?.contains(trimmed, ignoreCase = true) == true
                             }
                             offset += page.items.size
-                            if (page.items.size < pageSize || offset >= page.totalCount || scoped.size >= 48) {
-                                return@repeat
+                            if (page.items.size < pageSize || offset >= page.totalCount || scoped.size >= 36) {
+                                break
                             }
                         }
+                        if (scoped.size >= 36) break
                     }
                     scoped.distinctBy { it.id }.take(36).map(::sanitizeCardForKidsBorrow)
                 } else {
@@ -4230,15 +4299,18 @@ class MobileAppStateHolder(
             showToast("当前无网络连接，暂无法切换在线播放", isError = true)
             return
         }
+        // Respect the user's 5G cellular quality policy — do NOT silently bypass cellular limits
+        // or whitelist the whole server for the session; if a direct-play-only server requires
+        // Original Quality over 5G, the explicit one-tap "原画直出" action handles consent cleanly.
         playItem(
             itemId = route.itemId,
             mediaSourceId = null,
             startFromBeginning = false,
-            bypassCellularCap = true,
+            bypassCellularCap = false,
             preferOfflineCache = false,
             overrideResumePositionMs = resumeMs,
         )
-        showToast("正在切换在线高码率版本，保持当前进度续播…")
+        showToast("正在切换在线版本，保持当前进度续播…")
     }
 
     companion object {
