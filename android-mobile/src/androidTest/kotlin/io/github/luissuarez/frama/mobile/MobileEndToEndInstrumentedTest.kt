@@ -681,8 +681,9 @@ class MobileEndToEndInstrumentedTest {
         val holder = requireNotNull(composeRule.activity.inspectStateHolderForTest())
         val engine = requireNotNull(composeRule.activity.inspectPlayerEngineForTest())
 
-        // 1. Tablet NavigationRail + Home (verify dark taskbar / obsidian canvas)
+        // 1. Tablet NavigationRail + Home (verify dark taskbar / obsidian canvas; let connect toast dismiss cleanly)
         composeRule.onNodeWithTag("tablet_nav_rail").assertIsDisplayed()
+        waitUntil(6_000L) { holder.uiState.value.toastMessage == null }
         assertMinTouchTarget48dp("rail_tab_home")
         assertMinTouchTarget48dp("rail_tab_library")
         assertMinTouchTarget48dp("rail_tab_search")

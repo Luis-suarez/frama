@@ -164,7 +164,7 @@ fun MobilePlayerScreen(
     var gestureSeekDeltaMs by remember { mutableLongStateOf(0L) }
     var activeGestureDragging by remember { mutableStateOf(false) }
     var doubleTapSide by remember { mutableStateOf<Int?>(null) } // -1 left, +1 right
-    var doubleTapSeq by remember { mutableIntStateOf(0) }
+    var doubleTapClearJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var stageSize by remember { mutableStateOf(IntSize.Zero) }
 
     // Auto-skip intro one-shot guard per playback plan
@@ -197,11 +197,11 @@ fun MobilePlayerScreen(
         }
     }
 
-    // Auto-hide double-tap ripple
-    LaunchedEffect(doubleTapSeq) {
-        if (doubleTapSide != null) {
-            delay(650L)
-            doubleTapSide = null
+    // Clean up pending double-tap ripple timer on dispose
+    DisposableEffect(Unit) {
+        onDispose {
+            doubleTapClearJob?.cancel()
+            doubleTapClearJob = null
         }
     }
 
@@ -298,7 +298,11 @@ fun MobilePlayerScreen(
         stateHolder.playerEngine.seekTo(target)
         stateHolder.sessionController.reportSeeked(target, isPaused = !latestPlayWhenReady)
         doubleTapSide = if (deltaMs < 0) -1 else 1
-        doubleTapSeq += 1
+        doubleTapClearJob?.cancel()
+        doubleTapClearJob = gestureScope.launch {
+            delay(650L)
+            doubleTapSide = null
+        }
     }
 
     fun applyAbsoluteBrightness(targetFraction: Float) {
@@ -696,8 +700,8 @@ fun MobilePlayerScreen(
                             .padding(horizontal = 36.dp)
                             .size(88.dp)
                             .clip(CircleShape)
-                            .background(Color(0xCC101018))
-                            .border(1.dp, MobileTokens.Hairline, CircleShape),
+                            .background(Color(0xF5121218))
+                            .border(1.dp, Color(0x33FFFFFF), CircleShape),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
                     ) {
