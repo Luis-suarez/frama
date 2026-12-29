@@ -150,6 +150,7 @@ class FramaMobileApplication : Application() {
             localSubtitleStore = localSubtitleStore,
             appVersion = BuildConfig.VERSION_NAME,
             scope = holderScope,
+            ioScope = applicationIoScope,
             onActiveServerChanged = {
                 applicationIoScope.launch {
                     try {
@@ -249,10 +250,16 @@ class FramaMobileApplication : Application() {
                             }
                         }
                         val holder = sharedStateHolder
-                        val resumed = if (holder != null) {
+                        val targetProfileId = holder?.activeIsolationProfileId()
+                            ?: if (prefsStore.settings.value.kidsModeEnabled) {
+                                prefsStore.getKidsProfileId()
+                            } else {
+                                prefsStore.getLastActiveIsolationProfileId()
+                            }
+                        val resumed = if (!targetProfileId.isNullOrBlank()) {
                             offline.resumeWifiPausedDownloads(
-                                activeProfileId = holder.activeIsolationProfileId(),
-                                activeServerId = holder.uiState.value.activeServer?.id,
+                                activeProfileId = targetProfileId,
+                                activeServerId = holder?.uiState?.value?.activeServer?.id,
                             )
                         } else {
                             0
@@ -263,10 +270,16 @@ class FramaMobileApplication : Application() {
                     },
                     onUnmeteredNetworkAvailable = {
                         val holder = sharedStateHolder
-                        val resumed = if (holder != null) {
+                        val targetProfileId = holder?.activeIsolationProfileId()
+                            ?: if (prefsStore.settings.value.kidsModeEnabled) {
+                                prefsStore.getKidsProfileId()
+                            } else {
+                                prefsStore.getLastActiveIsolationProfileId()
+                            }
+                        val resumed = if (!targetProfileId.isNullOrBlank()) {
                             offline.resumeWifiPausedDownloads(
-                                activeProfileId = holder.activeIsolationProfileId(),
-                                activeServerId = holder.uiState.value.activeServer?.id,
+                                activeProfileId = targetProfileId,
+                                activeServerId = holder?.uiState?.value?.activeServer?.id,
                             )
                         } else {
                             0

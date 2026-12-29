@@ -111,19 +111,41 @@ fun Media3VideoViewport(
     DisposableEffect(viewportHost, holder) {
         var naturalAspectRatio = 16f / 9f
         var activeMode = VideoAspectMode.FIT
+        fun reparentAssOverlay(hostInRoot: Boolean) {
+            val targetParent: ViewGroup = if (hostInRoot) holder.root else holder.aspectFrame
+            val currentParent = holder.assOverlayContainer.parent as? ViewGroup
+            if (currentParent === targetParent) return
+            currentParent?.removeView(holder.assOverlayContainer)
+            if (hostInRoot) {
+                // Place right above aspectFrame and below SubtitleView so ZOOM/FILL never clips ASS off-screen.
+                val subIdx = holder.root.indexOfChild(holder.subtitleView)
+                if (subIdx >= 0) {
+                    holder.root.addView(holder.assOverlayContainer, subIdx)
+                } else {
+                    holder.root.addView(holder.assOverlayContainer)
+                }
+            } else {
+                holder.aspectFrame.addView(holder.assOverlayContainer)
+            }
+            holder.assOverlayContainer.requestLayout()
+        }
         fun applyAspect() {
             when (activeMode) {
                 VideoAspectMode.FIT -> {
                     holder.aspectFrame.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                     holder.aspectFrame.setAspectRatio(naturalAspectRatio)
+                    reparentAssOverlay(hostInRoot = false)
                 }
                 VideoAspectMode.FILL -> {
                     holder.aspectFrame.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                     holder.aspectFrame.setAspectRatio(naturalAspectRatio)
+                    // Keep libass captions strictly inside visible viewport bounds during ZOOM crop.
+                    reparentAssOverlay(hostInRoot = true)
                 }
                 VideoAspectMode.RATIO_16_9 -> {
                     holder.aspectFrame.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
                     holder.aspectFrame.setAspectRatio(16f / 9f)
+                    reparentAssOverlay(hostInRoot = false)
                 }
             }
         }

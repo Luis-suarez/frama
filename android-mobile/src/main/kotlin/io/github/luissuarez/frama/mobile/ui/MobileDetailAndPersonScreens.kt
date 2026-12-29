@@ -145,14 +145,17 @@ fun MobileDetailScreen(
         return
     }
 
-    var selectedSourceId by remember(detail.id, detail.preferredMediaSourceId) {
-        mutableStateOf(detail.preferredMediaSourceId ?: detail.mediaSources.firstOrNull()?.id)
+    val effectiveSources = remember(detail.id, detail.mediaSources, uiState.detailPrimaryEpisodeSources) {
+        detail.mediaSources.ifEmpty { uiState.detailPrimaryEpisodeSources }
+    }
+    var selectedSourceId by remember(detail.id, detail.preferredMediaSourceId, effectiveSources) {
+        mutableStateOf(detail.preferredMediaSourceId ?: effectiveSources.firstOrNull()?.id)
     }
     var showSourcePicker by remember(detail.id) { mutableStateOf(false) }
     var userExplicitlySelectedSource by remember(detail.id) { mutableStateOf(false) }
 
-    val activeSource: MediaSourceSummary? = detail.mediaSources.firstOrNull { it.id == selectedSourceId }
-        ?: detail.mediaSources.firstOrNull()
+    val activeSource: MediaSourceSummary? = effectiveSources.firstOrNull { it.id == selectedSourceId }
+        ?: effectiveSources.firstOrNull()
 
     val isSeriesObject = detail.itemType.equals("Series", ignoreCase = true)
     val isSeries = isSeriesObject || uiState.detailSeasons.isNotEmpty()
@@ -180,20 +183,27 @@ fun MobileDetailScreen(
         },
     )
     val itemOfflineRec = offlineRecords[exactOfflineKey]
+    // When user explicitly picks a different version of a multi-version movie/episode that is not
+    // the cached source, don't mislabel the Download button as "已缓存" — let them cache the new source.
+    val effectiveOfflineRecForAction = itemOfflineRec?.takeIf { rec ->
+        !userExplicitlySelectedSource ||
+            selectedSourceId.isNullOrBlank() ||
+            rec.mediaSourceId == selectedSourceId
+    }
 
     // Unified play / download / source-selection lambdas shared by Tablet & Phone layouts
     // so dual-layout action semantics can NEVER drift (eliminates mobile source selection bug).
     val handlePrimaryPlay: () -> Unit = {
         onPlay(
             primaryPlayTargetId,
-            if (isSeriesObject || !userExplicitlySelectedSource) null else selectedSourceId,
+            if (!userExplicitlySelectedSource) null else selectedSourceId,
         )
     }
     val handlePrimaryDownload: () -> Unit = {
-        if (itemOfflineRec?.status == OfflineDownloadStatus.COMPLETED) {
+        if (effectiveOfflineRecForAction?.status == OfflineDownloadStatus.COMPLETED) {
             onOpenOfflineManager()
         } else {
-            onDownloadItem(primaryEpisode, if (primaryEpisode == null && !isSeriesObject) selectedSourceId else null)
+            onDownloadItem(primaryEpisode, if (userExplicitlySelectedSource) selectedSourceId else null)
         }
     }
     val handleSelectSource: (MediaSourceSummary) -> Unit = { src ->
@@ -230,7 +240,7 @@ fun MobileDetailScreen(
 
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
-                        verticalAlignment = Alignment.Top,
+                        verticalAlignment = Alignment.Bottom,
                     ) {
                         Box(
                             modifier = Modifier
@@ -268,6 +278,20 @@ fun MobileDetailScreen(
                                 seasonCount = uiState.detailSeasons.size,
                                 episodeCount = uiState.detailEpisodes.size,
                             )
+                            if (detail.genres.isNotEmpty()) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    detail.genres.take(3).forEach { genre ->
+                                        MobileSpecPill(
+                                            text = genre,
+                                            textColor = MobileTokens.TextSecondary,
+                                            borderColor = MobileTokens.HairlineSubtle,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -276,19 +300,19 @@ fun MobileDetailScreen(
                         primaryEpisode = primaryEpisode,
                         canFavorite = !uiState.kidsBorrowingPersonalServer && uiState.capabilities.supportsFavoriteToggle,
                         canMarkPlayed = !uiState.kidsBorrowingPersonalServer && uiState.capabilities.supportsPlayedToggle,
-                        offlineRecord = itemOfflineRec,
+                        offlineRecord = effectiveOfflineRecForAction,
                         onPlay = handlePrimaryPlay,
                         onToggleFavorite = onToggleFavorite,
                         onTogglePlayed = onTogglePlayed,
                         onDownload = handlePrimaryDownload,
                     )
 
-                    if (activeSource != null && !isSeriesObject) {
+                    if (activeSource != null) {
                         SourceSummaryCard(
                             source = activeSource,
-                            totalSources = detail.mediaSources.size,
+                            totalSources = effectiveSources.size,
                             expanded = showSourcePicker,
-                            allSources = detail.mediaSources,
+                            allSources = effectiveSources,
                             onToggleExpand = { showSourcePicker = !showSourcePicker },
                             onSelectSource = handleSelectSource,
                         )
@@ -464,19 +488,19 @@ fun MobileDetailScreen(
                             primaryEpisode = primaryEpisode,
                             canFavorite = !uiState.kidsBorrowingPersonalServer && uiState.capabilities.supportsFavoriteToggle,
                             canMarkPlayed = !uiState.kidsBorrowingPersonalServer && uiState.capabilities.supportsPlayedToggle,
-                            offlineRecord = itemOfflineRec,
+                            offlineRecord = effectiveOfflineRecForAction,
                             onPlay = handlePrimaryPlay,
                             onToggleFavorite = onToggleFavorite,
                             onTogglePlayed = onTogglePlayed,
                             onDownload = handlePrimaryDownload,
                         )
 
-                        if (activeSource != null && !isSeriesObject) {
+                        if (activeSource != null) {
                             SourceSummaryCard(
                                 source = activeSource,
-                                totalSources = detail.mediaSources.size,
+                                totalSources = effectiveSources.size,
                                 expanded = showSourcePicker,
-                                allSources = detail.mediaSources,
+                                allSources = effectiveSources,
                                 onToggleExpand = { showSourcePicker = !showSourcePicker },
                                 onSelectSource = handleSelectSource,
                             )
@@ -569,30 +593,16 @@ fun MobileDetailScreen(
                 }
             }
 
-            // Bottom subtle gesture-bar protection gradient so scrolled content never collides harshly with pill bar
+            // Bottom gesture-bar protection gradient so scrolled text cleanly fades before white pill bar
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .height(navBottom + 20.dp)
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(Color.Transparent, Color(0xE6070709)),
-                        ),
-                    ),
-            )
-        }
-        if (isTablet && navBottom > 0.dp) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(navBottom + 28.dp)
+                    .height(navBottom + 24.dp)
                     .background(
                         Brush.verticalGradient(
                             0.0f to Color.Transparent,
-                            0.24f to Color(0xCC070709),
-                            0.36f to MobileTokens.Bg,
+                            0.55f to Color(0xCC070709),
                             1.0f to MobileTokens.Bg,
                         ),
                     ),
@@ -645,12 +655,12 @@ private fun DetailMetaLine(
                 }
             }
         }
-        if (!isSeriesContainer) {
+        if (activeSource != null) {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                activeSource?.videoBadge?.takeIf { it.isNotBlank() }?.let { badge ->
+                activeSource.videoBadge?.takeIf { it.isNotBlank() }?.let { badge ->
                     MobileSpecPill(
                         text = badge,
                         textColor = MobileTokens.AccentGold,

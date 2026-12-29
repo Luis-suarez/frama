@@ -166,7 +166,11 @@ data class ParsedClipboardServer(
     val serverUrl: String,
     val username: String?,
     val displayNameHint: String?,
-)
+    val password: String? = null,
+) {
+    override fun toString(): String =
+        "ParsedClipboardServer(serverKind=$serverKind, serverUrl=${redactUrlOriginOnly(serverUrl)}, username=$username, hasPassword=${!password.isNullOrEmpty()}, displayNameHint=$displayNameHint)"
+}
 
 enum class SkipCueKind {
     INTRO,
@@ -299,14 +303,19 @@ fun isAllowedPrivateLanIp(rawIp: String): Boolean {
 
 private val CLIPBOARD_URL_REGEX = Regex("https?://[^\\s\"'<>\\u4e00-\\u9fff]+", RegexOption.IGNORE_CASE)
 private val CLIPBOARD_USER_REGEX = Regex(
-    "(?:账号|用户名|user(?:name)?)\\s*[:=：]\\s*([A-Za-z0-9._-]{1,48})",
+    "(?:账号|账户|用户名|user(?:name)?)\\s*[:=：]\\s*([^\\s,，;；\\n]{1,48})",
+    RegexOption.IGNORE_CASE,
+)
+private val CLIPBOARD_PASS_REGEX = Regex(
+    "(?:密码|口令|pass(?:word)?|pwd)\\s*[:=：]\\s*([^\\s,，;；\\n]{1,96})",
     RegexOption.IGNORE_CASE,
 )
 
 /**
  * Smart clipboard parser for native Add-Server sheet: extracts media server URL, guesses protocol
- * (Emby / Jellyfin / Plex / fnOS), and extracts optional username while rejecting credentials
- * embedded in URL userinfo (`user:pass@host`).
+ * (Emby / Jellyfin / Plex / fnOS), and extracts optional username/password. When the clipboard URL
+ * embeds credentials (`http://user:pass@host:port`), userinfo is cleanly stripped from `serverUrl`
+ * and moved into `username` / `password` so credentials never leak into URL fields or logs.
  */
 fun parseClipboardServerText(raw: String?): ParsedClipboardServer? {
     val text = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
@@ -314,13 +323,33 @@ fun parseClipboardServerText(raw: String?): ParsedClipboardServer? {
         ?: return null
     val schemeEnd = rawUrl.indexOf("://")
     if (schemeEnd <= 0) return null
+    val scheme = rawUrl.substring(0, schemeEnd).lowercase()
     val afterScheme = rawUrl.substring(schemeEnd + 3)
-    val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
-    if (authority.isEmpty() || '@' in authority || authority.any { it.isWhitespace() }) {
+    val rawAuthority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+    if (rawAuthority.isEmpty() || rawAuthority.any { it.isWhitespace() }) {
         return null
     }
-
-    val normalizedUrl = rawUrl.substringBefore('?').substringBefore('#').trimEnd('/')
+    var urlUser: String? = null
+    var urlPass: String? = null
+    val cleanAuthority = if ('@' in rawAuthority) {
+        val userInfo = rawAuthority.substringBeforeLast('@')
+        val hostPart = rawAuthority.substringAfterLast('@')
+        if (hostPart.isEmpty()) return null
+        if (':' in userInfo) {
+            urlUser = userInfo.substringBefore(':').trim().takeIf { it.isNotEmpty() }
+            urlPass = userInfo.substringAfter(':').takeIf { it.isNotEmpty() }
+        } else {
+            urlUser = userInfo.trim().takeIf { it.isNotEmpty() }
+        }
+        hostPart
+    } else {
+        rawAuthority
+    }
+    val pathSuffix = afterScheme.substring(rawAuthority.length)
+        .substringBefore('?')
+        .substringBefore('#')
+        .trimEnd('/')
+    val normalizedUrl = "$scheme://$cleanAuthority$pathSuffix".trimEnd('/')
     val lowerText = text.lowercase()
     val lowerUrl = normalizedUrl.lowercase()
     val kind = when {
@@ -330,7 +359,10 @@ fun parseClipboardServerText(raw: String?): ParsedClipboardServer? {
         else -> ServerKind.EMBY
     }
     val username = CLIPBOARD_USER_REGEX.find(text)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
-    val hostOnly = authority.substringBefore(':').trim('[', ']')
+        ?: urlUser
+    val password = CLIPBOARD_PASS_REGEX.find(text)?.groupValues?.getOrNull(1)?.takeIf { it.isNotEmpty() }
+        ?: urlPass
+    val hostOnly = cleanAuthority.substringBefore(':').trim('[', ']')
     val displayHint = hostOnly.takeIf { it.isNotEmpty() }?.let { "${kind.displayLabel} · $it" }
 
     return ParsedClipboardServer(
@@ -338,6 +370,7 @@ fun parseClipboardServerText(raw: String?): ParsedClipboardServer? {
         serverUrl = normalizedUrl,
         username = username,
         displayNameHint = displayHint,
+        password = password,
     )
 }
 

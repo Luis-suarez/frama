@@ -619,7 +619,14 @@ class MobileOfflineDownloadManager(
         fileSlug: String,
     ): List<OfflineSubtitleEntry> {
         val out = mutableListOf<OfflineSubtitleEntry>()
-        plan.externalSubtitles.take(4).forEachIndexed { idx, sub ->
+        val prioritized = plan.externalSubtitles.sortedBy { sub ->
+            val lang = sub.language.orEmpty().lowercase(Locale.ROOT)
+            val lbl = sub.label.lowercase(Locale.ROOT)
+            val isZh = lang in setOf("zh", "zho", "chi", "chs", "cht", "zh-cn", "zh-tw", "zh-hans", "zh-hant") ||
+                lbl.contains("中") || lbl.contains("简") || lbl.contains("繁") || lbl.contains("双语")
+            if (isZh) 0 else 1
+        }
+        prioritized.take(8).forEachIndexed { idx, sub ->
             if (baseDir.usableSpace < MIN_FREE_STORAGE_BYTES + MAX_EXTERNAL_SUBTITLE_BYTES) return@forEachIndexed
             val url = selectEffectiveSubtitleUrl(sub)
             val scheme = url.substringBefore("://", "").lowercase(Locale.ROOT)

@@ -346,6 +346,7 @@ data class MediaCard(
     val playedPercentage: Double?,
     val resumePositionMs: Long = 0L,
     val durationMs: Long? = null,
+    val genres: List<String> = emptyList(),
 )
 
 data class HomeSection(

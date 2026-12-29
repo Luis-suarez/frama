@@ -692,7 +692,7 @@ private fun SettingsOfflineAndCellularCard(
             title = "仅 Wi-Fi 缓存离线内容",
             subtitle = "切至 5G / 4G 移动数据时自动暂停或拦截离线下载任务",
             checked = uiState.mobileSettings.wifiOnlyDownload,
-            onCheckedChange = stateHolder::updateWifiOnlyDownload,
+            onCheckedChange = stateHolder::requestToggleWifiOnlyDownload,
         )
         Box(
             modifier = Modifier
@@ -803,8 +803,8 @@ private fun SettingsPlaybackCard(
             onCheckedChange = stateHolder::updatePreferChineseSub,
         )
         SettingsSwitchRow(
-            title = "跨源跳转凭据保护",
-            subtitle = if (readonlyKids) "儿童只读模式下已锁定，退出儿童模式后修改" else "视频地址跳转第三方线路时自动隐藏账号信息",
+            title = "第三方线路凭据保护",
+            subtitle = if (readonlyKids) "儿童只读模式下已锁定，退出儿童模式后修改" else "视频地址跳转第三方网盘或线路时自动隐藏账号信息",
             checked = uiState.corePrefs.enableLocalMediaRelay,
             enabled = !readonlyKids,
             onCheckedChange = { enabled ->
@@ -834,7 +834,7 @@ private fun SettingsPlaybackCard(
                 append(if (uiState.mobileSettings.hasParentalPin) "已设 4 位 PIN" else "当前使用算术锁")
             },
             onClick = {
-                if (uiState.mobileSettings.hasParentalPin) {
+                if (uiState.kidsModeActive || uiState.mobileSettings.hasParentalPin) {
                     stateHolder.requestProtectedAction(ParentalGateAction.MANAGE_PARENTAL_PIN)
                 } else {
                     stateHolder.openKidsLibraryAuthSheet()
@@ -1350,6 +1350,7 @@ private fun AddServerSheetContent(
                         selectedKind = parsed.serverKind
                         serverUrl = parsed.serverUrl
                         parsed.username?.let { username = it }
+                        parsed.password?.let { password = it }
                         if (displayName.isBlank()) {
                             displayName = parsed.displayNameHint.orEmpty()
                         }

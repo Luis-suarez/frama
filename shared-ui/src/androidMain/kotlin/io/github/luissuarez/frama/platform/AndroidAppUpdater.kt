@@ -45,8 +45,8 @@ class AndroidAppUpdater(
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
     private val _state = MutableStateFlow(UpdateInstallState())
@@ -125,22 +125,13 @@ class AndroidAppUpdater(
                     }
                 }
 
-                val request = Request.Builder()
-                    .url(downloadUrl)
-                    .header(
-                        "User-Agent",
-                        if (isMobileDevice) "Frama-AndroidMobile-Updater" else "Frama-AndroidTV-Updater",
-                    )
-                    .build()
-
-                val call = httpClient.newCall(request)
-                activeCall = call
+                val userAgent = if (isMobileDevice) "Frama-AndroidMobile-Updater" else "Frama-AndroidTV-Updater"
                 val digest = MessageDigest.getInstance("SHA-256")
                 val headerBytes = ByteArray(4)
                 var headerRead = 0
                 var downloaded = 0L
 
-                call.execute().use { resp ->
+                executeWithValidatedRedirects(downloadUrl, userAgent, generation).use { resp ->
                     if (activeGeneration.get() != generation) {
                         throw CancellationException("OTA download superseded after connect")
                     }
@@ -496,7 +487,46 @@ class AndroidAppUpdater(
         )
     }
 
+    private fun executeWithValidatedRedirects(
+        initialUrl: String,
+        userAgent: String,
+        generation: Long,
+    ): okhttp3.Response {
+        var currentUrl = initialUrl
+        for (hop in 0..MAX_OTA_REDIRECT_HOPS) {
+            if (activeGeneration.get() != generation) {
+                throw CancellationException("OTA download superseded during redirect")
+            }
+            if (!isAllowedOtaDownloadUrl(currentUrl)) {
+                error("更新下载跳转至不安全地址（仅允许 HTTPS 或可信私网局域网 HTTP），已中止下载")
+            }
+            val req = Request.Builder()
+                .url(currentUrl)
+                .header("User-Agent", userAgent)
+                .build()
+            val call = httpClient.newCall(req)
+            activeCall = call
+            val resp = call.execute()
+            val isRedirect = resp.code in setOf(301, 302, 303, 307, 308)
+            if (!isRedirect) {
+                return resp
+            }
+            val location = resp.header("Location")?.trim().orEmpty()
+            val resolved = if (location.isNotEmpty()) resp.request.url.resolve(location)?.toString() else null
+            resp.close()
+            if (resolved.isNullOrBlank()) {
+                error("更新服务器重定向缺少有效目标地址")
+            }
+            if (hop == MAX_OTA_REDIRECT_HOPS) {
+                error("更新下载重定向次数过多，已中止")
+            }
+            currentUrl = resolved
+        }
+        error("更新下载重定向异常")
+    }
+
     companion object {
+        private const val MAX_OTA_REDIRECT_HOPS = 5
         internal const val STAGING_APK_FILENAME = "frama-update-staging.apk"
         internal const val FINAL_APK_FILENAME = "frama-update.apk"
         internal const val META_CLIENT_FLAVOR = "frama.client_flavor"
@@ -569,24 +599,37 @@ internal fun verifyApkArchiveIdentity(
 }
 
 /**
- * Validate OTA APK download URL transport policy:
+ * Validate OTA APK download URL transport policy (enforced on BOTH initial URL and every redirect hop):
+ * - Rejects embedded userinfo (`user:pass@host`) and cloud/link-local metadata endpoints
+ *   (`100.100.100.200`, `169.254.0.0/16`, `fe80::/10`) across BOTH `https://` and `http://`.
  * - Public origins MUST use `https://`.
  * - Plain `http://` is permitted ONLY for numeric private LAN IPs verified via [isAllowedPrivateLanIp]
  *   (restoring `:android-tv` `scripts/serve-lan-ota.py` LAN OTA workflow while strictly rejecting
- *   public HTTP, hostname HTTP, `100.100.100.200`, `169.254.0.0/16`, and embedded credentials).
+ *   public HTTP and hostname HTTP).
  * Note: Every accepted URL still enforces 64-hex SHA-256 integrity + APK signing identity checks.
  */
 internal fun isAllowedOtaDownloadUrl(rawUrl: String): Boolean {
     val clean = rawUrl.trim()
-    if (clean.startsWith("https://", ignoreCase = true)) return true
-    if (!clean.startsWith("http://", ignoreCase = true)) return false
-    val afterScheme = clean.substring(7)
+    val isHttps = clean.startsWith("https://", ignoreCase = true)
+    val isHttp = clean.startsWith("http://", ignoreCase = true)
+    if (!isHttps && !isHttp) return false
+    val afterScheme = clean.substring(if (isHttps) 8 else 7)
     val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
-    if (authority.isEmpty() || '@' in authority) return false
+    if (authority.isEmpty() || '@' in authority || authority.any { it.isWhitespace() }) return false
     val host = if (authority.startsWith("[")) {
         authority.substringAfter('[').substringBefore(']')
     } else {
         authority.substringBefore(':')
+    }.trim().lowercase()
+    if (host.isEmpty()) return false
+    // Symmetrically block metadata / link-local literals even over HTTPS
+    if (host == "100.100.100.200" ||
+        host.startsWith("169.254.") ||
+        host.startsWith("fe80:") ||
+        host.contains("100.100.100.200")
+    ) {
+        return false
     }
+    if (isHttps) return true
     return io.github.luissuarez.frama.domain.isAllowedPrivateLanIp(host)
 }

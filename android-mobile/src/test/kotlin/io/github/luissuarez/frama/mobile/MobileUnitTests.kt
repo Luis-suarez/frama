@@ -2,8 +2,10 @@ package io.github.luissuarez.frama.mobile
 
 import io.github.luissuarez.frama.domain.EpisodeItem
 import io.github.luissuarez.frama.domain.FramaError
+import io.github.luissuarez.frama.domain.MediaCard
 import io.github.luissuarez.frama.domain.OfflineDownloadRecord
 import io.github.luissuarez.frama.domain.OfflineDownloadStatus
+import io.github.luissuarez.frama.domain.RememberedTrackSelection
 import io.github.luissuarez.frama.domain.SeasonInfo
 import io.github.luissuarez.frama.domain.ServerKind
 import io.github.luissuarez.frama.domain.isAllowedPrivateLanIp
@@ -14,6 +16,7 @@ import io.github.luissuarez.frama.mobile.platform.LocalSubtitleStore
 import io.github.luissuarez.frama.domain.sortOfflineEpisodeRecords
 import io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager
 import io.github.luissuarez.frama.mobile.platform.MobilePreferencesStore
+import io.github.luissuarez.frama.mobile.ui.LibrarySortOption
 import io.github.luissuarez.frama.mobile.ui.MobileAppStateHolder
 import io.github.luissuarez.frama.mobile.ui.MobileTokens
 import io.github.luissuarez.frama.mobile.ui.ParentalGateAction
@@ -22,6 +25,9 @@ import io.github.luissuarez.frama.mobile.ui.computeGestureBrightnessFraction
 import io.github.luissuarez.frama.mobile.ui.computeGestureVolumeIndex
 import io.github.luissuarez.frama.mobile.ui.formatDurationBadge
 import io.github.luissuarez.frama.mobile.ui.formatMobileTimeMs
+import io.github.luissuarez.frama.player.SubtitleTrackResolution
+import io.github.luissuarez.frama.player.TrackInfo
+import io.github.luissuarez.frama.player.resolveInitialSubtitleTrack
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -312,5 +318,55 @@ class MobileUnitTests {
         assertNotNull(parsed)
         assertEquals(ServerKind.PLEX, parsed!!.serverKind)
         assertEquals("http://192.168.1.50:32400", parsed.serverUrl)
+    }
+
+    @Test
+    fun importedLocalSubtitleSelectsExactExternalIdWithExactSourceMatch() {
+        val tracks = listOf(
+            TrackInfo(
+                id = "t-default",
+                label = "English",
+                language = "en",
+                codec = "subrip",
+                isSelected = true,
+                formatId = "emb-0",
+            ),
+            TrackInfo(
+                id = "t-local",
+                label = "ep02.srt (本地 SRT)",
+                language = null,
+                codec = "subrip",
+                isSelected = false,
+                formatId = "local-sub-42",
+            ),
+        )
+        val remembered = RememberedTrackSelection(
+            exactSourceMatch = true,
+            audioTrackIndex = 2,
+            audioLanguage = "en",
+            subtitleMode = "track",
+            subtitleLabel = "ep02.srt",
+            subtitleExternalId = "local-sub-42",
+        )
+        val res = resolveInitialSubtitleTrack(tracks, remembered, fallbackLanguage = "zh")
+        assertEquals(SubtitleTrackResolution.Select("t-local", exactMatch = true), res)
+    }
+
+    @Test
+    fun crossLibraryMergeSortsGloballyAndExtractsRealGenres() {
+        val cards = listOf(
+            MediaCard("m1", "Alpha", null, "Movie", 2022, 8.1f, null, null, null, genres = listOf("科幻", "动作")),
+            MediaCard("s1", "Beta", null, "Series", 2025, 9.4f, null, null, null, genres = listOf("科幻", "悬疑")),
+            MediaCard("m2", "Gamma", null, "Movie", 2020, 8.9f, null, null, null, genres = listOf("科幻")),
+        )
+        val byRatingDesc = MobileAppStateHolder.sortMergedLibraryItems(cards, LibrarySortOption.RATING, ascending = false)
+        assertEquals(listOf("s1", "m2", "m1"), byRatingDesc.map { it.id })
+
+        val byYearAsc = MobileAppStateHolder.sortMergedLibraryItems(cards, LibrarySortOption.YEAR, ascending = true)
+        assertEquals(listOf("m2", "m1", "s1"), byYearAsc.map { it.id })
+
+        val genres = MobileAppStateHolder.extractAvailableGenres(cards)
+        assertEquals("科幻", genres.first())
+        assertTrue(genres.containsAll(listOf("科幻", "动作", "悬疑")))
     }
 }

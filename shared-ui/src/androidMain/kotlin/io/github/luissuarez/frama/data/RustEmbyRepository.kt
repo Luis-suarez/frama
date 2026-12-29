@@ -694,6 +694,7 @@ private fun FfiMediaCard.toDomain() = MediaCard(
     playedPercentage = playedPercentage,
     resumePositionMs = resumePositionMs.toLong(),
     durationMs = durationMs?.toLong(),
+    genres = genres,
 )
 
 private fun FfiHomeSection.toDomain() = HomeSection(

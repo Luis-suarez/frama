@@ -104,6 +104,56 @@ class MobilePreferencesStore(context: Context) {
         prefs.edit().putString(KEY_KIDS_PROFILE_ID, profileId.trim()).apply()
     }
 
+    fun getLastActiveIsolationProfileId(): String? =
+        prefs.getString(KEY_LAST_ACTIVE_PROFILE_ID, null)?.trim()?.takeIf { it.isNotEmpty() }
+
+    fun setLastActiveIsolationProfileId(profileId: String) {
+        val clean = profileId.trim()
+        if (clean.isNotEmpty()) {
+            prefs.edit().putString(KEY_LAST_ACTIVE_PROFILE_ID, clean).apply()
+        }
+    }
+
+    fun getParentalGateFailCount(): Int = prefs.getInt(KEY_PARENTAL_FAIL_COUNT, 0).coerceAtLeast(0)
+
+    fun getParentalGateLockoutUntilMs(): Long = prefs.getLong(KEY_PARENTAL_LOCKOUT_UNTIL_MS, 0L).coerceAtLeast(0L)
+
+    fun saveParentalGateThrottle(failCount: Int, lockoutUntilMs: Long) {
+        prefs.edit()
+            .putInt(KEY_PARENTAL_FAIL_COUNT, failCount.coerceAtLeast(0))
+            .putLong(KEY_PARENTAL_LOCKOUT_UNTIL_MS, lockoutUntilMs.coerceAtLeast(0L))
+            .apply()
+    }
+
+    fun clearParentalGateThrottle() {
+        prefs.edit()
+            .remove(KEY_PARENTAL_FAIL_COUNT)
+            .remove(KEY_PARENTAL_LOCKOUT_UNTIL_MS)
+            .apply()
+    }
+
+    fun saveSeriesWatchedRestoreSnapshots(
+        profileId: String,
+        serverId: String,
+        seriesId: String,
+        snapshotsJson: String,
+    ) {
+        prefs.edit()
+            .putString(seriesWatchedRestoreKey(profileId, serverId, seriesId), snapshotsJson)
+            .apply()
+    }
+
+    fun takeSeriesWatchedRestoreSnapshots(
+        profileId: String,
+        serverId: String,
+        seriesId: String,
+    ): String? {
+        val key = seriesWatchedRestoreKey(profileId, serverId, seriesId)
+        val raw = prefs.getString(key, null) ?: return null
+        prefs.edit().remove(key).apply()
+        return raw
+    }
+
     fun getRecentSearches(profileId: String): List<String> {
         val raw = prefs.getString(recentSearchKey(profileId), null) ?: return emptyList()
         return runCatching {
@@ -169,6 +219,9 @@ class MobilePreferencesStore(context: Context) {
     private fun watchedRestoreKey(profileId: String, serverId: String, itemId: String): String =
         "watched_restore_${profileId.trim()}_${serverId.trim()}_${itemId.trim()}"
 
+    private fun seriesWatchedRestoreKey(profileId: String, serverId: String, seriesId: String): String =
+        "series_watched_restore_${profileId.trim()}_${serverId.trim()}_${seriesId.trim()}"
+
     companion object {
         private const val PREFS_NAME = "frama_mobile_prefs"
         private const val KEY_CELLULAR_QUALITY = "cellular_quality"
@@ -179,7 +232,10 @@ class MobilePreferencesStore(context: Context) {
         private const val KEY_UPDATE_CHANNEL = "update_channel"
         private const val KEY_KIDS_MODE = "kids_mode_enabled"
         private const val KEY_KIDS_PROFILE_ID = "kids_profile_id"
+        private const val KEY_LAST_ACTIVE_PROFILE_ID = "last_active_profile_id"
         private const val KEY_PARENTAL_PIN_HASH = "parental_pin_hash_v1"
+        private const val KEY_PARENTAL_FAIL_COUNT = "parental_gate_fail_count"
+        private const val KEY_PARENTAL_LOCKOUT_UNTIL_MS = "parental_gate_lockout_until_ms"
         private const val KEY_KIDS_ALLOWED_LIBRARIES = "kids_allowed_library_ids"
         private const val KEY_KIDS_AUTH_SERVER_ID = "kids_authorized_server_id"
         private const val MAX_RECENT_SEARCHES = 10

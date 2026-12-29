@@ -112,7 +112,21 @@ class Media3PlayerEngine(
     private val frameRateController: AndroidFrameRateController? = null,
     private val followSystemProxy: Boolean = false,
     private val externalMediaSessionManaged: Boolean = false,
+    private val isMobileDevice: Boolean = externalMediaSessionManaged,
 ) : PlayerEngine, AndroidSurfaceViewportHost {
+
+    private var mobileAssPivotRatioY: Float = 0.44f
+
+    fun setMobileAssPivotRatioY(ratioY: Float) {
+        runOnMain {
+            val clamped = ratioY.coerceIn(0.0f, 0.60f)
+            if (kotlin.math.abs(mobileAssPivotRatioY - clamped) < 0.005f) return@runOnMain
+            mobileAssPivotRatioY = clamped
+            boundAssOverlayContainer?.let {
+                applyAssTransformInternal(it, currentSubtitleEndAvoidancePx, currentOverlayLift)
+            }
+        }
+    }
 
     private var onExoPlayerChanged: ((ExoPlayer?) -> Unit)? = null
 
@@ -1120,6 +1134,16 @@ class Media3PlayerEngine(
         }
     }
 
+    private fun computeEffectiveSubtitleTextFraction(endPaddingPx: Int): Float {
+        val baseFraction = if (endPaddingPx > 0) 0.050f else 0.058f
+        val fontBoost = if (isMobileDevice) {
+            kotlin.math.sqrt(appContext.resources.configuration.fontScale.coerceIn(1.0f, 1.35f).toDouble()).toFloat()
+        } else {
+            1.0f
+        }
+        return (baseFraction / fontBoost) * currentSubtitleAppearance.scale
+    }
+
     private fun applySubtitleHorizontalAvoidanceInternal(view: SubtitleView, endPaddingPx: Int) {
         val lp = view.layoutParams as? FrameLayout.LayoutParams ?: return
         val safeStartPx = if (endPaddingPx > 0) (16f * appContext.resources.displayMetrics.density).toInt() else 0
@@ -1132,8 +1156,7 @@ class Media3PlayerEngine(
             lp.marginStart = safeStartPx
             changed = true
         }
-        val baseFraction = if (endPaddingPx > 0) 0.050f else 0.058f
-        view.setFractionalTextSize(baseFraction * currentSubtitleAppearance.scale, true)
+        view.setFractionalTextSize(computeEffectiveSubtitleTextFraction(endPaddingPx), true)
         if (changed) {
             view.layoutParams = lp
             view.requestLayout()
@@ -1154,10 +1177,12 @@ class Media3PlayerEngine(
      * - NEVER apply negative `translationY` that pushes top ASS signs / OP lyrics above the video top edge.
      * - Idle full/portrait (`endPaddingPx == 0 && liftFraction <= 0.05f`): untouched 1:1 native ASS coordinates.
      * - Right floating card open (`endPaddingPx > 0`): left-center anchor (`pivotX = 0f, pivotY = 0.5f`)
-     *   scales horizontally clear of the 300dp card without dropping top signs by 166dp.
-     * - Bottom controls visible (`endPaddingPx == 0 && liftFraction > 0.05f`): top-center anchor (`pivotY = 0f`)
-     *   gently shrinks vertically so bottom bilingual lines lift cleanly above SeekBar while top ASS signs stay
-     *   100% inside the top edge with zero clipping.
+     *   scales horizontally clear of the 300dp card without dropping top signs.
+     * - Controls visible (`endPaddingPx == 0 && liftFraction > 0.05f`):
+     *   - `:android-tv` (`!isMobileDevice`): keeps legacy gentle top-anchored shrink (`1 - lift * 0.52`, `pivotY = 0f`)
+     *     for 100% zero regression on TV OSD overlays.
+     *   - `:android-mobile` (`isMobileDevice`): frames ASS cleanly inside the safe middle window using
+     *     `mobileAssPivotRatioY` (0.16H in portrait compact single-row dock; 0.44H in landscape/tablet).
      */
     private fun applyAssTransformInternal(
         container: FrameLayout,
@@ -1189,18 +1214,19 @@ class Media3PlayerEngine(
             container.scaleX = scale
             container.scaleY = scale
         } else if (liftFraction > 0.05f) {
-            // Frame the full ASS canvas cleanly inside the unobstructed middle cinema window
-            // between the top title/badge bar and bottom SeekBar dock:
-            // - Tablet full-screen (0.08f): gentle ~0.91x keeping signs well inside 16:10 letterboxing.
-            // - Phone landscape controls (0.28f): ~0.68x around 0.44H so top ASS signs sit cleanly
-            //   below the top title bar (~0.165H) and bottom captions float strictly above SeekBar (~0.765H).
-            // - Phone portrait 16:9 controls (0.36f): ~0.60x around 0.35H with zero top clipping.
-            val scale = (1f - liftFraction * 1.15f).coerceIn(0.60f, 0.96f)
-            val pivotRatioY = if (liftFraction >= 0.32f) 0.35f else 0.44f
-            container.pivotX = videoW * 0.5f
-            container.pivotY = videoH * pivotRatioY
-            container.scaleX = scale
-            container.scaleY = scale
+            if (!isMobileDevice) {
+                val scale = (1f - liftFraction * 0.52f).coerceIn(0.76f, 0.96f)
+                container.pivotX = videoW * 0.5f
+                container.pivotY = 0f
+                container.scaleX = scale
+                container.scaleY = scale
+            } else {
+                val scale = (1f - liftFraction * 1.15f).coerceIn(0.64f, 0.96f)
+                container.pivotX = videoW * 0.5f
+                container.pivotY = videoH * mobileAssPivotRatioY
+                container.scaleX = scale
+                container.scaleY = scale
+            }
         } else {
             container.pivotX = videoW * 0.5f
             container.pivotY = videoH * 0.5f
@@ -1280,8 +1306,7 @@ class Media3PlayerEngine(
         view.setApplyEmbeddedStyles(false)
         view.setApplyEmbeddedFontSizes(false)
         view.setStyle(style)
-        val baseFraction = if (currentSubtitleEndAvoidancePx > 0) 0.050f else 0.058f
-        view.setFractionalTextSize(baseFraction * appearance.scale, true)
+        view.setFractionalTextSize(computeEffectiveSubtitleTextFraction(currentSubtitleEndAvoidancePx), true)
         view.setBottomPaddingFraction(
             computeEffectiveSubtitleBottomPadding(
                 appearance.bottomPaddingFraction,

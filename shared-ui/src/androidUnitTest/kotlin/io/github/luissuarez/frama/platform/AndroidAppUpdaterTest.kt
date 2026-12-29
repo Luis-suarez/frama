@@ -257,6 +257,10 @@ class AndroidAppUpdaterTest {
         kotlin.test.assertFalse(isAllowedOtaDownloadUrl("http://100.100.100.200/latest/meta-data/"))
         kotlin.test.assertFalse(isAllowedOtaDownloadUrl("http://169.254.169.254/latest/meta-data/"))
         kotlin.test.assertFalse(isAllowedOtaDownloadUrl("http://user:pass@192.168.1.20:8080/app.apk"))
+        kotlin.test.assertFalse(isAllowedOtaDownloadUrl("https://user:pass@github.com/frama.apk"))
+        kotlin.test.assertFalse(isAllowedOtaDownloadUrl("https://100.100.100.200/meta"))
+        kotlin.test.assertFalse(isAllowedOtaDownloadUrl("https://169.254.169.254/meta"))
+        kotlin.test.assertFalse(isAllowedOtaDownloadUrl("https://[fe80::1]/meta"))
         kotlin.test.assertFalse(isAllowedOtaDownloadUrl("file:///sdcard/app.apk"))
     }
 }

@@ -41,6 +41,7 @@ class FramaOfflineDownloadService : Service() {
             if (startedAsFgs) {
                 promoteForegroundSafely(buildNotification(0, ""))
             }
+            fgsPromotionInFlight = false
             onTimeoutPauseHandler?.invoke()
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             stopSelf(startId)
@@ -50,10 +51,11 @@ class FramaOfflineDownloadService : Service() {
         val activeCount = intent?.getIntExtra(EXTRA_ACTIVE_COUNT, 0) ?: 0
         val title = intent?.getStringExtra(EXTRA_SUMMARY_TITLE).orEmpty()
         if (activeCount <= 0) {
-            if (startedAsFgs) {
+            if (startedAsFgs || fgsPromotionInFlight) {
                 // Fulfill Android 12+ AMS 5s FGS contract before stopping on instant cancel/complete race.
                 promoteForegroundSafely(buildNotification(0, title))
             }
+            fgsPromotionInFlight = false
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             stopSelf(startId)
             return START_NOT_STICKY
@@ -61,6 +63,7 @@ class FramaOfflineDownloadService : Service() {
 
         val notification = buildNotification(activeCount, title)
         val promoted = promoteForegroundSafely(notification)
+        fgsPromotionInFlight = false
         if (!promoted) {
             // Fall back gracefully without triggering 5s FGS crash if OS denies FGS in background/test state.
             pendingForegroundPromotion = true
@@ -105,6 +108,7 @@ class FramaOfflineDownloadService : Service() {
     }
 
     override fun onDestroy() {
+        fgsPromotionInFlight = false
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         super.onDestroy()
     }
@@ -174,6 +178,9 @@ class FramaOfflineDownloadService : Service() {
 
         @Volatile
         private var pendingForegroundPromotion: Boolean = false
+
+        @Volatile
+        private var fgsPromotionInFlight: Boolean = false
 
         @Volatile
         private var lastActiveCount: Int = 0
@@ -248,8 +255,11 @@ class FramaOfflineDownloadService : Service() {
                 } else {
                     intent.putExtra(EXTRA_STARTED_AS_FGS, true)
                     runCatching {
+                        fgsPromotionInFlight = true
                         ContextCompat.startForegroundService(appCtx, intent)
                         true
+                    }.onFailure {
+                        fgsPromotionInFlight = false
                     }.getOrDefault(false)
                 }
                 if (started) {
@@ -260,7 +270,26 @@ class FramaOfflineDownloadService : Service() {
                 }
             } else {
                 pendingForegroundPromotion = false
-                runCatching { appCtx.stopService(intent) }
+                if (fgsPromotionInFlight) {
+                    // An async startForegroundService() is still queued for onStartCommand():
+                    // NEVER call external stopService() before startForeground() executes, or AMS
+                    // throws ForegroundServiceDidNotStartInTimeException. Dispatch activeCount=0
+                    // so onStartCommand fulfills startForeground -> stopForeground -> stopSelf cleanly.
+                    intent.putExtra(EXTRA_STARTED_AS_FGS, true)
+                    val dispatched = runCatching {
+                        appCtx.startService(intent)
+                        true
+                    }.getOrDefault(false) || runCatching {
+                        ContextCompat.startForegroundService(appCtx, intent)
+                        true
+                    }.getOrDefault(false)
+                    if (!dispatched) {
+                        fgsPromotionInFlight = false
+                        runCatching { appCtx.stopService(intent) }
+                    }
+                } else {
+                    runCatching { appCtx.stopService(intent) }
+                }
                 runCatching { appCtx.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID) }
             }
         }

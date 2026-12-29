@@ -184,6 +184,10 @@ class MobileMainActivity : ComponentActivity() {
                 override fun handleOnBackPressed() {
                     val holder = stateHolder
                     val st = holder?.uiState?.value
+                    if (st?.meteredPlaybackPauseNotice == true) {
+                        holder.dismissMeteredNoticeAndExitPlayer()
+                        return
+                    }
                     val isPhoneLandscapePlayer = st?.route is MobileRoute.Player &&
                         st.activeSheet == null &&
                         st.parentalGate == null &&
@@ -195,6 +199,20 @@ class MobileMainActivity : ComponentActivity() {
                         } else {
                             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                             setImmersiveSystemBars(false)
+                            // Unlock back to sensor-unspecified after 1.5s so tilting phone horizontal again auto-rotates.
+                            window.decorView.postDelayed(
+                                {
+                                    val cur = stateHolder?.uiState?.value
+                                    if (!isDestroyed && !isFinishing &&
+                                        cur?.route is MobileRoute.Player &&
+                                        !cur.screenLocked &&
+                                        requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                                    ) {
+                                        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                                    }
+                                },
+                                1_500L,
+                            )
                         }
                         return
                     }

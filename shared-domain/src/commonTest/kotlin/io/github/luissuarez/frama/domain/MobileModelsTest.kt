@@ -87,8 +87,21 @@ class MobileModelsTest {
         assertNotNull(fnos)
         assertEquals(ServerKind.FNOS, fnos.serverKind)
 
-        // Embedded userinfo credentials in URL MUST be rejected
-        assertNull(parseClipboardServerText("https://user:secret@cinema.home.example:8920"))
+        // Embedded userinfo credentials in URL are cleanly stripped out of serverUrl and redacted in toString()
+        val withCreds = parseClipboardServerText("https://alice:pw9988@cinema.home.example:8920")
+        assertNotNull(withCreds)
+        assertEquals("https://cinema.home.example:8920", withCreds.serverUrl)
+        assertEquals("alice", withCreds.username)
+        assertEquals("pw9988", withCreds.password)
+        assertFalse(withCreds.toString().contains("pw9988"))
+
+        // Chinese username + password line extraction
+        val zhCreds = parseClipboardServerText("Emby https://home.example:8920 账号：影院管理员 密码：pass2026")
+        assertNotNull(zhCreds)
+        assertEquals("影院管理员", zhCreds.username)
+        assertEquals("pass2026", zhCreds.password)
+        assertFalse(zhCreds.toString().contains("pass2026"))
+
         assertNull(parseClipboardServerText("纯文本没有链接"))
     }
 

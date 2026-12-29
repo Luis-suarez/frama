@@ -48,6 +48,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -138,6 +139,25 @@ fun FramaMobileApp(
                                 onRequestToggleFullscreen = onRequestToggleFullscreen,
                                 onRequestEnterPip = onRequestEnterPip,
                             )
+                            // Unified tablet bottom Taskbar collision guard across ALL non-player routes
+                            // (Home, 5-column Library, Search, Detail, Person, Settings).
+                            val tabletNavBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                            if (tabletNavBottom > 0.dp) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .fillMaxWidth()
+                                        .height(tabletNavBottom + 28.dp)
+                                        .background(
+                                            Brush.verticalGradient(
+                                                0.0f to Color.Transparent,
+                                                0.24f to Color(0xCC070709),
+                                                0.36f to MobileTokens.Bg,
+                                                1.0f to MobileTokens.Bg,
+                                            ),
+                                        ),
+                                )
+                            }
                         }
                     }
                 } else {

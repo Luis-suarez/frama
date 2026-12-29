@@ -17,6 +17,7 @@ import io.github.luissuarez.frama.domain.LibraryQuery
 import io.github.luissuarez.frama.domain.LocalSubtitleAttachment
 import io.github.luissuarez.frama.domain.MediaCard
 import io.github.luissuarez.frama.domain.MediaLibraryView
+import io.github.luissuarez.frama.domain.MediaSourceSummary
 import io.github.luissuarez.frama.domain.MobileConfigImportReport
 import io.github.luissuarez.frama.domain.OfflineDownloadRecord
 import io.github.luissuarez.frama.domain.PlaybackSelectionMemoryInput
@@ -58,6 +59,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicLong
 
 enum class MobileTopTab(val label: String) {
@@ -174,6 +177,7 @@ data class MobileUiState(
     val detailLoading: Boolean = false,
     val detail: ItemDetail? = null,
     val detailError: String? = null,
+    val detailPrimaryEpisodeSources: List<MediaSourceSummary> = emptyList(),
     val detailSeasons: List<SeasonInfo> = emptyList(),
     val selectedSeasonId: String? = null,
     val detailEpisodes: List<EpisodeItem> = emptyList(),
@@ -240,6 +244,7 @@ class MobileAppStateHolder(
     val localSubtitleStore: LocalSubtitleStore,
     val appVersion: String,
     private val scope: CoroutineScope,
+    private val ioScope: CoroutineScope = scope,
     private val onActiveServerChanged: () -> Unit,
 ) {
     @Volatile
@@ -303,8 +308,11 @@ class MobileAppStateHolder(
     private var pendingToastAction: (() -> Unit)? = null
     private var homeNeedsSilentRefresh: Boolean = false
     private var parentalChallengeCounter: Int = 0
-    private var parentalGateFailCount: Int = 0
-    private var parentalGateLockoutUntilMs: Long = 0L
+    private var parentalGateFailCount: Int = prefsStore.getParentalGateFailCount()
+    private var parentalGateLockoutUntilMs: Long = prefsStore.getParentalGateLockoutUntilMs()
+    private var allLibsCursorOffsets: MutableMap<String, Int> = mutableMapOf()
+    private var allLibsTotalCounts: MutableMap<String, Int> = mutableMapOf()
+    private var allLibsExhausted: MutableSet<String> = mutableSetOf()
 
     private data class EpisodePlayedSnapshot(
         val episodeId: String,
@@ -344,11 +352,15 @@ class MobileAppStateHolder(
      */
     fun activeIsolationProfileId(): String {
         val st = _uiState.value
-        return if (st.kidsModeActive) {
+        val resolved = if (st.kidsModeActive) {
             prefsStore.getKidsProfileId() ?: "kids_space"
         } else {
             st.activeProfile.id
         }
+        if (resolved.isNotBlank() && !st.kidsModeActive) {
+            prefsStore.setLastActiveIsolationProfileId(resolved)
+        }
+        return resolved
     }
 
     fun shouldKeepAudioPlaybackAliveInBackground(): Boolean {
@@ -632,12 +644,14 @@ class MobileAppStateHolder(
 
     fun resumePlaybackWithCellularCap() {
         val route = _uiState.value.route as? MobileRoute.Player ?: return
+        val resumePosMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
         _uiState.update { it.copy(meteredPlaybackPauseNotice = false) }
         playItem(
             itemId = route.itemId,
             mediaSourceId = null,
             bypassCellularCap = false,
             preferOfflineCache = false,
+            overrideResumePositionMs = resumePosMs,
         )
     }
 
@@ -727,6 +741,7 @@ class MobileAppStateHolder(
                 parentalGateFailCount = 0
                 parentalGateLockoutUntilMs = nowMs + 30_000L
             }
+            prefsStore.saveParentalGateThrottle(parentalGateFailCount, parentalGateLockoutUntilMs)
             val msg = if (nowMs < parentalGateLockoutUntilMs) {
                 "连续输错 5 次，请 30 秒后再试"
             } else if (gate.usesPin) {
@@ -741,6 +756,7 @@ class MobileAppStateHolder(
         }
         parentalGateFailCount = 0
         parentalGateLockoutUntilMs = 0L
+        prefsStore.clearParentalGateThrottle()
         _uiState.update { it.copy(parentalGate = null) }
         executeProtectedAction(gate.action, gate.targetId)
         return true
@@ -1027,6 +1043,10 @@ class MobileAppStateHolder(
             dismissParentalGate()
             return true
         }
+        if (st.meteredPlaybackPauseNotice) {
+            dismissMeteredNoticeAndExitPlayer()
+            return true
+        }
         if (st.activeSheet != null) {
             closeSheet()
             return true
@@ -1224,25 +1244,38 @@ class MobileAppStateHolder(
             }.joinToString(",").takeIf { it.isNotEmpty() }
 
             if (libId == ALL_LIBRARIES_SENTINEL) {
-                if (!reset && st.libraryItems.isNotEmpty()) {
-                    _uiState.update { it.copy(libraryLoading = false) }
-                    return@launch
-                }
                 val targetLibs = st.homeData?.libraries.orEmpty().let { libs ->
                     if (borrowingKids && allowedIds.isNotEmpty()) libs.filter { it.id in allowedIds } else libs
                 }
+                if (reset) {
+                    allLibsCursorOffsets.clear()
+                    allLibsTotalCounts.clear()
+                    allLibsExhausted.clear()
+                }
+                val activeLibsToFetch = targetLibs.filter { it.id !in allLibsExhausted }
+                if (!reset && activeLibsToFetch.isEmpty()) {
+                    _uiState.update { it.copy(libraryLoading = false) }
+                    return@launch
+                }
+                val pageSizePerLib = if (targetLibs.size <= 3) 40 else 24
                 runCatchingCancellable {
-                    val combined = mutableListOf<MediaCard>()
-                    if (st.libraryFavoritesOnly && !st.libraryUnplayedOnly && st.libraryMinYear == null && st.libraryMaxYear == null && st.librarySelectedGenre == null) {
-                        st.homeData?.favoriteItems?.let { combined.addAll(it) }
+                    val fetchedBatch = mutableListOf<MediaCard>()
+                    if (reset && st.libraryFavoritesOnly && !st.libraryUnplayedOnly &&
+                        st.libraryMinYear == null && st.libraryMaxYear == null && st.librarySelectedGenre == null
+                    ) {
+                        st.homeData?.favoriteItems?.let { fetchedBatch.addAll(it) }
                     }
-                    targetLibs.take(8).forEach { lib ->
+                    val nextOffsets = LinkedHashMap(allLibsCursorOffsets)
+                    val nextTotals = LinkedHashMap(allLibsTotalCounts)
+                    val nextExhausted = HashSet(allLibsExhausted)
+                    activeLibsToFetch.forEach { lib ->
+                        val curOffset = nextOffsets[lib.id] ?: 0
                         val page = runCatchingCancellable {
                             repository.getLibraryItems(
                                 LibraryQuery(
                                     parentId = lib.id,
-                                    startIndex = 0,
-                                    limit = 40,
+                                    startIndex = curOffset,
+                                    limit = pageSizePerLib,
                                     sortBy = st.librarySort.sortBy,
                                     sortOrder = if (st.librarySortAscending) "Ascending" else "Descending",
                                     filters = filterList,
@@ -1252,16 +1285,45 @@ class MobileAppStateHolder(
                                 ),
                             )
                         }.getOrNull()
-                        if (page != null) combined.addAll(page.items)
+                        if (page != null) {
+                            fetchedBatch.addAll(page.items)
+                            val advanced = curOffset + page.items.size
+                            nextOffsets[lib.id] = advanced
+                            nextTotals[lib.id] = page.totalCount.coerceAtLeast(advanced)
+                            if (page.items.isEmpty() || advanced >= page.totalCount) {
+                                nextExhausted += lib.id
+                            }
+                        } else {
+                            nextExhausted += lib.id
+                        }
                     }
-                    combined.distinctBy { it.id }
-                }.onSuccess { merged ->
+                    Triple(fetchedBatch, Triple(nextOffsets, nextTotals, nextExhausted), targetLibs)
+                }.onSuccess { (batch, cursors, libs) ->
                     if (libraryGen.get() != gen) return@launch
+                    allLibsCursorOffsets = cursors.first
+                    allLibsTotalCounts = cursors.second
+                    allLibsExhausted = cursors.third
+                    val base = if (reset) emptyList() else st.libraryItems
+                    val merged = sortMergedLibraryItems(
+                        items = (base + batch).distinctBy { it.id },
+                        sort = st.librarySort,
+                        ascending = st.librarySortAscending,
+                    )
+                    val estimatedTotal = libs.sumOf { allLibsTotalCounts[it.id] ?: 0 }
+                        .coerceAtLeast(merged.size)
+                    val hasMore = libs.any { it.id !in allLibsExhausted }
+                    val effectiveTotal = if (hasMore) maxOf(estimatedTotal, merged.size + 1) else merged.size
+                    val genres = if (st.librarySelectedGenre == null) {
+                        extractAvailableGenres(merged, fallback = st.libraryAvailableGenres)
+                    } else {
+                        st.libraryAvailableGenres
+                    }
                     _uiState.update {
                         it.copy(
                             libraryLoading = false,
                             libraryItems = merged,
-                            libraryTotalCount = merged.size,
+                            libraryTotalCount = effectiveTotal,
+                            libraryAvailableGenres = genres,
                             libraryError = null,
                         )
                     }
@@ -1294,11 +1356,17 @@ class MobileAppStateHolder(
             }.onSuccess { paged ->
                 if (libraryGen.get() != gen) return@launch
                 val merged = if (reset) paged.items else (st.libraryItems + paged.items).distinctBy { it.id }
+                val genres = if (st.librarySelectedGenre == null) {
+                    extractAvailableGenres(merged, fallback = st.libraryAvailableGenres)
+                } else {
+                    st.libraryAvailableGenres
+                }
                 _uiState.update {
                     it.copy(
                         libraryLoading = false,
                         libraryItems = merged,
                         libraryTotalCount = paged.totalCount,
+                        libraryAvailableGenres = genres,
                         libraryError = null,
                     )
                 }
@@ -1450,6 +1518,7 @@ class MobileAppStateHolder(
                 it.copy(
                     detailLoading = true,
                     detailError = null,
+                    detailPrimaryEpisodeSources = emptyList(),
                     detailSeasons = emptyList(),
                     selectedSeasonId = null,
                     detailEpisodes = emptyList(),
@@ -1476,8 +1545,21 @@ class MobileAppStateHolder(
                 } else {
                     null
                 }
-                Triple(item, seasons, resolved)
-            }.onSuccess { (item, seasons, resolved) ->
+                // On-demand single-episode spec lookup for Series detail so users can inspect video/audio
+                // specs and switch multi-version sources BEFORE pressing Play (1 request, zero bulk scan).
+                val primaryEpSources = if (item.itemType.equals("Series", ignoreCase = true) &&
+                    item.mediaSources.isEmpty() &&
+                    resolved?.targetEpisode != null
+                ) {
+                    runCatchingCancellable {
+                        repository.getItemDetail(resolved.targetEpisode.id).mediaSources
+                    }.getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
+                Pair(Triple(item, seasons, resolved), primaryEpSources)
+            }.onSuccess { (triple, primaryEpSources) ->
+                val (item, seasons, resolved) = triple
                 if (detailGen.get() != gen) return@launch
                 val orderedSeasons = orderSeasonsForResume(seasons)
                 val initialSeasonId = resolved?.seasonId ?: orderedSeasons.firstOrNull()?.id
@@ -1486,6 +1568,7 @@ class MobileAppStateHolder(
                     it.copy(
                         detailLoading = false,
                         detail = item,
+                        detailPrimaryEpisodeSources = primaryEpSources,
                         detailSeasons = orderedSeasons,
                         selectedSeasonId = initialSeasonId,
                         detailEpisodes = initialEpisodes,
@@ -1635,17 +1718,17 @@ class MobileAppStateHolder(
                 ),
             )
             if (isSeries && priorEpisodes.isNotEmpty()) {
-                lastSeriesPlayedSnapshots = lastSeriesPlayedSnapshots + (
-                    snapshotKey to priorEpisodes.map { ep ->
-                        EpisodePlayedSnapshot(
-                            episodeId = ep.id,
-                            played = (ep.playedPercentage ?: 0.0) >= 95.0,
-                            resumePositionMs = ep.resumePositionMs,
-                            playedPercentage = ep.playedPercentage,
-                            durationMs = ep.durationMs,
-                        )
-                    }
-                )
+                val snaps = priorEpisodes.map { ep ->
+                    EpisodePlayedSnapshot(
+                        episodeId = ep.id,
+                        played = (ep.playedPercentage ?: 0.0) >= 95.0,
+                        resumePositionMs = ep.resumePositionMs,
+                        playedPercentage = ep.playedPercentage,
+                        durationMs = ep.durationMs,
+                    )
+                }
+                lastSeriesPlayedSnapshots = lastSeriesPlayedSnapshots + (snapshotKey to snaps)
+                prefsStore.saveSeriesWatchedRestoreSnapshots(profileId, serverId, det.id, encodeEpisodeSnapshots(snaps))
             }
             _uiState.update {
                 it.copy(
@@ -1664,7 +1747,10 @@ class MobileAppStateHolder(
         } else {
             val restored = prefsStore.takeWatchedRestoreSnapshot(profileId, serverId, det.id)
             seriesSnapshotsToRestore = lastSeriesPlayedSnapshots[snapshotKey]
+                ?: prefsStore.takeSeriesWatchedRestoreSnapshots(profileId, serverId, det.id)
+                    ?.let(::decodeEpisodeSnapshots)
             lastSeriesPlayedSnapshots = lastSeriesPlayedSnapshots - snapshotKey
+            prefsStore.takeSeriesWatchedRestoreSnapshots(profileId, serverId, det.id)
             val optimisticSnaps = seriesSnapshotsToRestore?.associateBy { it.episodeId }.orEmpty()
             _uiState.update {
                 it.copy(
@@ -1725,8 +1811,13 @@ class MobileAppStateHolder(
                         }
                     }
                     if (mergedById.isNotEmpty()) {
-                        lastSeriesPlayedSnapshots = lastSeriesPlayedSnapshots + (
-                            snapshotKey to mergedById.values.toList()
+                        val allSnaps = mergedById.values.toList()
+                        lastSeriesPlayedSnapshots = lastSeriesPlayedSnapshots + (snapshotKey to allSnaps)
+                        prefsStore.saveSeriesWatchedRestoreSnapshots(
+                            profileId = profileId,
+                            serverId = serverId,
+                            seriesId = det.id,
+                            snapshotsJson = encodeEpisodeSnapshots(allSnaps),
                         )
                     }
                 }
@@ -1738,10 +1829,14 @@ class MobileAppStateHolder(
                             if (snap.played) {
                                 runCatchingCancellable { repository.setItemPlayed(snap.episodeId, true) }
                             } else if (snap.resumePositionMs > 0L) {
+                                val resolvedSrcId = runCatchingCancellable {
+                                    val epDet = repository.getItemDetail(snap.episodeId)
+                                    epDet.preferredMediaSourceId ?: epDet.mediaSources.firstOrNull()?.id
+                                }.getOrNull() ?: snap.episodeId
                                 repository.recordOfflineCachedPlaybackProgress(
                                     serverId = serverId,
                                     itemId = snap.episodeId,
-                                    mediaSourceId = snap.episodeId,
+                                    mediaSourceId = resolvedSrcId,
                                     positionMs = snap.resumePositionMs,
                                     durationMs = snap.durationMs
                                         ?: priorEpisodes.firstOrNull { it.id == snap.episodeId }?.durationMs,
@@ -2005,19 +2100,23 @@ class MobileAppStateHolder(
             rawPosMs
         }
         offlineManager.updatePlaybackProgress(offlineRec.key, posMs)
-        return scope.launch {
-            runCatchingCancellable {
-                repository.recordOfflineCachedPlaybackProgress(
-                    serverId = offlineRec.serverId,
-                    itemId = offlineRec.episodeId ?: offlineRec.itemId,
-                    mediaSourceId = offlineRec.mediaSourceId.ifEmpty { "offline-local" },
-                    positionMs = posMs,
-                    durationMs = offlineRec.durationMs,
-                    isStopped = markStopped,
-                    clientSeq = repository.allocateClientPlaybackSeq(),
-                )
-                if (flushIfOnline && MobileNetworkHelper.isNetworkConnected(appContext)) {
-                    runCatchingCancellable { repository.flushOfflinePlaybackEvents() }
+        // Run on process-lived ioScope + NonCancellable so releaseSharedPlayerResources() cancelling
+        // holderScope NEVER aborts the UniFFI Stopped sync enqueue / online flush mid-flight.
+        return ioScope.launch {
+            withContext(NonCancellable) {
+                runCatchingCancellable {
+                    repository.recordOfflineCachedPlaybackProgress(
+                        serverId = offlineRec.serverId,
+                        itemId = offlineRec.episodeId ?: offlineRec.itemId,
+                        mediaSourceId = offlineRec.mediaSourceId.ifEmpty { "offline-local" },
+                        positionMs = posMs,
+                        durationMs = offlineRec.durationMs,
+                        isStopped = markStopped,
+                        clientSeq = repository.allocateClientPlaybackSeq(),
+                    )
+                    if (flushIfOnline && MobileNetworkHelper.isNetworkConnected(appContext)) {
+                        runCatchingCancellable { repository.flushOfflinePlaybackEvents() }
+                    }
                 }
             }
         }
@@ -2078,6 +2177,7 @@ class MobileAppStateHolder(
         startFromBeginning: Boolean = false,
         bypassCellularCap: Boolean = false,
         preferOfflineCache: Boolean = true,
+        overrideResumePositionMs: Long? = null,
     ) {
         // When a verified completed offline cache exists for this exact item/episode (and user did
         // not pick a different media source), automatically play locally with zero cellular/Wi-Fi usage.
@@ -2170,7 +2270,11 @@ class MobileAppStateHolder(
                     return@launch
                 }
                 MobilePlaybackServiceBridge.setKeepAliveForAudioTransition(false)
-                val startPos = if (startFromBeginning) 0L else plan.resumePositionMs
+                val startPos = when {
+                    startFromBeginning -> 0L
+                    overrideResumePositionMs != null -> overrideResumePositionMs.coerceAtLeast(0L)
+                    else -> plan.resumePositionMs
+                }
                 val localSubs = queryLocalSubtitlesForPlan(plan)
                 _uiState.update {
                     it.copy(
@@ -2358,6 +2462,7 @@ class MobileAppStateHolder(
                 playerLoading = false,
                 playerError = null,
                 playerErrorCanBypassCellularCap = false,
+                meteredPlaybackPauseNotice = false,
                 activePlan = enriched,
                 playingOfflineRecord = latestRecord,
                 episodeContext = initialEpCtx,
@@ -2488,10 +2593,11 @@ class MobileAppStateHolder(
                 val resumeMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
                 val wasPlaying = playerEngine.state.value.playWhenReady
                 val updatedPlan = attachIsolatedLocalSubtitles(plan).copy(
-                    rememberedSelection = RememberedTrackSelection(
-                        subtitleMode = "track",
-                        subtitleLabel = added.label,
+                    rememberedSelection = buildRememberedSelectionPreservingAudio(
+                        plan = plan,
                         subtitleExternalId = "local-${added.id}",
+                        subtitleLabel = added.label,
+                        subtitleLanguage = LocalSubtitleStore.inferSubtitleLanguage(added.label),
                     ),
                 )
                 val localSubs = queryLocalSubtitlesForPlan(updatedPlan)
@@ -2570,11 +2676,11 @@ class MobileAppStateHolder(
                     ?: enriched.externalSubtitles.lastOrNull()
                 if (newlyAdded != null) {
                     enriched.copy(
-                        rememberedSelection = RememberedTrackSelection(
-                            subtitleMode = "track",
+                        rememberedSelection = buildRememberedSelectionPreservingAudio(
+                            plan = plan,
+                            subtitleExternalId = newlyAdded.id,
                             subtitleLabel = newlyAdded.label,
                             subtitleLanguage = newlyAdded.language,
-                            subtitleExternalId = newlyAdded.id,
                         ),
                     )
                 } else {
@@ -2954,6 +3060,8 @@ class MobileAppStateHolder(
                 playingOfflineRecord = null,
                 playerLoading = false,
                 playerError = null,
+                playerErrorCanBypassCellularCap = false,
+                meteredPlaybackPauseNotice = false,
                 remoteSubtitleCandidates = emptyList(),
                 remoteSubtitleSearching = false,
                 audioOnlyMode = false,
@@ -3108,6 +3216,7 @@ class MobileAppStateHolder(
                         servers = servers,
                         activeServer = active,
                         capabilities = caps,
+                        meteredPlaybackPauseNotice = false,
                         homeData = null,
                         homeError = null,
                         selectedLibraryId = null,
@@ -3275,6 +3384,7 @@ class MobileAppStateHolder(
                         route = MobileRoute.Tab(MobileTopTab.HOME),
                         backStack = emptyList(),
                         parentalGate = null,
+                        meteredPlaybackPauseNotice = false,
                         profiles = outcome.profiles.map(::normalizeDisplayProfile),
                         activeProfile = displayProfile,
                         kidsModeActive = enableKids,
@@ -3682,11 +3792,134 @@ class MobileAppStateHolder(
         return normalized == "儿童模式" || normalized == "儿童空间" || normalized == "kids" || normalized == "kids mode"
     }
 
+    private fun buildRememberedSelectionPreservingAudio(
+        plan: PlaybackPlan,
+        subtitleExternalId: String,
+        subtitleLabel: String,
+        subtitleLanguage: String?,
+    ): RememberedTrackSelection {
+        val selectedAudio = playerEngine.tracks.value.audioTracks.firstOrNull { it.isSelected }
+        val prev = plan.rememberedSelection
+        return RememberedTrackSelection(
+            exactSourceMatch = true,
+            audioLanguage = selectedAudio?.language ?: prev?.audioLanguage,
+            audioLabel = selectedAudio?.label ?: prev?.audioLabel,
+            audioCodec = selectedAudio?.codec ?: prev?.audioCodec,
+            audioTrackIndex = selectedAudio?.streamIndex ?: prev?.audioTrackIndex,
+            subtitleMode = "track",
+            subtitleLanguage = subtitleLanguage,
+            subtitleLabel = subtitleLabel,
+            subtitleExternalId = subtitleExternalId,
+        )
+    }
+
+    private fun encodeEpisodeSnapshots(snaps: List<EpisodePlayedSnapshot>): String {
+        val arr = JSONArray()
+        snaps.forEach { s ->
+            val obj = JSONObject().apply {
+                put("id", s.episodeId)
+                put("played", s.played)
+                put("resumeMs", s.resumePositionMs)
+                if (s.playedPercentage != null) put("pct", s.playedPercentage)
+                if (s.durationMs != null) put("durMs", s.durationMs)
+            }
+            arr.put(obj)
+        }
+        return arr.toString()
+    }
+
+    private fun decodeEpisodeSnapshots(raw: String): List<EpisodePlayedSnapshot>? = runCatching {
+        val arr = JSONArray(raw)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                add(
+                    EpisodePlayedSnapshot(
+                        episodeId = obj.getString("id"),
+                        played = obj.optBoolean("played", false),
+                        resumePositionMs = obj.optLong("resumeMs", 0L).coerceAtLeast(0L),
+                        playedPercentage = if (obj.has("pct")) obj.optDouble("pct") else null,
+                        durationMs = if (obj.has("durMs")) obj.optLong("durMs") else null,
+                    ),
+                )
+            }
+        }
+    }.getOrNull()
+
+    fun switchOfflineToOnlinePlayback() {
+        val route = _uiState.value.route as? MobileRoute.Player ?: return
+        val resumeMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
+        if (!MobileNetworkHelper.isNetworkConnected(appContext)) {
+            showToast("当前无网络连接，暂无法切换在线播放", isError = true)
+            return
+        }
+        playItem(
+            itemId = route.itemId,
+            mediaSourceId = null,
+            startFromBeginning = false,
+            bypassCellularCap = false,
+            preferOfflineCache = false,
+            overrideResumePositionMs = resumeMs,
+        )
+        showToast("正在切换在线版本，保持当前进度续播…")
+    }
+
     companion object {
         const val ALL_LIBRARIES_SENTINEL = "__all_libraries__"
         private const val KIDS_PROFILE_NAME = "儿童模式"
         private const val GITHUB_DIRECT_RELEASE_URL =
             "https://api.github.com/repos/Luis-suarez/frama/releases/latest"
+
+        /**
+         * Global merge-sort for cross-library (`ALL_LIBRARIES_SENTINEL`) views so ratings, years,
+         * and titles sort accurately across Movies + Series + Anime + Documentaries rather than
+         * concatenating per-library buckets verbatim.
+         */
+        internal fun sortMergedLibraryItems(
+            items: List<MediaCard>,
+            sort: LibrarySortOption,
+            ascending: Boolean,
+        ): List<MediaCard> {
+            val sorted = when (sort) {
+                LibrarySortOption.RATING -> items.sortedWith(
+                    compareBy<MediaCard> { it.rating == null }
+                        .thenBy { if (ascending) (it.rating ?: Float.MAX_VALUE) else -(it.rating ?: -1f) }
+                        .thenBy { it.title.lowercase() },
+                )
+                LibrarySortOption.YEAR -> items.sortedWith(
+                    compareBy<MediaCard> { it.year == null }
+                        .thenBy { if (ascending) (it.year ?: Int.MAX_VALUE) else -(it.year ?: Int.MIN_VALUE) }
+                        .thenBy { it.title.lowercase() },
+                )
+                LibrarySortOption.TITLE -> if (ascending) {
+                    items.sortedBy { it.title.lowercase() }
+                } else {
+                    items.sortedByDescending { it.title.lowercase() }
+                }
+                LibrarySortOption.DATE_ADDED -> items
+            }
+            return sorted
+        }
+
+        internal fun extractAvailableGenres(
+            items: List<MediaCard>,
+            fallback: List<String> = emptyList(),
+        ): List<String> {
+            val counts = LinkedHashMap<String, Int>()
+            items.forEach { card ->
+                card.genres.forEach { raw ->
+                    val g = raw.trim()
+                    if (g.isNotEmpty()) {
+                        counts[g] = (counts[g] ?: 0) + 1
+                    }
+                }
+            }
+            if (counts.isEmpty()) return fallback
+            return counts.entries
+                .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
+                .map { it.key }
+                .take(12)
+        }
 
         /**
          * Sort seasons so regular numbered seasons (`seasonNumber > 0`, non-Specials) come first

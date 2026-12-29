@@ -63,16 +63,12 @@ class AndroidNetworkMonitor(
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            val caps = connectivityManager?.getNetworkCapabilities(network)
-            val isUnmetered = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true
-            val wasMetered = lastObservedMetered.getAndSet(!isUnmetered)
-            val hadOutage = hadLostNetwork.getAndSet(false)
-            if (isUnmetered && (hadOutage || wasMetered)) {
-                notifyUnmeteredIfDebounced()
-            } else if (!isUnmetered && !wasMetered) {
-                notifyMeteredEnteredIfDebounced()
+            // Android SDK contract: never synchronously poll getNetworkCapabilities(network) inside
+            // onAvailable() as capabilities may be null/transient during Wi-Fi roam or VPN handoff.
+            // Defer metered/unmetered & INTERNET decisions exclusively to onCapabilitiesChanged().
+            if (hadLostNetwork.get()) {
+                notifyRecoveredIfDebounced(force = false)
             }
-            notifyRecoveredIfDebounced(force = hadOutage || (isUnmetered && wasMetered))
         }
 
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {

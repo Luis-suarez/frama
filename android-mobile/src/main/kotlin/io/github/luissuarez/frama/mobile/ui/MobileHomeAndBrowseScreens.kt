@@ -60,10 +60,14 @@ import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
@@ -428,25 +432,6 @@ fun MobileHomeScreen(
                             0.0f to MobileTokens.Bg,
                             0.68f to Color(0xEB070709),
                             1.0f to Color.Transparent,
-                        ),
-                    ),
-            )
-        }
-
-        // Tablet bottom Taskbar collision guard: opaque obsidian below the Taskbar top edge so
-        // scrolling shelf titles gently fade out BEFORE touching OS Taskbar icons (zero harsh white seam).
-        if (isTablet && navBottom > 0.dp) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(navBottom + 28.dp)
-                    .background(
-                        Brush.verticalGradient(
-                            0.0f to Color.Transparent,
-                            0.24f to Color(0xCC070709),
-                            0.36f to MobileTokens.Bg,
-                            1.0f to MobileTokens.Bg,
                         ),
                     ),
             )
@@ -965,10 +950,28 @@ fun MobileLibraryScreen(
             }
         }
 
-        // Filter & Sort row with subtle right-edge scroll hint fade
+        // Filter & Sort row with smooth alpha edge feathering (eliminates harsh half-clipped chips)
         Spacer(Modifier.height(6.dp))
         val filterScrollState = rememberScrollState()
-        Box(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(IntrinsicSize.Min)
+                .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                .drawWithContent {
+                    drawContent()
+                    if (filterScrollState.canScrollForward) {
+                        drawRect(
+                            brush = Brush.horizontalGradient(
+                                0.0f to Color.Black,
+                                0.88f to Color.Black,
+                                1.0f to Color.Transparent,
+                            ),
+                            blendMode = BlendMode.DstIn,
+                        )
+                    }
+                },
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1042,21 +1045,6 @@ fun MobileLibraryScreen(
                         onClick = { onSelectGenre(if (selectedGenre) null else genre) },
                     )
                 }
-            }
-            if (filterScrollState.canScrollForward) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .width(36.dp)
-                        .fillMaxHeight()
-                        .background(
-                            Brush.horizontalGradient(
-                                0.0f to Color.Transparent,
-                                0.58f to MobileTokens.Bg.copy(alpha = 0.78f),
-                                1.0f to MobileTokens.Bg,
-                            ),
-                        ),
-                )
             }
         }
 
@@ -1158,17 +1146,17 @@ private fun FilterChipButton(
 ) {
     val bg = when {
         selected && accentGold -> Color(0x26F5C542)
-        selected -> Color(0x26FFFFFF)
+        selected -> Color(0xFFF4F4F8)
         else -> MobileTokens.Surface
     }
     val border = when {
         selected && accentGold -> Color(0x73F5C542)
-        selected -> Color(0x55FFFFFF)
+        selected -> Color(0xFFF4F4F8)
         else -> MobileTokens.HairlineSubtle
     }
     val textColor = when {
         selected && accentGold -> MobileTokens.AccentGold
-        selected -> MobileTokens.TextPrimary
+        selected -> Color(0xFF08080A)
         else -> MobileTokens.TextSecondary
     }
     Box(
