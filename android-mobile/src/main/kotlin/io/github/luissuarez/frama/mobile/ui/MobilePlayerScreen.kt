@@ -69,8 +69,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -239,11 +243,15 @@ fun MobilePlayerScreen(
         }
     }
 
-    // Dynamic subtitle vertical lift when bottom controls are visible (both portrait 16:9 & full cinema).
-    // Portrait idle stays at 0.0f so native libass top signs & bottom bilingual captions render 1:1 with zero top clipping.
-    LaunchedEffect(controlsVisible, activeSideSheet, isFullCinemaStage) {
+    // Dynamic subtitle vertical lift when controls are visible:
+    // - Idle (controls hidden): 0.0f so native libass top signs & bottom bilingual captions render 1:1 with zero top clipping.
+    // - Tablet full-screen controls: 0.08f (16:10 letterboxing already separates bars from video).
+    // - Phone landscape controls: 0.28f so top signs clear title bar and bottom captions float cleanly above SeekBar.
+    // - Phone portrait 16:9 controls: 0.36f so top signs clear back button and bottom captions clear control bar.
+    LaunchedEffect(controlsVisible, activeSideSheet, isFullCinemaStage, isTablet) {
         val lift = when {
-            controlsVisible && activeSideSheet == null && isFullCinemaStage -> 0.24f
+            controlsVisible && activeSideSheet == null && isFullCinemaStage && isTablet -> 0.08f
+            controlsVisible && activeSideSheet == null && isFullCinemaStage -> 0.28f
             controlsVisible && activeSideSheet == null && !isFullCinemaStage -> 0.36f
             else -> 0.0f
         }
@@ -1133,7 +1141,21 @@ fun MobilePlayerScreen(
                                 Box(
                                     modifier = Modifier
                                         .weight(1f, fill = false)
-                                        .height(IntrinsicSize.Min),
+                                        .height(IntrinsicSize.Min)
+                                        .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                                        .drawWithContent {
+                                            drawContent()
+                                            if (dockToolsScroll.canScrollForward) {
+                                                drawRect(
+                                                    brush = Brush.horizontalGradient(
+                                                        0.0f to Color.Black,
+                                                        0.88f to Color.Black,
+                                                        1.0f to Color.Transparent,
+                                                    ),
+                                                    blendMode = BlendMode.DstIn,
+                                                )
+                                            }
+                                        },
                                 ) {
                                     Row(
                                         modifier = Modifier.horizontalScroll(dockToolsScroll),
@@ -1195,20 +1217,6 @@ fun MobilePlayerScreen(
                                             label = null,
                                             contentDesc = "播放与解码信息",
                                             onClick = { stateHolder.openSheet(MobileSheet.PLAYER_DIAGNOSTICS) },
-                                        )
-                                    }
-                                    if (dockToolsScroll.canScrollForward) {
-                                        Box(
-                                            modifier = Modifier
-                                                .align(Alignment.CenterEnd)
-                                                .width(18.dp)
-                                                .fillMaxHeight()
-                                                .background(
-                                                    Brush.horizontalGradient(
-                                                        0.0f to Color.Transparent,
-                                                        1.0f to Color(0xAA000000),
-                                                    ),
-                                                ),
                                         )
                                     }
                                 }

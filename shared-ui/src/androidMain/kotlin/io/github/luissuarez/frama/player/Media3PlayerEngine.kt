@@ -1189,9 +1189,16 @@ class Media3PlayerEngine(
             container.scaleX = scale
             container.scaleY = scale
         } else if (liftFraction > 0.05f) {
-            val scale = (1f - liftFraction * 0.52f).coerceIn(0.76f, 0.96f)
+            // Frame the full ASS canvas cleanly inside the unobstructed middle cinema window
+            // between the top title/badge bar and bottom SeekBar dock:
+            // - Tablet full-screen (0.08f): gentle ~0.91x keeping signs well inside 16:10 letterboxing.
+            // - Phone landscape controls (0.28f): ~0.68x around 0.44H so top ASS signs sit cleanly
+            //   below the top title bar (~0.165H) and bottom captions float strictly above SeekBar (~0.765H).
+            // - Phone portrait 16:9 controls (0.36f): ~0.60x around 0.35H with zero top clipping.
+            val scale = (1f - liftFraction * 1.15f).coerceIn(0.60f, 0.96f)
+            val pivotRatioY = if (liftFraction >= 0.32f) 0.35f else 0.44f
             container.pivotX = videoW * 0.5f
-            container.pivotY = 0f
+            container.pivotY = videoH * pivotRatioY
             container.scaleX = scale
             container.scaleY = scale
         } else {
