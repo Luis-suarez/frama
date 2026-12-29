@@ -681,6 +681,7 @@ class MobileEndToEndInstrumentedTest {
                 System.identityHashCode(composeRule.activity),
             )
             // Verify bottom navigation bar retains safe bottom gesture inset after hot 1.3x font scale (B-P1-2)
+            composeRule.runOnUiThread { holder.dismissToast() }
             composeRule.waitForIdle()
             val navHomeBounds = composeRule.onNodeWithTag("nav_tab_home").getUnclippedBoundsInRoot()
             val rootHeightDp = composeRule.activity.window.decorView.height / composeRule.density.density

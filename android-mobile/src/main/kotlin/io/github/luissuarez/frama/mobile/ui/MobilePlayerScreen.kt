@@ -240,7 +240,7 @@ fun MobilePlayerScreen(
     LaunchedEffect(controlsVisible, activeSideSheet, isFullCinemaStage) {
         val lift = when {
             controlsVisible && activeSideSheet == null && isFullCinemaStage -> 0.24f
-            controlsVisible && activeSideSheet == null && !isFullCinemaStage -> 0.36f
+            controlsVisible && activeSideSheet == null && !isFullCinemaStage -> 0.46f
             else -> 0.05f
         }
         stateHolder.playerEngine.setSubtitleOverlayLift(lift)
