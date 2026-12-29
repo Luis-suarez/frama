@@ -104,20 +104,50 @@ fun TvQrScannerView(
                     color = Color(0xFFA8A8B8),
                     fontSize = 12.5.sp,
                 )
-                Button(
-                    onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
-                    modifier = Modifier.defaultMinSize(minHeight = 48.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Color.White,
-                        contentColor = Color(0xFF08080A),
-                    ),
+                androidx.compose.foundation.layout.Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "开启相机扫码",
-                        color = Color(0xFF08080A),
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                    Button(
+                        onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color.White,
+                            contentColor = Color(0xFF08080A),
+                        ),
+                    ) {
+                        Text(
+                            text = "开启相机扫码",
+                            color = Color(0xFF08080A),
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    if (cameraError != null) {
+                        Button(
+                            onClick = {
+                                runCatching {
+                                    val intent = android.content.Intent(
+                                        android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        android.net.Uri.fromParts("package", context.packageName, null),
+                                    ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    context.startActivity(intent)
+                                }
+                            },
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0x1CFFFFFF),
+                                contentColor = Color(0xFFF4F4F8),
+                            ),
+                        ) {
+                            Text(
+                                text = "前往设置",
+                                color = Color(0xFFF4F4F8),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
                 }
             }
         } else {
@@ -168,6 +198,7 @@ fun TvQrScannerView(
                                     setHints(
                                         mapOf(
                                             DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+                                            DecodeHintType.TRY_HARDER to true,
                                         ),
                                     )
                                 }

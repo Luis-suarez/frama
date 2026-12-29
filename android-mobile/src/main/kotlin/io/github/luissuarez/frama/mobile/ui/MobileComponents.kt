@@ -460,7 +460,7 @@ fun MobilePrimaryCtaButton(
                     Modifier
                 },
             )
-            .clickable(enabled = enabled, onClick = onClick)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = 20.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
@@ -491,6 +491,7 @@ fun MobileTonalButton(
     enabled: Boolean = true,
     horizontalPadding: Dp = 14.dp,
     iconSpacing: Dp = 6.dp,
+    role: Role? = Role.Button,
     modifier: Modifier = Modifier,
 ) {
     val bg = if (enabled) (activeBg ?: Color(0x1CFFFFFF)) else Color(0x0DF4F4F8)
@@ -503,7 +504,7 @@ fun MobileTonalButton(
             .clip(RoundedCornerShape(999.dp))
             .background(bg)
             .border(1.dp, border, RoundedCornerShape(999.dp))
-            .clickable(enabled = enabled, onClick = onClick)
+            .clickable(enabled = enabled, role = role, onClick = onClick)
             .padding(horizontal = horizontalPadding, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
@@ -541,7 +542,7 @@ fun MobileCircleIconButton(
             .clip(CircleShape)
             .background(containerColor)
             .border(1.dp, borderColor, CircleShape)
-            .clickable(onClick = onClick)
+            .clickable(role = Role.Button, onClick = onClick)
             .semantics { this.contentDescription = contentDescription },
         contentAlignment = Alignment.Center,
     ) {

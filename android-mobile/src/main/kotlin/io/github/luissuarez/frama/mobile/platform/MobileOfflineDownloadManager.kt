@@ -93,9 +93,8 @@ class MobileOfflineDownloadManager(
         if (!canonical.startsWith(baseDirCanonicalPrefix)) return false
         val target = File(canonical)
         if (target.isDirectory) return false
-        val name = target.name.lowercase(Locale.ROOT)
-        if (name.endsWith(".json") || name.endsWith(".tmp")) return false
-        return true
+        val ext = target.extension.lowercase(Locale.ROOT)
+        return ext in setOf("media", "part", "ass", "ssa", "srt", "vtt")
     }
 
     private fun notifyActiveDownloads() {
@@ -275,6 +274,7 @@ class MobileOfflineDownloadManager(
             .map { it.key }
         activeKeys.forEach { key ->
             val cur = _records.value[key] ?: return@forEach
+            activeAttemptIds.remove(key)
             val partLen = File("${cur.localFilePath}.part").takeIf { it.isFile }?.length() ?: 0L
             val nextBytes = maxOf(cur.downloadedBytes, partLen).let { b ->
                 cur.totalBytes?.takeIf { it > 0L }?.let { total -> b.coerceAtMost(total) } ?: b
@@ -352,6 +352,7 @@ class MobileOfflineDownloadManager(
             lastPositionMs = maxOf(existing.lastPositionMs, safeInitialResume),
             seasonNumber = seasonNumber ?: existing.seasonNumber,
             episodeNumber = episodeNumber ?: existing.episodeNumber,
+            videoBadge = preferredSourceBadge?.takeIf { it.isNotBlank() } ?: existing.videoBadge,
             pausedByWifiPolicy = false,
             errorMessage = null,
         ) ?: OfflineDownloadRecord(
@@ -370,6 +371,7 @@ class MobileOfflineDownloadManager(
             lastPositionMs = safeInitialResume,
             seasonNumber = seasonNumber,
             episodeNumber = episodeNumber,
+            videoBadge = preferredSourceBadge?.takeIf { it.isNotBlank() },
             status = OfflineDownloadStatus.QUEUED,
             createdAtMs = System.currentTimeMillis(),
         )
@@ -527,6 +529,7 @@ class MobileOfflineDownloadManager(
                                         introStartMs = plan.introStartMs ?: cur.introStartMs,
                                         introEndMs = plan.introEndMs ?: cur.introEndMs,
                                         outroStartMs = plan.outroStartMs ?: cur.outroStartMs,
+                                        videoBadge = plan.videoBadge?.takeIf { it.isNotBlank() } ?: cur.videoBadge,
                                         downloadedBytes = baseOffset,
                                         totalBytes = totalBytes,
                                         pausedByWifiPolicy = false,
@@ -655,6 +658,7 @@ class MobileOfflineDownloadManager(
                             introStartMs = plan.introStartMs ?: cur.introStartMs,
                             introEndMs = plan.introEndMs ?: cur.introEndMs,
                             outroStartMs = plan.outroStartMs ?: cur.outroStartMs,
+                            videoBadge = plan.videoBadge?.takeIf { it.isNotBlank() } ?: cur.videoBadge,
                             status = OfflineDownloadStatus.COMPLETED,
                             pausedByWifiPolicy = false,
                             errorMessage = null,
@@ -839,7 +843,7 @@ class MobileOfflineDownloadManager(
             mediaSourceId = record.mediaSourceId.ifEmpty { "offline-local" },
             resumePositionMs = safeResumeMs.coerceAtLeast(0L),
             durationMs = record.durationMs,
-            videoBadge = "本地离线",
+            videoBadge = record.videoBadge?.takeIf { it.isNotBlank() } ?: "本地离线",
             externalSubtitles = externalSubs,
             introStartMs = record.introStartMs,
             introEndMs = record.introEndMs,
@@ -1083,6 +1087,7 @@ class MobileOfflineDownloadManager(
                         rec.introEndMs?.let { put("introEndMs", it) }
                         rec.outroStartMs?.let { put("outroStartMs", it) }
                         rec.outroEndMs?.let { put("outroEndMs", it) }
+                        rec.videoBadge?.let { put("videoBadge", it) }
                         put("status", rec.status.name)
                         put("pausedByWifiPolicy", rec.pausedByWifiPolicy)
                         rec.errorMessage?.let { put("errorMessage", it) }
@@ -1187,6 +1192,7 @@ class MobileOfflineDownloadManager(
                             introEndMs = if (obj.has("introEndMs")) obj.optLong("introEndMs") else null,
                             outroStartMs = if (obj.has("outroStartMs")) obj.optLong("outroStartMs") else null,
                             outroEndMs = if (obj.has("outroEndMs")) obj.optLong("outroEndMs") else null,
+                            videoBadge = obj.optString("videoBadge").takeIf { it.isNotBlank() },
                             status = restoredStatus,
                             pausedByWifiPolicy = obj.optBoolean("pausedByWifiPolicy", false),
                             errorMessage = obj.optString("errorMessage").takeIf { it.isNotBlank() },

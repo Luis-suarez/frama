@@ -588,6 +588,20 @@ class MobileEndToEndInstrumentedTest {
         Thread.sleep(700L)
         captureStage("phone_09_player_landscape_tracks_card", settleMs = 700L)
 
+        // Verify Audio-Only listening centered "恢复画面" CTA sits ABOVE the full-screen gesture
+        // layer and responds to real Compose click (never swallowed by tap/drag detectors).
+        composeRule.runOnUiThread {
+            holder.closeSheet()
+            holder.toggleAudioOnlyMode()
+        }
+        waitUntil(5_000L) {
+            holder.uiState.value.audioOnlyMode &&
+                composeRule.onAllNodesWithTag("btn_audio_only_restore_video").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("btn_audio_only_restore_video").performClick()
+        waitUntil(5_000L) { !holder.uiState.value.audioOnlyMode }
+        composeRule.runOnUiThread { holder.dismissToast() }
+
         // Verify Screen Lock guard suppresses accidental HUD opening, then unlock cleanly
         composeRule.runOnUiThread {
             holder.closeSheet()

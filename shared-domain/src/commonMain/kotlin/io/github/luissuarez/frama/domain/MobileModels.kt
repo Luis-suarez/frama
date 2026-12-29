@@ -124,6 +124,7 @@ data class OfflineDownloadRecord(
     val introEndMs: Long? = null,
     val outroStartMs: Long? = null,
     val outroEndMs: Long? = null,
+    val videoBadge: String? = null,
     val status: OfflineDownloadStatus = OfflineDownloadStatus.QUEUED,
     val pausedByWifiPolicy: Boolean = false,
     val errorMessage: String? = null,
@@ -359,6 +360,9 @@ private fun parseStrictIpv6Bytes(raw: String): ByteArray? {
 }
 
 private val CLIPBOARD_URL_REGEX = Regex("https?://[^\\s\"'<>\\u4e00-\\u9fff]+", RegexOption.IGNORE_CASE)
+private val CLIPBOARD_BARE_HOST_PORT_REGEX = Regex(
+    "(?:^|[\\s,;，；(（])((?:\\[[0-9a-fA-F:]+\\]|(?:\\d{1,3}\\.){3}\\d{1,3}|[a-zA-Z0-9-]+(?:\\.[a-zA-Z0-9-]+)+):\\d{2,5}(?:/[^\\s\"'<>\\u4e00-\\u9fff]*)?)",
+)
 private val CLIPBOARD_USER_REGEX = Regex(
     "(?:账号|账户|用户名|user(?:name)?)\\s*[:=：]\\s*([^\\s,，;；\\n]{1,48})",
     RegexOption.IGNORE_CASE,
@@ -368,15 +372,41 @@ private val CLIPBOARD_PASS_REGEX = Regex(
     RegexOption.IGNORE_CASE,
 )
 
+private fun trimClipboardUrlTrailingPunctuation(raw: String): String {
+    var s = raw
+    while (s.isNotEmpty()) {
+        val last = s.last()
+        val shouldTrim = when (last) {
+            ',', ';', '.', '，', '。' -> true
+            ')' -> s.count { it == ')' } > s.count { it == '(' }
+            ']' -> s.count { it == ']' } > s.count { it == '[' }
+            else -> false
+        }
+        if (!shouldTrim) break
+        s = s.dropLast(1)
+    }
+    return s
+}
+
 /**
  * Smart clipboard parser for native Add-Server sheet: extracts media server URL, guesses protocol
- * (Emby / Jellyfin / Plex / fnOS), and extracts optional username/password. When the clipboard URL
- * embeds credentials (`http://user:pass@host:port`), userinfo is cleanly stripped from `serverUrl`
+ * (Emby / Jellyfin / Plex / fnOS), and extracts optional username/password. Supports explicit
+ * `http(s)://` URLs (including portless IPv6 literals like `https://[2001:db8::10]`) as well as
+ * bare `host:port` / `IPv4:port` / `[IPv6]:port` addresses. When the clipboard URL embeds
+ * credentials (`http://user:pass@host:port`), userinfo is cleanly stripped from `serverUrl`
  * and moved into `username` / `password` so credentials never leak into URL fields or logs.
  */
 fun parseClipboardServerText(raw: String?): ParsedClipboardServer? {
     val text = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-    val rawUrl = CLIPBOARD_URL_REGEX.find(text)?.value?.trimEnd(',', ';', '.', ')', ']', '，', '。')
+    val rawUrl = CLIPBOARD_URL_REGEX.find(text)?.value?.let(::trimClipboardUrlTrailingPunctuation)
+        ?: CLIPBOARD_BARE_HOST_PORT_REGEX.find(text)?.groupValues?.getOrNull(1)
+            ?.let(::trimClipboardUrlTrailingPunctuation)
+            ?.let { bare ->
+                val authority = bare.substringBefore('/')
+                val port = authority.substringAfterLast(':').toIntOrNull()
+                val inferredScheme = if (port == 443 || port == 8920 || port == 5667) "https" else "http"
+                "$inferredScheme://$bare"
+            }
         ?: return null
     val schemeEnd = rawUrl.indexOf("://")
     if (schemeEnd <= 0) return null

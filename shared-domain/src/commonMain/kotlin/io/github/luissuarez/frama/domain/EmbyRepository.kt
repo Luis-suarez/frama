@@ -222,10 +222,8 @@ interface EmbyRepository {
      * Atomically switch out of read-only Kids borrow mode to `targetProfileId` and clear the lock
      * only after the profile switch commits.
      */
-    suspend fun exitKidsReadonlyBorrow(targetProfileId: String): UserProfile {
-        setKidsReadonlyBorrowMode(false)
-        return switchProfile(targetProfileId)
-    }
+    suspend fun exitKidsReadonlyBorrow(targetProfileId: String): UserProfile =
+        throw FramaError.InvalidInput("当前环境不支持儿童只读借用")
 
     /**
      * Read-only fetch of library views for a specific profile's active server WITHOUT mutating

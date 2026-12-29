@@ -143,14 +143,27 @@ class MobilePreferencesStore(context: Context) {
             .apply()
     }
 
+    fun peekSeriesWatchedRestoreSnapshots(
+        profileId: String,
+        serverId: String,
+        seriesId: String,
+    ): String? = prefs.getString(seriesWatchedRestoreKey(profileId, serverId, seriesId), null)
+
+    fun clearSeriesWatchedRestoreSnapshots(
+        profileId: String,
+        serverId: String,
+        seriesId: String,
+    ) {
+        prefs.edit().remove(seriesWatchedRestoreKey(profileId, serverId, seriesId)).apply()
+    }
+
     fun takeSeriesWatchedRestoreSnapshots(
         profileId: String,
         serverId: String,
         seriesId: String,
     ): String? {
-        val key = seriesWatchedRestoreKey(profileId, serverId, seriesId)
-        val raw = prefs.getString(key, null) ?: return null
-        prefs.edit().remove(key).apply()
+        val raw = peekSeriesWatchedRestoreSnapshots(profileId, serverId, seriesId) ?: return null
+        clearSeriesWatchedRestoreSnapshots(profileId, serverId, seriesId)
         return raw
     }
 
@@ -196,14 +209,12 @@ class MobilePreferencesStore(context: Context) {
             .apply()
     }
 
-    fun takeWatchedRestoreSnapshot(
+    fun peekWatchedRestoreSnapshot(
         profileId: String,
         serverId: String,
         itemId: String,
     ): WatchedRestoreSnapshot? {
-        val key = watchedRestoreKey(profileId, serverId, itemId)
-        val raw = prefs.getString(key, null) ?: return null
-        prefs.edit().remove(key).apply()
+        val raw = prefs.getString(watchedRestoreKey(profileId, serverId, itemId), null) ?: return null
         return runCatching {
             val obj = JSONObject(raw)
             WatchedRestoreSnapshot(
@@ -212,6 +223,24 @@ class MobilePreferencesStore(context: Context) {
                 previousPlayedPercentage = if (obj.has("pct")) obj.optDouble("pct") else null,
             )
         }.getOrNull()
+    }
+
+    fun clearWatchedRestoreSnapshot(
+        profileId: String,
+        serverId: String,
+        itemId: String,
+    ) {
+        prefs.edit().remove(watchedRestoreKey(profileId, serverId, itemId)).apply()
+    }
+
+    fun takeWatchedRestoreSnapshot(
+        profileId: String,
+        serverId: String,
+        itemId: String,
+    ): WatchedRestoreSnapshot? {
+        val snap = peekWatchedRestoreSnapshot(profileId, serverId, itemId) ?: return null
+        clearWatchedRestoreSnapshot(profileId, serverId, itemId)
+        return snap
     }
 
     fun saveOfflineTrackSelection(

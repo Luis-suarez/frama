@@ -296,6 +296,7 @@ class MobileMainActivity : ComponentActivity() {
 
                 // Keep screen awake ONLY while actively playing video; release on pause, exit, or audio-only.
                 // Also lock current orientation while screenLock is active so lying on side never flips out of landscape.
+                val currentOrientation = androidx.compose.ui.platform.LocalConfiguration.current.orientation
                 LaunchedEffect(
                     uiState.route,
                     uiState.screenLocked,
@@ -305,6 +306,8 @@ class MobileMainActivity : ComponentActivity() {
                     uiState.audioOnlyMode,
                     uiState.mobileSettings.autoPipOnBackground,
                     uiState.isInPipMode,
+                    currentOrientation,
+                    windowSizeClass,
                 ) {
                     val keepOn = uiState.route is MobileRoute.Player &&
                         !uiState.audioOnlyMode &&

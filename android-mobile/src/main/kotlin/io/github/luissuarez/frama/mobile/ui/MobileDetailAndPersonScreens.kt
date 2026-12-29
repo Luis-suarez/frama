@@ -474,7 +474,7 @@ fun MobileDetailScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(266.dp)
+                            .height(220.dp)
                             .background(MobileTokens.Surface),
                     ) {
                         val heroArt = detail.backdropUrl ?: detail.posterUrl

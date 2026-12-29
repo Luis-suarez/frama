@@ -460,7 +460,8 @@ fun MobilePlayerScreen(
                 modifier = Modifier.fillMaxSize(),
             )
 
-            // Audio-only listening backdrop stage (strictly suppressed when fatal error overlay is shown)
+            // Audio-only listening backdrop curtain (kept below gesture layer so tapping empty space
+            // still toggles playback controls; interactive restore card is placed ABOVE gesture layer).
             if (uiState.audioOnlyMode && !uiState.isInPipMode && errText == null) {
                 Box(
                     modifier = Modifier
@@ -470,44 +471,7 @@ fun MobilePlayerScreen(
                                 listOf(Color(0xEB222234), Color(0xFA07070A)),
                             ),
                         ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .padding(horizontal = 20.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(Color(0xDC111118))
-                            .border(1.dp, MobileTokens.Hairline, RoundedCornerShape(18.dp))
-                            .padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(CircleShape)
-                                .background(Color(0x26F5C542)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            MobileVectorIcon(MobileIcon.HEADPHONES, MobileTokens.AccentGold, size = 22.dp)
-                        }
-                        Column(modifier = Modifier.weight(1f, fill = false)) {
-                            Text("后台仅音频听剧 · 已暂停画面渲染省电", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.AccentGold)
-                            Text(
-                                text = plan?.title ?: "正在播放",
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = MobileTokens.TextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        MobilePrimaryCtaButton(
-                            text = "恢复画面",
-                            onClick = stateHolder::toggleAudioOnlyMode,
-                        )
-                    }
-                }
+                )
             }
 
             // Gesture surface: respects real WindowInsets.systemGestures + mutually exclusive
@@ -734,6 +698,49 @@ fun MobilePlayerScreen(
                             )
                         },
                 )
+            }
+
+            // Audio-only interactive restore card placed ABOVE gesture surface so tapping
+            // "恢复画面" is NEVER intercepted by full-screen tap/drag detectors, while tapping
+            // empty space around the card still toggles top/bottom controls normally.
+            if (uiState.audioOnlyMode && !uiState.isInPipMode && errText == null && activeSideSheet == null) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 20.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xDC111118))
+                        .border(1.dp, MobileTokens.Hairline, RoundedCornerShape(18.dp))
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x26F5C542)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        MobileVectorIcon(MobileIcon.HEADPHONES, MobileTokens.AccentGold, size = 22.dp)
+                    }
+                    Column(modifier = Modifier.weight(1f, fill = false)) {
+                        Text("后台仅音频听剧 · 已暂停画面渲染省电", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.AccentGold)
+                        Text(
+                            text = plan?.title ?: "正在播放",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MobileTokens.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    MobilePrimaryCtaButton(
+                        text = "恢复画面",
+                        onClick = stateHolder::toggleAudioOnlyMode,
+                        modifier = Modifier.testTag("btn_audio_only_restore_video"),
+                    )
+                }
             }
 
             // Horizontal swipe seek preview HUD (`目标时间 / 总时长 · ±XXs`)
@@ -1155,10 +1162,11 @@ fun MobilePlayerScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
+                        val portraitPlaying = playerState.playWhenReady && playerState.transport != TransportState.ENDED
                         PlayerDockButton(
-                            icon = if (playerState.playWhenReady) MobileIcon.PAUSE else MobileIcon.PLAY,
+                            icon = if (portraitPlaying) MobileIcon.PAUSE else MobileIcon.PLAY,
                             label = null,
-                            contentDesc = if (playerState.playWhenReady) "暂停" else "播放",
+                            contentDesc = if (portraitPlaying) "暂停" else "播放",
                             onClick = {
                                 stateHolder.toggleOrResumeActivePlayback()
                                 bumpControls()
@@ -1216,10 +1224,11 @@ fun MobilePlayerScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            val landscapePlaying = playerState.playWhenReady && playerState.transport != TransportState.ENDED
                             PlayerDockButton(
-                                icon = if (playerState.playWhenReady) MobileIcon.PAUSE else MobileIcon.PLAY,
+                                icon = if (landscapePlaying) MobileIcon.PAUSE else MobileIcon.PLAY,
                                 label = null,
-                                contentDesc = if (playerState.playWhenReady) "暂停" else "播放",
+                                contentDesc = if (landscapePlaying) "暂停" else "播放",
                                 onClick = {
                                     stateHolder.toggleOrResumeActivePlayback()
                                     bumpControls()
@@ -1765,7 +1774,7 @@ private fun PlayerSkipCueLeaf(
                     bottom = if (controlsVisible) bottomChromeInset + 102.dp else maxOf(verticalLetterboxDp, navBottom) + 18.dp,
                 )
                 .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
-                .clickable {
+                .clickable(role = Role.Button) {
                     if (skipCue.kind == io.github.luissuarez.frama.domain.SkipCueKind.INTRO) {
                         stateHolder.triggerIntroSkip(skipCue.targetPositionMs, isAutomatic = false)
                     } else {
@@ -2563,7 +2572,7 @@ private fun PortraitHeaderSkipPillLeaf(
     Box(
         modifier = Modifier
             .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
-            .clickable {
+            .clickable(role = Role.Button) {
                 if (skipCue.kind == io.github.luissuarez.frama.domain.SkipCueKind.INTRO) {
                     stateHolder.triggerIntroSkip(skipCue.targetPositionMs, isAutomatic = false)
                 } else {
@@ -2905,9 +2914,17 @@ private fun PlayerSideFloatingCard(
                                 Text("等待音轨信息…", fontSize = 12.sp, color = MobileTokens.TextMuted)
                             } else {
                                 tracks.audioTracks.forEach { t ->
+                                    val cleanTitle = localizeTrackDisplayLabel(t.label)
+                                    val subtitleLine = formatDeduplicatedTrackSubtitle(
+                                        title = cleanTitle,
+                                        codec = t.codec,
+                                        language = t.language,
+                                        isAssSubtitle = false,
+                                        fallbackLabel = "音频轨道",
+                                    )
                                     SideOptionTile(
-                                        title = t.label,
-                                        subtitle = listOfNotNull(t.language, t.codec).joinToString(" · "),
+                                        title = cleanTitle,
+                                        subtitle = subtitleLine,
                                         selected = t.isSelected,
                                         onClick = {
                                             stateHolder.playerEngine.selectAudioTrack(t.id)
@@ -2965,27 +2982,13 @@ private fun PlayerSideFloatingCard(
                             )
                             tracks.subtitleTracks.forEach { t ->
                                 val cleanTitle = localizeTrackDisplayLabel(t.label)
-                                val lowerTitle = cleanTitle.lowercase(Locale.ROOT)
-                                val codecSub = (if (t.isAssSubtitle) "ASS 特效字幕" else t.codec)
-                                    ?.takeUnless { meta ->
-                                        val low = meta.lowercase(Locale.ROOT)
-                                        (t.isAssSubtitle && ("ass" in lowerTitle || "特效字幕" in lowerTitle)) ||
-                                            low in lowerTitle
-                                    }
-                                val langSub = t.language?.trim()?.takeIf { it.isNotEmpty() && !it.equals("und", ignoreCase = true) }
-                                    ?.takeUnless { lang ->
-                                        val low = lang.lowercase(Locale.ROOT)
-                                        low in lowerTitle ||
-                                            (low in setOf("zh", "zho", "chi") && ("中" in lowerTitle || "简" in lowerTitle || "繁" in lowerTitle || "双语" in lowerTitle)) ||
-                                            (low in setOf("en", "eng") && ("英" in lowerTitle || "english" in lowerTitle)) ||
-                                            (low in setOf("ja", "jpn") && ("日" in lowerTitle || "japanese" in lowerTitle))
-                                    }
-                                val subtitleLine = listOfNotNull(
-                                    codecSub,
-                                    langSub,
-                                ).joinToString(" · ").ifBlank {
-                                    if (t.isAssSubtitle) "原样特效渲染" else "标准文本字幕"
-                                }
+                                val subtitleLine = formatDeduplicatedTrackSubtitle(
+                                    title = cleanTitle,
+                                    codec = t.codec,
+                                    language = t.language,
+                                    isAssSubtitle = t.isAssSubtitle,
+                                    fallbackLabel = if (t.isAssSubtitle) "原样特效渲染" else "标准文本字幕",
+                                )
                                 SideOptionTile(
                                     title = cleanTitle,
                                     subtitle = subtitleLine,
@@ -4039,4 +4042,35 @@ internal fun formatFriendlyPlaybackError(
         }
     }
     return mapped
+}
+
+internal fun formatDeduplicatedTrackSubtitle(
+    title: String,
+    codec: String?,
+    language: String?,
+    isAssSubtitle: Boolean,
+    fallbackLabel: String,
+): String {
+    val lowerTitle = title.lowercase(Locale.ROOT)
+    val codecSub = (if (isAssSubtitle) "ASS 特效字幕" else codec)
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?.takeUnless { meta ->
+            val low = meta.lowercase(Locale.ROOT)
+            (isAssSubtitle && ("ass" in lowerTitle || "特效字幕" in lowerTitle)) ||
+                low in lowerTitle
+        }
+    val langSub = language?.trim()
+        ?.takeIf { it.isNotEmpty() && !it.equals("und", ignoreCase = true) }
+        ?.takeUnless { lang ->
+            val low = lang.lowercase(Locale.ROOT)
+            low in lowerTitle ||
+                (low in setOf("zh", "zho", "chi") &&
+                    ("中" in lowerTitle || "简" in lowerTitle || "繁" in lowerTitle || "国语" in lowerTitle || "粤语" in lowerTitle || "双语" in lowerTitle)) ||
+                (low in setOf("en", "eng") && ("英" in lowerTitle || "english" in lowerTitle)) ||
+                (low in setOf("ja", "jpn") && ("日" in lowerTitle || "japanese" in lowerTitle))
+        }
+    return listOfNotNull(codecSub, langSub)
+        .joinToString(" · ")
+        .ifBlank { fallbackLabel }
 }

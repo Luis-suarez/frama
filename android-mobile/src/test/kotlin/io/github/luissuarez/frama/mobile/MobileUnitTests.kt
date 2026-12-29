@@ -834,6 +834,80 @@ class MobileUnitTests {
         assertNotNull(parsed)
         assertEquals("https://[240e:390:1234::1]:8920", parsed!!.serverUrl)
         assertEquals("Emby · 240e:390:1234::1", parsed.displayNameHint)
+
+        // Portless IPv6 literal MUST preserve closing `]` (never stripped as trailing punctuation)
+        val portlessV6 = io.github.luissuarez.frama.domain.parseClipboardServerText(
+            "https://[2001:db8::10]",
+        )
+        assertNotNull(portlessV6)
+        assertEquals("https://[2001:db8::10]", portlessV6!!.serverUrl)
+        assertEquals("Emby · 2001:db8::10", portlessV6.displayNameHint)
+
+        // Outer bracket wrapper around IPv6 URL strips ONLY unmatched outer `]`
+        val wrappedV6 = io.github.luissuarez.frama.domain.parseClipboardServerText(
+            "[http://[fd00::1]]",
+        )
+        assertNotNull(wrappedV6)
+        assertEquals("http://[fd00::1]", wrappedV6!!.serverUrl)
+
+        // Bare host:port / IPv4:port / [IPv6]:port without scheme
+        val bareLan = io.github.luissuarez.frama.domain.parseClipboardServerText("192.168.1.10:8096")
+        assertNotNull(bareLan)
+        assertEquals("http://192.168.1.10:8096", bareLan!!.serverUrl)
+
+        val bareTls = io.github.luissuarez.frama.domain.parseClipboardServerText("nas.home.example:8920")
+        assertNotNull(bareTls)
+        assertEquals("https://nas.home.example:8920", bareTls!!.serverUrl)
+
+        val bareV6 = io.github.luissuarez.frama.domain.parseClipboardServerText("[fd00::1]:8096")
+        assertNotNull(bareV6)
+        assertEquals("http://[fd00::1]:8096", bareV6!!.serverUrl)
+    }
+
+    @Test
+    fun matchesImportedServerHintRejectsCrossServerAndProtocolMismatch() {
+        val hintEmby = io.github.luissuarez.frama.domain.ImportedServerHint(
+            name = "客厅 Emby",
+            serverKind = ServerKind.EMBY,
+            baseUrl = "https://cinema.home.example:8920",
+            username = "alice",
+            endpointUrls = listOf("http://nas.home.example:8096"),
+        )
+        // Same server on backup endpoint matches
+        assertTrue(
+            MobileAppStateHolder.matchesImportedServerHint(
+                hint = hintEmby,
+                request = io.github.luissuarez.frama.domain.ServerLoginRequest(
+                    serverKind = ServerKind.EMBY,
+                    serverUrl = "http://nas.home.example:8096/",
+                    username = "alice",
+                    password = "pw",
+                ),
+            ),
+        )
+        // Switched to different server or protocol MUST be rejected
+        assertFalse(
+            MobileAppStateHolder.matchesImportedServerHint(
+                hint = hintEmby,
+                request = io.github.luissuarez.frama.domain.ServerLoginRequest(
+                    serverKind = ServerKind.JELLYFIN,
+                    serverUrl = "https://cinema.home.example:8920",
+                    username = "alice",
+                    password = "pw",
+                ),
+            ),
+        )
+        assertFalse(
+            MobileAppStateHolder.matchesImportedServerHint(
+                hint = hintEmby,
+                request = io.github.luissuarez.frama.domain.ServerLoginRequest(
+                    serverKind = ServerKind.EMBY,
+                    serverUrl = "https://other.home.example:8920",
+                    username = "bob",
+                    password = "pw",
+                ),
+            ),
+        )
     }
 
     @Test

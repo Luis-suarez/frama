@@ -1433,6 +1433,12 @@ private fun AddServerSheetContent(
                     }
                     val parsed = parseClipboardServerText(clip)
                     if (parsed != null) {
+                        if (activeImportDraft != null &&
+                            (parsed.serverKind != activeImportDraft?.serverKind ||
+                                !parsed.serverUrl.trimEnd('/').equals(activeImportDraft?.baseUrl?.trimEnd('/'), ignoreCase = true))
+                        ) {
+                            activeImportDraft = null
+                        }
                         selectedKind = parsed.serverKind
                         serverUrl = parsed.serverUrl
                         parsed.username?.let { username = it }
@@ -1508,6 +1514,12 @@ private fun AddServerSheetContent(
                         .background(MobileTokens.SurfaceElevated)
                         .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(12.dp))
                         .clickable {
+                            if (activeImportDraft != null &&
+                                (lan.serverKind != activeImportDraft?.serverKind ||
+                                    !lan.url.trimEnd('/').equals(activeImportDraft?.baseUrl?.trimEnd('/'), ignoreCase = true))
+                            ) {
+                                activeImportDraft = null
+                            }
                             selectedKind = lan.serverKind
                             serverUrl = lan.url
                             if (displayName.isBlank()) displayName = lan.name
@@ -1547,8 +1559,17 @@ private fun AddServerSheetContent(
     Text("选择媒体协议", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextSecondary)
     ProtocolKindSelector(
         selectedKind = selectedKind,
-        onSelect = {
-            selectedKind = it
+        onSelect = { nextKind ->
+            if (selectedKind == ServerKind.PLEX && nextKind != ServerKind.PLEX) {
+                stateHolder.stopPollingPlexOAuth()
+                plexPinCode = null
+                plexDiscoveredToken = null
+                plexDiscoveredServers = emptyList()
+            }
+            if (activeImportDraft != null && activeImportDraft?.serverKind != nextKind) {
+                activeImportDraft = null
+            }
+            selectedKind = nextKind
             feedback = null
         },
     )
@@ -2248,6 +2269,7 @@ private fun PushToTvSheetLayout(
                                                 username = srv.username
                                                 displayName = srv.name
                                                 password = ""
+                                                allowEmptyPassword = false
                                             }
                                             .semantics {
                                                 role = Role.RadioButton

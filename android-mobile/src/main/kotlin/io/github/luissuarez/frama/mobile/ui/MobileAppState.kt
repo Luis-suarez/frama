@@ -507,7 +507,7 @@ class MobileAppStateHolder(
                     activeProfile = kidsProfile
                     servers = repository.listServers()
                     kidsBorrowing = false
-                } else if (kidsActive && servers.isEmpty() && allowedKidsLibs.isNotEmpty()) {
+                } else if (kidsActive && servers.isEmpty() && allowedKidsLibs.isNotEmpty() && !kidsAuthServerId.isNullOrBlank()) {
                     // Atomically lock Kids read-only borrow, switch profile, and activate ONLY the
                     // authorized server inside Rust Core (zero write race window, zero self-lock).
                     val personal = profiles.firstOrNull { !isKidsProfile(it) }
@@ -515,7 +515,7 @@ class MobileAppStateHolder(
                         val borrowed = runCatchingCancellable {
                             repository.enterKidsReadonlyBorrow(
                                 personalProfileId = personal.id,
-                                authorizedServerId = kidsAuthServerId!!,
+                                authorizedServerId = kidsAuthServerId,
                                 fallbackKidsProfileId = activeProfile.id,
                             )
                         }.getOrNull()
@@ -524,15 +524,21 @@ class MobileAppStateHolder(
                             kidsBorrowing = true
                         } else {
                             // Authorized personal server no longer exists or failed: Rust already rolled back.
-                            if (!kidsAuthServerId.isNullOrBlank()) {
-                                prefsStore.updateSettings {
-                                    it.copy(kidsAllowedLibraryIds = emptySet(), kidsAuthorizedServerId = null)
-                                }
-                                prefsStore.clearParentLibrariesSnapshot()
+                            prefsStore.updateSettings {
+                                it.copy(kidsAllowedLibraryIds = emptySet(), kidsAuthorizedServerId = null)
                             }
+                            prefsStore.clearParentLibrariesSnapshot()
                             kidsBorrowing = false
                         }
                     }
+                } else if (kidsActive && servers.isEmpty() && allowedKidsLibs.isNotEmpty()) {
+                    // Purge orphaned library IDs when `kidsAuthorizedServerId` is missing so cold
+                    // starts never loop on a broken borrow binding.
+                    prefsStore.updateSettings {
+                        it.copy(kidsAllowedLibraryIds = emptySet(), kidsAuthorizedServerId = null)
+                    }
+                    prefsStore.clearParentLibrariesSnapshot()
+                    kidsBorrowing = false
                 } else if (kidsActive && !isKidsProfile(activeProfile) && canBorrowAuthorizedServer(servers)) {
                     val kidsProfile = profiles.firstOrNull(::isKidsProfile)
                         ?: repository.createProfile(KIDS_PROFILE_NAME)
@@ -554,7 +560,10 @@ class MobileAppStateHolder(
                         kidsBorrowing = false
                     }
                 }
-                repository.setKidsReadonlyBorrowMode(kidsBorrowing)
+                if (profileGen.get() != gen) return@launch
+                // Each branch above already maintained Rust Core's atomic borrow lock via
+                // `enterKidsReadonlyBorrow` / `exitKidsReadonlyBorrow`; never blindly overwrite it
+                // before `profileGen` verification.
                 val activeServer = servers.firstOrNull { it.isActive } ?: servers.firstOrNull()
                 val caps = activeServer?.let { repository.getBackendCapabilities(it.serverKind) }
                     ?: BackendCapabilities()
@@ -2016,22 +2025,22 @@ class MobileAppStateHolder(
         val selectedSeasonId = _uiState.value.selectedSeasonId
         var seriesSnapshotsToRestore: List<EpisodePlayedSnapshot>? = null
         var capturedOfflineSeriesResumeByEp: Map<String, Long> = emptyMap()
+        val isEpDet = !isSeries && det.itemType.equals("Episode", ignoreCase = true) && !det.seriesId.isNullOrBlank()
+        val capturedDetailOfflinePrevMs: Long = if (!isSeries) {
+            offlineManager.findRecord(
+                profileId = profileId,
+                serverId = serverId,
+                itemId = if (isEpDet) det.seriesId!! else det.id,
+                episodeId = if (isEpDet) det.id else null,
+            )?.lastPositionMs?.coerceAtLeast(0L) ?: 0L
+        } else {
+            0L
+        }
 
         if (nextPlayed) {
-            val isEpDet = det.itemType.equals("Episode", ignoreCase = true) && !det.seriesId.isNullOrBlank()
-            val detailOfflineRec = if (!isSeries) {
-                offlineManager.findRecord(
-                    profileId = profileId,
-                    serverId = serverId,
-                    itemId = if (isEpDet) det.seriesId!! else det.id,
-                    episodeId = if (isEpDet) det.id else null,
-                )
-            } else {
-                null
-            }
             val effectivePrevResumeMs = maxOf(
                 det.resumePositionMs.coerceAtLeast(0L),
-                detailOfflineRec?.lastPositionMs?.coerceAtLeast(0L) ?: 0L,
+                capturedDetailOfflinePrevMs,
             )
             prefsStore.saveWatchedRestoreSnapshot(
                 profileId = profileId,
@@ -2062,7 +2071,7 @@ class MobileAppStateHolder(
                     prefsStore.saveSeriesWatchedRestoreSnapshots(profileId, serverId, det.id, encodeEpisodeSnapshots(snaps))
                 }
                 // Zero out local offline bookmarks across the whole series so replaying a watched
-                // cached episode starts cleanly from 00:00 (and Undo restores exact prior timestamps).
+                // cached episode starts cleanly from 00:00 (and Undo / failure rollback restores exact timestamps).
                 offlineSeriesRecs.forEach { rec ->
                     offlineManager.resetPlaybackProgressForUnplayed(
                         profileId = profileId,
@@ -2096,16 +2105,16 @@ class MobileAppStateHolder(
                 )
             }
         } else {
-            val restored = prefsStore.takeWatchedRestoreSnapshot(profileId, serverId, det.id)
+            // Read-only peek BEFORE network call so weak-network failures NEVER destroy restore snapshots!
+            val restored = prefsStore.peekWatchedRestoreSnapshot(profileId, serverId, det.id)
             seriesSnapshotsToRestore = lastSeriesPlayedSnapshots[snapshotKey]
-                ?: prefsStore.takeSeriesWatchedRestoreSnapshots(profileId, serverId, det.id)
+                ?: prefsStore.peekSeriesWatchedRestoreSnapshots(profileId, serverId, det.id)
                     ?.let(::decodeEpisodeSnapshots)
-            lastSeriesPlayedSnapshots = lastSeriesPlayedSnapshots - snapshotKey
-            prefsStore.takeSeriesWatchedRestoreSnapshots(profileId, serverId, det.id)
             val optimisticSnaps = seriesSnapshotsToRestore?.associateBy { it.episodeId }.orEmpty()
-            // Sync local offline cached progress with explicit unplayed/undo transitions across ALL
-            // seasons (not just the currently displayed season) so multi-season Undo restores every bookmark.
             if (isSeries) {
+                capturedOfflineSeriesResumeByEp = offlineManager.recordsForProfile(profileId)
+                    .filter { it.serverId == serverId && it.itemId == det.id && !it.episodeId.isNullOrBlank() }
+                    .associate { it.episodeId!! to it.lastPositionMs }
                 val restoreIds = buildSet {
                     priorEpisodes.forEach { add(it.id) }
                     optimisticSnaps.keys.forEach { add(it) }
@@ -2121,7 +2130,6 @@ class MobileAppStateHolder(
                     )
                 }
             } else {
-                val isEpDet = det.itemType.equals("Episode", ignoreCase = true) && !det.seriesId.isNullOrBlank()
                 offlineManager.resetPlaybackProgressForUnplayed(
                     profileId = profileId,
                     serverId = serverId,
@@ -2196,6 +2204,22 @@ class MobileAppStateHolder(
                             )
                         }
                     }
+                    // Backstop any cached episode belonging to a season whose network fetch timed out
+                    // so its cleared local bookmark is STILL preserved in the undo snapshot.
+                    capturedOfflineSeriesResumeByEp.forEach { (epId, offlinePos) ->
+                        if (offlinePos > 0L) {
+                            mergedById.putIfAbsent(
+                                epId,
+                                EpisodePlayedSnapshot(
+                                    episodeId = epId,
+                                    played = false,
+                                    resumePositionMs = offlinePos,
+                                    playedPercentage = null,
+                                    durationMs = null,
+                                ),
+                            )
+                        }
+                    }
                     if (mergedById.isNotEmpty()) {
                         val allSnaps = mergedById.values.toList()
                         lastSeriesPlayedSnapshots = lastSeriesPlayedSnapshots + (snapshotKey to allSnaps)
@@ -2253,6 +2277,12 @@ class MobileAppStateHolder(
                     }
                 }
             }.onSuccess {
+                if (!nextPlayed) {
+                    // Consume restore snapshots ONLY after the server confirmed unplayed!
+                    prefsStore.clearWatchedRestoreSnapshot(profileId, serverId, det.id)
+                    prefsStore.clearSeriesWatchedRestoreSnapshots(profileId, serverId, det.id)
+                    lastSeriesPlayedSnapshots = lastSeriesPlayedSnapshots - snapshotKey
+                }
                 if (profileGen.get() != startProfileGen) return@launch
                 val restoredPos = _uiState.value.detail?.resumePositionMs ?: 0L
                 val restoredEpResume = seriesSnapshotsToRestore?.firstOrNull { it.resumePositionMs > 0L }?.resumePositionMs ?: 0L
@@ -2312,6 +2342,27 @@ class MobileAppStateHolder(
                     showToast(msg)
                 }
             }.onFailure { err ->
+                // Roll back optimistic local offline bookmark mutations so weak-network failures
+                // NEVER zero out or corrupt on-disk cached playback positions.
+                if (isSeries) {
+                    capturedOfflineSeriesResumeByEp.forEach { (epId, prevPos) ->
+                        offlineManager.resetPlaybackProgressForUnplayed(
+                            profileId = profileId,
+                            serverId = serverId,
+                            itemId = det.id,
+                            episodeId = epId,
+                            targetPositionMs = prevPos,
+                        )
+                    }
+                } else {
+                    offlineManager.resetPlaybackProgressForUnplayed(
+                        profileId = profileId,
+                        serverId = serverId,
+                        itemId = if (isEpDet) det.seriesId!! else det.id,
+                        episodeId = if (isEpDet) det.id else null,
+                        targetPositionMs = capturedDetailOfflinePrevMs,
+                    )
+                }
                 if (profileGen.get() == startProfileGen && detailGen.get() == startDetailGen) {
                     _uiState.update { it.copy(detail = det, detailEpisodes = priorEpisodes) }
                     showToast(err.message ?: "更新观看状态失败", isError = true)
@@ -3520,6 +3571,15 @@ class MobileAppStateHolder(
      */
     fun toggleOrResumeActivePlayback() {
         val pState = playerEngine.state.value
+        if (pState.transport == TransportState.ENDED) {
+            // One-tap replay from 00:00 when naturally ended in video mode.
+            lastHandledEndedSessionId = null
+            playerEngine.seekTo(0L)
+            playerEngine.play()
+            sessionController.reportSeeked(0L, isPaused = false)
+            checkpointOfflineInteraction(0L)
+            return
+        }
         if (pState.playWhenReady && pState.transport != TransportState.IDLE) {
             playerEngine.pause()
             sessionController.reportPaused(true)
@@ -3655,6 +3715,12 @@ class MobileAppStateHolder(
                 }
                 playItem(onlineNext.id, startFromBeginning = true)
                 showToast("正在连播下一集：${onlineNext.title}")
+                return
+            }
+            // No next episode available for offline playback (standalone movie / season finale / offline):
+            // tear down background audio session so FGS does not stay resident overnight.
+            if (st.audioOnlyMode) {
+                exitPlayer()
             }
             return
         }
@@ -3665,6 +3731,14 @@ class MobileAppStateHolder(
             }
             playItem(nextEp.id)
             showToast("正在连播下一集：${nextEp.title}")
+            return
+        }
+        // Natural end of standalone movie or final episode with no next episode:
+        // always finalize online STOPPED and release background audio service if active.
+        if (st.audioOnlyMode) {
+            exitPlayer()
+        } else {
+            sessionController.finishSession(releaseEngine = false)
         }
     }
 
@@ -3925,11 +3999,20 @@ class MobileAppStateHolder(
             _uiState.update { it.copy(kidsBorrowingPersonalServer = false, activeProfile = kidsProf) }
         }
         val profile = repository.addAndLoginServer(sanitized)
-        // Persist any secondary route URLs carried by an encrypted config migration hint.
-        val extraRoutes = extractSecondaryImportEndpointUrls(
-            primaryUrl = profile.baseUrl,
-            candidateUrls = extraEndpointUrls,
-        )
+        // Verify that `matchedImportHint` genuinely matches the logged-in server BEFORE attaching
+        // secondary routes or removing it from the persistent migration queue (prevents cross-server
+        // route pollution if the user switched protocols or picked a different Plex/LAN server).
+        val verifiedMatchedHint = matchedImportHint?.takeIf { hint ->
+            matchesImportedServerHint(hint = hint, request = sanitized, connectedServer = profile)
+        }
+        val extraRoutes = if (verifiedMatchedHint != null || matchedImportHint == null) {
+            extractSecondaryImportEndpointUrls(
+                primaryUrl = profile.baseUrl,
+                candidateUrls = extraEndpointUrls,
+            )
+        } else {
+            emptyList()
+        }
         extraRoutes.forEachIndexed { idx, routeUrl ->
             runCatchingCancellable {
                 repository.addServerEndpoint(
@@ -3943,7 +4026,7 @@ class MobileAppStateHolder(
         val remainingPending = removeLoggedInImportHint(
             pending = prevPending,
             loggedInRequest = sanitized,
-            matchedHint = matchedImportHint,
+            matchedHint = verifiedMatchedHint,
         )
         refreshServersAndReload(profile)
         if (remainingPending.size != prevPending.size) {
@@ -3951,14 +4034,14 @@ class MobileAppStateHolder(
             _uiState.update {
                 it.copy(
                     importedPendingServers = remainingPending,
-                    activeSheet = if (remainingPending.isNotEmpty() && matchedImportHint != null) {
+                    activeSheet = if (remainingPending.isNotEmpty() && verifiedMatchedHint != null) {
                         MobileSheet.CONFIG_TRANSFER
                     } else {
                         it.activeSheet
                     },
                 )
             }
-            if (remainingPending.isNotEmpty() && matchedImportHint != null) {
+            if (remainingPending.isNotEmpty() && verifiedMatchedHint != null) {
                 showToast("已连接 ${profile.name}，还可继续登录其余 ${remainingPending.size} 台导入服务器")
             }
         }
@@ -4152,6 +4235,10 @@ class MobileAppStateHolder(
             showToast("儿童只读模式下已锁定服务器修改", isError = true)
             return
         }
+        val wasActiveServer = _uiState.value.activeServer?.id == serverId
+        if (wasActiveServer && _uiState.value.route is MobileRoute.Player) {
+            exitPlayer()
+        }
         offlineManager.pauseDownloadsForServer(serverId)
         sessionCellularBypassServerIds.remove(serverId)
         serverSwitchGen.incrementAndGet()
@@ -4180,10 +4267,11 @@ class MobileAppStateHolder(
                 homeGen.incrementAndGet()
                 libraryGen.incrementAndGet()
                 detailGen.incrementAndGet()
+                val shouldResetRoute = remaining.isEmpty() || wasActiveServer
                 _uiState.update {
                     it.copy(
-                        route = if (remaining.isEmpty()) MobileRoute.Tab(MobileTopTab.HOME) else it.route,
-                        backStack = if (remaining.isEmpty()) emptyList() else it.backStack,
+                        route = if (shouldResetRoute) MobileRoute.Tab(MobileTopTab.HOME) else it.route,
+                        backStack = if (shouldResetRoute) emptyList() else it.backStack,
                         servers = remaining,
                         activeServer = nextActive,
                         capabilities = caps,
@@ -5107,6 +5195,34 @@ class MobileAppStateHolder(
          * (tunnels, timeouts, DNS/5xx errors) so network outages keep automatic recovery active
          * and never mislead the user with an "Original Quality" bypass button.
          */
+        internal fun matchesImportedServerHint(
+            hint: ImportedServerHint,
+            request: ServerLoginRequest,
+            connectedServer: ServerProfile? = null,
+        ): Boolean {
+            if (hint.serverKind != request.serverKind) return false
+            val hintUrls = (listOf(hint.baseUrl) + hint.endpointUrls)
+                .map { it.trim().trimEnd('/').lowercase() }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            val reqUrl = request.serverUrl.trim().trimEnd('/').lowercase()
+            val connUrl = connectedServer?.baseUrl?.trim()?.trimEnd('/')?.lowercase().orEmpty()
+            if (reqUrl in hintUrls || (connUrl.isNotEmpty() && connUrl in hintUrls)) {
+                return true
+            }
+            if (hint.serverKind == ServerKind.PLEX) {
+                val hintName = hint.name.trim()
+                val reqName = request.displayName?.trim().orEmpty()
+                val connName = connectedServer?.name?.trim().orEmpty()
+                if (hintName.isNotEmpty() &&
+                    (hintName.equals(reqName, ignoreCase = true) || hintName.equals(connName, ignoreCase = true))
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+
         internal fun isCellularBitrateCapError(err: Throwable, isOnline: Boolean): Boolean {
             if (!isOnline) return false
             if (err is FramaError.UnsupportedMedia) return true

@@ -140,8 +140,9 @@ fun Media3VideoViewport(
             }
         }
         val insetsListener = android.view.View.OnApplyWindowInsetsListener { view, insets ->
-            viewportHost.refreshSubtitleBounds()
-            view.onApplyWindowInsets(insets)
+            val applied = view.onApplyWindowInsets(insets)
+            view.post { viewportHost.refreshSubtitleBounds() }
+            applied
         }
         holder.aspectFrame.addOnLayoutChangeListener(layoutListener)
         holder.root.setOnApplyWindowInsetsListener(insetsListener)
