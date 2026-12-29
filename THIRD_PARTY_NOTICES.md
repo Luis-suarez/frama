@@ -1,10 +1,10 @@
 # Third-Party Licenses & Notices
 
-## License Boundary: Source Code vs. Prebuilt Android TV APKs
+## License Boundary: Source Code vs. Prebuilt Android TV & Android Mobile APKs
 
 - **Frama Source Code** in this repository is licensed under the **Mozilla Public License 2.0 (`MPL-2.0`)** — see [LICENSE](LICENSE).
-- **Prebuilt Android TV APKs** published via GitHub Releases combine Frama's MPL-2.0 source code with `org.jellyfin.media3:media3-ffmpeg-decoder` (distributed under **GNU GPL v3.0**) and `ass-media` / `libass-android` (whose native `libass.so` statically bundles **FriBidi 1.0.16** under **GNU LGPL v2.1**).
-- Accordingly, under **MPL-2.0 Section 3.3 (Distribution of a Larger Work)**, the combined prebuilt Android TV APK binaries are distributed under **GPL-3.0** (while Frama's own source files remain available under **MPL-2.0**). Pinned upstream source repositories and rebuild/relink instructions are documented below.
+- **Prebuilt Android TV & Android Mobile APKs** published via GitHub Releases combine Frama's MPL-2.0 source code with `org.jellyfin.media3:media3-ffmpeg-decoder` (distributed under **GNU GPL v3.0**) and `ass-media` / `libass-android` (whose native `libass.so` statically bundles **FriBidi 1.0.16** under **GNU LGPL v2.1**).
+- Accordingly, under **MPL-2.0 Section 3.3 (Distribution of a Larger Work)**, the combined prebuilt Android TV and Android Mobile APK binaries are distributed under **GPL-3.0** (while Frama's own source files remain available under **MPL-2.0**). Pinned upstream source repositories and rebuild/relink instructions are documented below.
 
 ---
 
@@ -18,13 +18,17 @@
 | **Java Native Access (JNA)** (`net.java.dev.jna:jna`) | `5.18.1` | **Apache-2.0** (dual-licensed `Apache-2.0 OR LGPL-2.1-or-later`; Frama elects Apache-2.0) | https://github.com/java-native-access/jna/tree/5.18.1 |
 | **JetBrains Compose Multiplatform** | `1.8.0` | Apache-2.0 | https://github.com/JetBrains/compose-multiplatform |
 | **Kotlin & kotlinx.coroutines** | `2.1.20` / `1.10.1` | Apache-2.0 | https://github.com/JetBrains/kotlin |
-| **AndroidX Core KTX / Activity Compose** | `1.15.0` / `1.10.1` | Apache-2.0 | https://android.googlesource.com/platform/frameworks/support |
+| **AndroidX Core KTX / Activity Compose / Lifecycle** | `1.15.0` / `1.10.1` / `2.8.7` | Apache-2.0 | https://android.googlesource.com/platform/frameworks/support |
+| **AndroidX Compose Material 3 & WindowSizeClass** (`material3`, `material3-window-size-class`) | `1.3.2` | Apache-2.0 | https://android.googlesource.com/platform/frameworks/support |
+| **AndroidX Browser (Chrome Custom Tabs)** (`androidx.browser:browser`) | `1.8.0` | Apache-2.0 | https://android.googlesource.com/platform/frameworks/support (Android mobile Plex OAuth) |
+| **AndroidX CameraX** (`camera-core`, `camera-camera2`, `camera-lifecycle`, `camera-view`) | `1.4.2` | Apache-2.0 | https://android.googlesource.com/platform/frameworks/support (Android mobile TV QR pairing scanner) |
+| **ZXing Core** (`com.google.zxing:core`) | `3.5.3` | Apache-2.0 | https://github.com/zxing/zxing (Pure-Java QR decoder for TV pairing scanner, zero proprietary Play Services) |
 | **Coil 3** (`coil-compose`, `coil-network-okhttp`) | `3.2.0` | Apache-2.0 | https://github.com/coil-kt/coil |
 | **OkHttp** | `4.12.0` | Apache-2.0 | https://github.com/square/okhttp |
 
 ### Rebuilding & Relinking Copyleft Native Components
 
-To modify and relink `media3-ffmpeg-decoder` (`libffmpegJNI.so`) or `libass-android` / `FriBidi` (`libass.so`) into Frama's Android TV APK:
+To modify and relink `media3-ffmpeg-decoder` (`libffmpegJNI.so`) or `libass-android` / `FriBidi` (`libass.so`) into Frama's Android TV or Android Mobile APK:
 
 1. **Clone the pinned upstream repository with all recursive submodules**:
    ```bash
@@ -38,10 +42,10 @@ To modify and relink `media3-ffmpeg-decoder` (`libffmpegJNI.so`) or `libass-andr
    - Note that `io.github.peerless2012:ass-media:0.5.1` contains Java/Kotlin wrapper classes only (`0` `.so` files) and depends transitively on `io.github.peerless2012:ass-kt:0.5.1` (which ships all `libass.so` / `libasskt.so` native binaries) plus `androidx.media3:media3-effect`.
    - Build and publish the modified `media3-ffmpeg-decoder` or `ass-kt` (and `ass-media`) AARs via `./gradlew publishToMavenLocal`, then prepend `mavenLocal()` to `dependencyResolutionManagement.repositories` in [settings.gradle.kts](settings.gradle.kts) so Gradle resolves your rebuilt artifact with full transitive metadata intact.
    - If you prefer direct local AAR files instead of `mavenLocal()`, exclude the upstream `io.github.peerless2012:ass-kt` module from `libs.ass.media` in [shared-ui/build.gradle.kts](shared-ui/build.gradle.kts) and add `files("/path/to/ass-kt-custom.aar")` while keeping `libs.ass.media` (and its `media3-effect` dependency) intact.
-3. **Rebuild the Frama APK from source** (see [CONTRIBUTING.md](CONTRIBUTING.md); the build automatically bundles both `LICENSE` and `THIRD_PARTY_NOTICES.md` into `assets/licenses/` inside the APK):
+3. **Rebuild the Frama Android TV / Android Mobile APKs from source** (see [CONTRIBUTING.md](CONTRIBUTING.md); the build automatically bundles both `LICENSE` and `THIRD_PARTY_NOTICES.md` into `assets/licenses/` inside each APK):
    ```bash
    ./core/scripts/build-android.sh
-   ./gradlew :android-tv:assembleRelease
+   ./gradlew :android-tv:assembleRelease :android-mobile:assembleRelease
    ```
 
 ---
@@ -91,7 +95,7 @@ All transitive Rust crates in [core/Cargo.lock](core/Cargo.lock) are enforced in
 ## Full License Texts & Bundled Notices
 
 Both [LICENSE](LICENSE) and this `THIRD_PARTY_NOTICES.md` file are bundled inside every released distribution artifact:
-- **Android TV APK**: `assets/licenses/` alongside preserved `META-INF/AL2.0` and `META-INF/LGPL2.1` notices.
+- **Android TV / Android Mobile APKs**: `assets/licenses/` alongside preserved `META-INF/AL2.0` and `META-INF/LGPL2.1` notices.
 - **macOS App & DMG**: `Frama.app/Contents/Resources/` alongside the embedded `FramaMpvDynamic.framework` and `Sparkle.framework` notices.
 - **iOS / iPadOS App**: `Frama.app/` main bundle root alongside the in-app "开源许可与第三方声明" viewer and `FramaFFmpegDynamic.framework` (pure LGPL-2.1) notice.
 

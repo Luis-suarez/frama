@@ -1,0 +1,1180 @@
+package io.github.luissuarez.frama.mobile.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
+import io.github.luissuarez.frama.domain.EpisodeItem
+import io.github.luissuarez.frama.domain.ItemDetail
+import io.github.luissuarez.frama.domain.MediaSourceSummary
+import io.github.luissuarez.frama.domain.OfflineDownloadRecord
+import io.github.luissuarez.frama.domain.OfflineDownloadStatus
+import io.github.luissuarez.frama.domain.PersonCredit
+import io.github.luissuarez.frama.domain.SeasonInfo
+import io.github.luissuarez.frama.domain.offlineIsolationKey
+import io.github.luissuarez.frama.platform.formatByteSize
+import java.util.Locale
+
+@Composable
+fun MobileDetailScreen(
+    uiState: MobileUiState,
+    offlineRecords: Map<String, OfflineDownloadRecord>,
+    isTablet: Boolean,
+    onBack: () -> Unit,
+    onPlay: (itemId: String, mediaSourceId: String?) -> Unit,
+    onToggleFavorite: () -> Unit,
+    onTogglePlayed: () -> Unit,
+    onDownloadItem: (EpisodeItem?) -> Unit,
+    onOpenOfflineManager: () -> Unit,
+    onSelectSeason: (seriesId: String, seasonId: String) -> Unit,
+    onRetryDetail: () -> Unit,
+    onOpenPerson: (personId: String, personName: String) -> Unit,
+) {
+    val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val detail = uiState.detail
+
+    if (uiState.detailLoading && detail == null) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MobileTokens.Bg)
+                .padding(top = statusTop + 16.dp, start = 16.dp, end = 16.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                MobileCircleIconButton(MobileIcon.BACK, "返回", onBack)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(220.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(MobileTokens.SurfaceElevated),
+                )
+                MobileStaticPosterSkeletonRow(count = if (isTablet) 5 else 3)
+            }
+        }
+        return
+    }
+
+    if (detail == null) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MobileTokens.Bg)
+                .padding(top = statusTop + 16.dp),
+        ) {
+            MobileEmptyState(
+                icon = MobileIcon.WARNING,
+                title = "无法加载影片详情",
+                description = uiState.detailError ?: "未找到该影片信息",
+                actionText = "重试",
+                onAction = onRetryDetail,
+                secondaryActionText = "离线缓存",
+                onSecondaryAction = onOpenOfflineManager,
+            )
+        }
+        return
+    }
+
+    var selectedSourceId by remember(detail.id, detail.preferredMediaSourceId) {
+        mutableStateOf(detail.preferredMediaSourceId ?: detail.mediaSources.firstOrNull()?.id)
+    }
+    var showSourcePicker by remember(detail.id) { mutableStateOf(false) }
+
+    val activeSource: MediaSourceSummary? = detail.mediaSources.firstOrNull { it.id == selectedSourceId }
+        ?: detail.mediaSources.firstOrNull()
+
+    val isSeries = detail.itemType.equals("Series", ignoreCase = true) || uiState.detailSeasons.isNotEmpty()
+    val seriesId = if (detail.itemType.equals("Series", ignoreCase = true)) detail.id else detail.seriesId
+    val primaryEpisode: EpisodeItem? = if (detail.itemType.equals("Series", ignoreCase = true)) {
+        uiState.detailEpisodes.firstOrNull { it.resumePositionMs > 5_000L }
+            ?: uiState.detailEpisodes.firstOrNull { (it.playedPercentage ?: 0.0) < 95.0 }
+            ?: uiState.detailEpisodes.firstOrNull()
+    } else {
+        null
+    }
+    val primaryPlayTargetId = primaryEpisode?.id ?: detail.id
+
+    // Exact offline isolation key matching: never mark an entire series "已缓存" when only another episode is cached.
+    val profileId = uiState.activeProfile.id
+    val serverId = uiState.activeServer?.id.orEmpty()
+    val exactOfflineKey = offlineIsolationKey(
+        profileId = profileId,
+        serverId = serverId,
+        itemId = detail.id,
+        episodeId = if (detail.itemType.equals("Series", ignoreCase = true)) primaryEpisode?.id else null,
+    )
+    val itemOfflineRec = offlineRecords[exactOfflineKey]
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MobileTokens.Bg)
+            .testTag("screen_detail"),
+    ) {
+        if (isTablet) {
+            // Tablet 2-column detail layout aligned pixel-for-pixel with `android-mobile.html`:
+            // Left 356dp obsidian info rail (`#0A0A0E` + 1dp divider) + Right compact 168dp banner & episodes.
+            Row(modifier = Modifier.fillMaxSize()) {
+                Column(
+                    modifier = Modifier
+                        .width(356.dp)
+                        .fillMaxHeight()
+                        .background(Color(0xFF0A0A0E))
+                        .verticalScroll(rememberScrollState())
+                        .padding(
+                            top = statusTop + 14.dp,
+                            start = 24.dp,
+                            end = 22.dp,
+                            bottom = navBottom + 28.dp,
+                        ),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    MobileTonalButton(text = "返回", icon = MobileIcon.BACK, onClick = onBack)
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(114.dp)
+                                .aspectRatio(2f / 3f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MobileTokens.SurfaceElevated)
+                                .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(12.dp)),
+                        ) {
+                            if (!detail.posterUrl.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = detail.posterUrl,
+                                    contentDescription = detail.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = detail.title,
+                                fontSize = 21.sp,
+                                lineHeight = 26.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MobileTokens.TextPrimary,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            DetailMetaLine(detail = detail, activeSource = activeSource)
+                        }
+                    }
+
+                    DetailCoreActions(
+                        detail = detail,
+                        primaryEpisode = primaryEpisode,
+                        canFavorite = uiState.capabilities.supportsFavoriteToggle,
+                        canMarkPlayed = uiState.capabilities.supportsPlayedToggle,
+                        offlineRecord = itemOfflineRec,
+                        onPlay = { onPlay(primaryPlayTargetId, selectedSourceId) },
+                        onToggleFavorite = onToggleFavorite,
+                        onTogglePlayed = onTogglePlayed,
+                        onDownload = {
+                            if (itemOfflineRec?.status == OfflineDownloadStatus.COMPLETED) {
+                                onOpenOfflineManager()
+                            } else {
+                                onDownloadItem(primaryEpisode)
+                            }
+                        },
+                    )
+
+                    if (activeSource != null) {
+                        SourceSummaryCard(
+                            source = activeSource,
+                            totalSources = detail.mediaSources.size,
+                            expanded = showSourcePicker,
+                            allSources = detail.mediaSources,
+                            onToggleExpand = { showSourcePicker = !showSourcePicker },
+                            onSelectSource = {
+                                selectedSourceId = it.id
+                                showSourcePicker = false
+                            },
+                        )
+                    }
+                }
+
+                // 1dp full-height hairline divider separating left metadata rail and right detail stage
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .fillMaxHeight()
+                        .background(MobileTokens.HairlineSubtle),
+                )
+
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    contentPadding = PaddingValues(
+                        top = statusTop + 14.dp,
+                        start = 26.dp,
+                        end = 28.dp,
+                        bottom = navBottom + 32.dp,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                ) {
+                    item(key = "tablet_backdrop") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(168.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(MobileTokens.SurfaceElevated)
+                                .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(16.dp)),
+                        ) {
+                            val banner = detail.backdropUrl ?: detail.posterUrl
+                            if (!banner.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = banner,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(
+                                        Brush.verticalGradient(
+                                            0f to Color.Transparent,
+                                            0.55f to Color(0x1F070709),
+                                            1f to Color(0x99070709),
+                                        ),
+                                    ),
+                            )
+                        }
+                    }
+
+                    item(key = "overview") {
+                        DetailOverviewSection(detail)
+                    }
+
+                    if (isSeries && !seriesId.isNullOrBlank()) {
+                        item(key = "seasons") {
+                            DetailSeasonsSection(
+                                seriesId = seriesId,
+                                profileId = profileId,
+                                serverId = serverId,
+                                offlineRecords = offlineRecords,
+                                seasons = uiState.detailSeasons,
+                                selectedSeasonId = uiState.selectedSeasonId,
+                                episodes = uiState.detailEpisodes,
+                                loading = uiState.detailEpisodesLoading,
+                                errorMessage = uiState.detailEpisodesError,
+                                onSelectSeason = onSelectSeason,
+                                onPlayEpisode = { ep -> onPlay(ep.id, null) },
+                                onDownloadEpisode = { ep ->
+                                    val epKey = offlineIsolationKey(profileId, serverId, detail.id, ep.id)
+                                    if (offlineRecords[epKey]?.status == OfflineDownloadStatus.COMPLETED) {
+                                        onOpenOfflineManager()
+                                    } else {
+                                        onDownloadItem(ep)
+                                    }
+                                },
+                            )
+                        }
+                    }
+
+                    if (detail.people.isNotEmpty() && uiState.capabilities.supportsPersonCredits) {
+                        item(key = "cast") {
+                            DetailCastSection(detail.people, onOpenPerson)
+                        }
+                    }
+
+                    if (activeSource != null) {
+                        item(key = "tech_spec") {
+                            DetailTechSpecBand(detail, activeSource)
+                        }
+                    }
+                }
+            }
+        } else {
+            // Phone full-bleed single-column detail layout with smooth negative overlap & navBar clearance
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = navBottom + 36.dp),
+            ) {
+                item(key = "phone_hero") {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(308.dp)
+                            .background(MobileTokens.Surface),
+                    ) {
+                        val heroArt = detail.backdropUrl ?: detail.posterUrl
+                        if (!heroArt.isNullOrBlank()) {
+                            AsyncImage(
+                                model = heroArt,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.verticalGradient(
+                                        0.0f to Color(0xA6070709),
+                                        0.32f to Color.Transparent,
+                                        0.58f to Color(0x40070709),
+                                        0.82f to Color(0xCC070709),
+                                        1.0f to MobileTokens.Bg,
+                                    ),
+                                ),
+                        )
+                        MobileCircleIconButton(
+                            icon = MobileIcon.BACK,
+                            contentDescription = "返回上一页",
+                            onClick = onBack,
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(top = statusTop + 10.dp, start = 16.dp),
+                        )
+                    }
+                }
+
+                item(key = "phone_main") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .offset(y = (-42).dp)
+                            .padding(horizontal = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Text(
+                            text = detail.title,
+                            fontSize = 24.sp,
+                            lineHeight = 30.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MobileTokens.TextPrimary,
+                        )
+                        DetailMetaLine(detail = detail, activeSource = activeSource)
+                        DetailCoreActions(
+                            detail = detail,
+                            primaryEpisode = primaryEpisode,
+                            canFavorite = uiState.capabilities.supportsFavoriteToggle,
+                            canMarkPlayed = uiState.capabilities.supportsPlayedToggle,
+                            offlineRecord = itemOfflineRec,
+                            onPlay = { onPlay(primaryPlayTargetId, selectedSourceId) },
+                            onToggleFavorite = onToggleFavorite,
+                            onTogglePlayed = onTogglePlayed,
+                            onDownload = {
+                                if (itemOfflineRec?.status == OfflineDownloadStatus.COMPLETED) {
+                                    onOpenOfflineManager()
+                                } else {
+                                    onDownloadItem(primaryEpisode)
+                                }
+                            },
+                        )
+
+                        if (activeSource != null) {
+                            SourceSummaryCard(
+                                source = activeSource,
+                                totalSources = detail.mediaSources.size,
+                                expanded = showSourcePicker,
+                                allSources = detail.mediaSources,
+                                onToggleExpand = { showSourcePicker = !showSourcePicker },
+                                onSelectSource = {
+                                    selectedSourceId = it.id
+                                    showSourcePicker = false
+                                },
+                            )
+                        }
+
+                        DetailOverviewSection(detail)
+
+                        if (isSeries && !seriesId.isNullOrBlank()) {
+                            DetailSeasonsSection(
+                                seriesId = seriesId,
+                                profileId = profileId,
+                                serverId = serverId,
+                                offlineRecords = offlineRecords,
+                                seasons = uiState.detailSeasons,
+                                selectedSeasonId = uiState.selectedSeasonId,
+                                episodes = uiState.detailEpisodes,
+                                loading = uiState.detailEpisodesLoading,
+                                errorMessage = uiState.detailEpisodesError,
+                                onSelectSeason = onSelectSeason,
+                                onPlayEpisode = { ep -> onPlay(ep.id, null) },
+                                onDownloadEpisode = { ep ->
+                                    val epKey = offlineIsolationKey(profileId, serverId, detail.id, ep.id)
+                                    if (offlineRecords[epKey]?.status == OfflineDownloadStatus.COMPLETED) {
+                                        onOpenOfflineManager()
+                                    } else {
+                                        onDownloadItem(ep)
+                                    }
+                                },
+                            )
+                        }
+
+                        if (detail.people.isNotEmpty() && uiState.capabilities.supportsPersonCredits) {
+                            DetailCastSection(detail.people, onOpenPerson)
+                        }
+
+                        if (activeSource != null) {
+                            DetailTechSpecBand(detail, activeSource)
+                        }
+                    }
+                }
+            }
+
+            // Bottom subtle gesture-bar protection gradient so scrolled content never collides harshly with pill bar
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(navBottom + 20.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color.Transparent, Color(0xE6070709)),
+                        ),
+                    ),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DetailMetaLine(detail: ItemDetail, activeSource: MediaSourceSummary?) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            detail.rating?.takeIf { it > 0f }?.let { r ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    MobileVectorIcon(MobileIcon.STAR, MobileTokens.AccentGold, size = 13.dp)
+                    Text(
+                        text = String.format(Locale.US, "%.1f", r),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MobileTokens.AccentGold,
+                    )
+                }
+            }
+            detail.year?.let { Text(it.toString(), fontSize = 13.sp, color = MobileTokens.TextSecondary) }
+            val dur = formatDurationBadge(detail.durationMs)
+            if (dur.isNotEmpty()) {
+                Text(dur, fontSize = 13.sp, color = MobileTokens.TextSecondary)
+            }
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            activeSource?.videoBadge?.takeIf { it.isNotBlank() }?.let { badge ->
+                MobileSpecPill(
+                    text = badge,
+                    textColor = MobileTokens.AccentGold,
+                    borderColor = Color(0x78F5C542),
+                )
+            }
+            activeSource?.container?.takeIf { it.isNotBlank() }?.let { c ->
+                MobileSpecPill(text = "${c.uppercase(Locale.ROOT)} · 原画直出")
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailCoreActions(
+    detail: ItemDetail,
+    primaryEpisode: EpisodeItem?,
+    canFavorite: Boolean,
+    canMarkPlayed: Boolean,
+    offlineRecord: OfflineDownloadRecord?,
+    onPlay: () -> Unit,
+    onToggleFavorite: () -> Unit,
+    onTogglePlayed: () -> Unit,
+    onDownload: () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        val playLabel = if (primaryEpisode != null) {
+            val epTag = "S${primaryEpisode.seasonNumber ?: 1}E${primaryEpisode.episodeNumber ?: 1}"
+            if (primaryEpisode.resumePositionMs > 5_000L && (primaryEpisode.playedPercentage ?: 0.0) < 95.0) {
+                "继续播放 $epTag · ${formatMobileTimeMs(primaryEpisode.resumePositionMs)}"
+            } else {
+                "播放 $epTag"
+            }
+        } else if (detail.resumePositionMs > 5_000L && !detail.isPlayed) {
+            "继续播放 · ${formatMobileTimeMs(detail.resumePositionMs)}"
+        } else {
+            "播放正片"
+        }
+        MobilePrimaryCtaButton(
+            text = playLabel,
+            icon = MobileIcon.PLAY,
+            onClick = onPlay,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("btn_detail_play"),
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (canFavorite) {
+                MobileTonalButton(
+                    text = if (detail.isFavorite) "已收藏" else "收藏",
+                    icon = if (detail.isFavorite) MobileIcon.HEART_FILLED else MobileIcon.HEART,
+                    activeColor = if (detail.isFavorite) MobileTokens.FavoriteRose else null,
+                    activeBg = if (detail.isFavorite) MobileTokens.FavoriteRoseBg else null,
+                    activeBorder = if (detail.isFavorite) MobileTokens.FavoriteRoseBorder else null,
+                    onClick = onToggleFavorite,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("btn_detail_favorite"),
+                )
+            }
+            if (canMarkPlayed) {
+                MobileTonalButton(
+                    text = if (detail.isPlayed) "已观看" else "标已看",
+                    icon = MobileIcon.CHECK,
+                    activeColor = if (detail.isPlayed) MobileTokens.Success else null,
+                    activeBg = if (detail.isPlayed) Color(0x244ADE80) else null,
+                    activeBorder = if (detail.isPlayed) Color(0x6B4ADE80) else null,
+                    onClick = onTogglePlayed,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("btn_detail_played"),
+                )
+            }
+            val dlDone = offlineRecord?.status == OfflineDownloadStatus.COMPLETED
+            val dlBusy = offlineRecord?.status == OfflineDownloadStatus.DOWNLOADING
+            val dlText = when {
+                dlDone -> "已缓存"
+                dlBusy -> "缓存 ${(offlineRecord!!.progressFraction * 100).toInt()}%"
+                else -> "离线缓存"
+            }
+            MobileTonalButton(
+                text = dlText,
+                icon = if (dlDone) MobileIcon.CHECK else MobileIcon.DOWNLOAD,
+                activeColor = if (dlDone) MobileTokens.Success else null,
+                activeBg = if (dlDone) Color(0x244ADE80) else null,
+                activeBorder = if (dlDone) Color(0x6B4ADE80) else null,
+                onClick = onDownload,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("btn_detail_offline"),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SourceSummaryCard(
+    source: MediaSourceSummary,
+    totalSources: Int,
+    expanded: Boolean,
+    allSources: List<MediaSourceSummary>,
+    onToggleExpand: () -> Unit,
+    onSelectSource: (MediaSourceSummary) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(MobileTokens.Surface)
+            .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(14.dp)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 56.dp)
+                .clickable(enabled = totalSources > 1, onClick = onToggleExpand)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "当前片源（共 $totalSources 个版本）",
+                    fontSize = 11.5.sp,
+                    color = MobileTokens.TextMuted,
+                )
+                Text(
+                    text = source.name,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MobileTokens.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val spec = listOfNotNull(
+                    source.bitrate?.takeIf { it > 0L }?.let { String.format(Locale.US, "%.1f Mbps", it / 1_000_000.0) },
+                    source.sizeBytes?.takeIf { it > 0L }?.let(::formatByteSize),
+                    source.container?.uppercase(Locale.ROOT)?.let { "$it · 原画直出" },
+                ).joinToString(" · ")
+                if (spec.isNotEmpty()) {
+                    Text(text = spec, fontSize = 11.5.sp, color = MobileTokens.TextSecondary)
+                }
+            }
+            if (totalSources > 1) {
+                MobileVectorIcon(
+                    icon = if (expanded) MobileIcon.CHEVRON_DOWN else MobileIcon.CHEVRON_RIGHT,
+                    tint = MobileTokens.TextSecondary,
+                    size = 18.dp,
+                )
+            }
+        }
+
+        if (expanded && allSources.size > 1) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 10.dp, end = 10.dp, bottom = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                allSources.forEach { candidate ->
+                    val selected = candidate.id == source.id
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) Color(0x1CF5C542) else MobileTokens.SurfaceElevated)
+                            .border(
+                                1.dp,
+                                if (selected) Color(0x88F5C542) else MobileTokens.HairlineSubtle,
+                                RoundedCornerShape(10.dp),
+                            )
+                            .clickable { onSelectSource(candidate) }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = candidate.name,
+                            fontSize = 13.sp,
+                            color = MobileTokens.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (selected) {
+                            MobileVectorIcon(MobileIcon.CHECK, MobileTokens.AccentGold, size = 16.dp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailOverviewSection(detail: ItemDetail) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("剧情简介", style = MaterialTheme.typography.titleMedium, color = MobileTokens.TextPrimary)
+        Text(
+            text = detail.overview?.takeIf { it.isNotBlank() } ?: "媒体服务器暂无该影片的剧情简介。",
+            style = MaterialTheme.typography.bodyLarge,
+            color = MobileTokens.TextSecondary,
+        )
+        if (detail.genres.isNotEmpty()) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                detail.genres.forEach { g -> MobileSpecPill(text = g) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailSeasonsSection(
+    seriesId: String,
+    profileId: String,
+    serverId: String,
+    offlineRecords: Map<String, OfflineDownloadRecord>,
+    seasons: List<SeasonInfo>,
+    selectedSeasonId: String?,
+    episodes: List<EpisodeItem>,
+    loading: Boolean,
+    errorMessage: String?,
+    onSelectSeason: (seriesId: String, seasonId: String) -> Unit,
+    onPlayEpisode: (EpisodeItem) -> Unit,
+    onDownloadEpisode: (EpisodeItem) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("剧集选集", style = MaterialTheme.typography.titleMedium, color = MobileTokens.TextPrimary)
+        if (seasons.size > 1) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                seasons.forEach { s ->
+                    val selected = s.id == selectedSeasonId
+                    Box(
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                            .clickable { onSelectSeason(seriesId, s.id) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(if (selected) Color(0x26F5C542) else MobileTokens.Surface)
+                                .border(
+                                    1.dp,
+                                    if (selected) Color(0x73F5C542) else MobileTokens.HairlineSubtle,
+                                    RoundedCornerShape(999.dp),
+                                )
+                                .padding(horizontal = 14.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = s.title,
+                                fontSize = 12.5.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (selected) MobileTokens.AccentGold else MobileTokens.TextSecondary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (loading) {
+            Text("正在加载分集列表…", fontSize = 13.sp, color = MobileTokens.TextMuted)
+        } else if (errorMessage != null && episodes.isEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MobileTokens.Surface)
+                    .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(12.dp))
+                    .padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = errorMessage,
+                    fontSize = 12.5.sp,
+                    color = MobileTokens.TextSecondary,
+                    modifier = Modifier.weight(1f),
+                )
+                if (!selectedSeasonId.isNullOrBlank()) {
+                    MobileTonalButton(
+                        text = "重试",
+                        onClick = { onSelectSeason(seriesId, selectedSeasonId) },
+                    )
+                }
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                episodes.forEach { ep ->
+                    val epOffline = offlineRecords[offlineIsolationKey(profileId, serverId, seriesId, ep.id)]
+                    EpisodeRowCard(
+                        episode = ep,
+                        offlineRecord = epOffline,
+                        onPlay = { onPlayEpisode(ep) },
+                        onDownload = { onDownloadEpisode(ep) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EpisodeRowCard(
+    episode: EpisodeItem,
+    offlineRecord: OfflineDownloadRecord?,
+    onPlay: () -> Unit,
+    onDownload: () -> Unit,
+) {
+    val pct = episode.playedPercentage?.coerceIn(0.0, 100.0)
+    val watched = pct != null && pct >= 95.0
+    val inProgress = !watched && ((pct != null && pct > 1.0) || episode.resumePositionMs > 5_000L)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(MobileTokens.Surface)
+            .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(14.dp))
+            .clickable(onClick = onPlay)
+            .padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(104.dp)
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(9.dp))
+                .background(MobileTokens.SurfaceElevated),
+        ) {
+            if (!episode.posterUrl.isNullOrBlank()) {
+                AsyncImage(
+                    model = episode.posterUrl,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            if (watched) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(5.dp)
+                        .size(18.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xCC0A0A0E)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    MobileVectorIcon(MobileIcon.CHECK, MobileTokens.Success, size = 11.dp)
+                }
+            }
+            if (inProgress) {
+                val frac = ((pct ?: 10.0) / 100.0).toFloat().coerceIn(0.04f, 0.98f)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(Color(0x55000000)),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(frac)
+                            .background(MobileTokens.AccentGold),
+                    )
+                }
+            }
+        }
+
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            val numPrefix = episode.episodeNumber?.let { "$it. " }.orEmpty()
+            Text(
+                text = "$numPrefix${episode.title}",
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MobileTokens.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val meta = buildString {
+                val s = episode.seasonNumber
+                val e = episode.episodeNumber
+                if (s != null && e != null) append("S${s}E${e}")
+                val dur = formatDurationBadge(episode.durationMs)
+                if (dur.isNotEmpty()) {
+                    if (isNotEmpty()) append(" · ")
+                    append(dur)
+                }
+                if (watched) {
+                    append(" · 已看完")
+                } else if (episode.resumePositionMs > 5_000L) {
+                    append(" · 续播 ${formatMobileTimeMs(episode.resumePositionMs)}")
+                }
+            }
+            Text(text = meta, fontSize = 11.5.sp, color = MobileTokens.TextMuted, maxLines = 1)
+            if (!episode.overview.isNullOrBlank()) {
+                Text(
+                    text = episode.overview!!,
+                    fontSize = 11.5.sp,
+                    color = MobileTokens.TextSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        val epDone = offlineRecord?.status == OfflineDownloadStatus.COMPLETED
+        val epBusy = offlineRecord?.status == OfflineDownloadStatus.DOWNLOADING
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onDownload)
+                .semantics {
+                    contentDescription = when {
+                        epDone -> "${episode.title} 已离线缓存，点击管理"
+                        epBusy -> "${episode.title} 正在缓存"
+                        else -> "离线缓存 ${episode.title}"
+                    }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            when {
+                epDone -> Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x244ADE80))
+                        .border(1.dp, Color(0x6B4ADE80), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    MobileVectorIcon(MobileIcon.CHECK, MobileTokens.Success, size = 14.dp)
+                }
+                epBusy -> Text(
+                    text = "${(offlineRecord!!.progressFraction * 100).toInt()}%",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MobileTokens.AccentGold,
+                )
+                else -> MobileVectorIcon(MobileIcon.DOWNLOAD, MobileTokens.TextSecondary, size = 18.dp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailCastSection(
+    people: List<PersonCredit>,
+    onOpenPerson: (personId: String, personName: String) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("演职员", style = MaterialTheme.typography.titleMedium, color = MobileTokens.TextPrimary)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            items(people.take(16), key = { "${it.id}_${it.name}" }) { person ->
+                Column(
+                    modifier = Modifier
+                        .width(84.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { onOpenPerson(person.id, person.name) }
+                        .padding(vertical = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(CircleShape)
+                            .background(MobileTokens.SurfaceElevated)
+                            .border(1.dp, MobileTokens.HairlineSubtle, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (!person.imageUrl.isNullOrBlank()) {
+                            AsyncImage(
+                                model = person.imageUrl,
+                                contentDescription = person.name,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            Text(
+                                text = person.name.take(1),
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MobileTokens.TextSecondary,
+                            )
+                        }
+                    }
+                    Text(
+                        text = person.name,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MobileTokens.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!person.role.isNullOrBlank()) {
+                        Text(
+                            text = person.role!!,
+                            fontSize = 11.sp,
+                            color = MobileTokens.TextMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailTechSpecBand(detail: ItemDetail, source: MediaSourceSummary) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(MobileTokens.Surface)
+            .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(14.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text("媒体规格", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextSecondary)
+        TechSpecLine("封装格式", source.container?.uppercase(Locale.ROOT)?.let { "$it · 原画直出" } ?: "原画直出")
+        source.videoBadge?.takeIf { it.isNotBlank() }?.let { TechSpecLine("视频规格", it) }
+        source.bitrate?.takeIf { it > 0L }?.let {
+            TechSpecLine("平均码率", String.format(Locale.US, "%.1f Mbps", it / 1_000_000.0))
+        }
+        source.sizeBytes?.takeIf { it > 0L }?.let { TechSpecLine("文件体积", formatByteSize(it)) }
+        TechSpecLine("播放特性", "原画硬解 · 多轨音频 · 特效字幕")
+        if (detail.mediaSources.size > 1) {
+            TechSpecLine("可选版本", "共 ${detail.mediaSources.size} 个版本源")
+        }
+    }
+}
+
+@Composable
+private fun TechSpecLine(key: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(text = key, fontSize = 12.sp, color = MobileTokens.TextMuted)
+        Spacer(Modifier.width(12.dp))
+        Text(
+            text = value,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = MobileTokens.TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+// ======================== Person Credits Screen ========================
+
+@Composable
+fun MobilePersonScreen(
+    uiState: MobileUiState,
+    isTablet: Boolean,
+    onBack: () -> Unit,
+    onOpenDetail: (String) -> Unit,
+) {
+    val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val horizontalPad = if (isTablet) 28.dp else 16.dp
+    val columns = if (isTablet) MobileTokens.TabletPosterColumns else MobileTokens.PhonePosterColumns
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MobileTokens.Bg)
+            .padding(top = statusTop + 10.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = horizontalPad, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            MobileCircleIconButton(MobileIcon.BACK, "返回", onBack)
+            Column {
+                Text(
+                    text = uiState.personName.ifBlank { "演职员作品" },
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MobileTokens.TextPrimary,
+                )
+                Text(
+                    text = "共 ${uiState.personItems.size} 部关联作品",
+                    fontSize = 12.sp,
+                    color = MobileTokens.TextMuted,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        if (uiState.personLoading) {
+            Box(modifier = Modifier.padding(horizontal = horizontalPad)) {
+                MobileStaticPosterSkeletonRow(count = columns)
+            }
+        } else if (uiState.personItems.isEmpty()) {
+            MobileEmptyState(
+                icon = MobileIcon.PERSON,
+                title = "暂无其他关联作品",
+                description = "当前服务器片库中未检索到该演职员的其他影片。",
+            )
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(columns),
+                contentPadding = PaddingValues(
+                    start = horizontalPad,
+                    end = horizontalPad,
+                    top = 10.dp,
+                    bottom = navBottom + 32.dp,
+                ),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                items(uiState.personItems, key = { it.id }) { card ->
+                    MobilePosterCard(item = card, onClick = { onOpenDetail(card.id) })
+                }
+            }
+        }
+    }
+}

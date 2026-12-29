@@ -36,6 +36,7 @@ private const val MIN_APK_SIZE_BYTES = 64L * 1024L
  */
 class AndroidAppUpdater(
     private val context: Context,
+    private val isMobileDevice: Boolean = false,
 ) : AppUpdater {
 
     private val appContext = context.applicationContext
@@ -63,7 +64,10 @@ class AndroidAppUpdater(
     private var downloadedVersionLabel: String? = null
 
     override val preferredAbi: String
-        get() = Build.SUPPORTED_ABIS.firstOrNull()?.takeIf { it.isNotBlank() } ?: "armeabi-v7a"
+        get() {
+            val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull()?.takeIf { it.isNotBlank() } ?: "armeabi-v7a"
+            return if (isMobileDevice) "mobile:$primaryAbi" else primaryAbi
+        }
 
     override suspend fun downloadAndInstall(update: AppUpdateInfo) {
         val downloadUrl = update.apkDownloadUrl?.trim().orEmpty()
@@ -115,7 +119,10 @@ class AndroidAppUpdater(
 
                 val request = Request.Builder()
                     .url(downloadUrl)
-                    .header("User-Agent", "Frama-AndroidTV-Updater")
+                    .header(
+                        "User-Agent",
+                        if (isMobileDevice) "Frama-AndroidMobile-Updater" else "Frama-AndroidTV-Updater",
+                    )
                     .build()
 
                 val call = httpClient.newCall(request)
@@ -352,7 +359,11 @@ class AndroidAppUpdater(
                 downloadedBytes = apkFile.length(),
                 totalBytes = apkFile.length(),
                 versionLabel = versionLabel,
-                message = "已拉起系统安装界面，请在电视弹窗中点击确认覆盖升级",
+                message = if (isMobileDevice) {
+                    "已拉起系统安装界面，请在系统弹窗中点击确认覆盖升级"
+                } else {
+                    "已拉起系统安装界面，请在电视弹窗中点击确认覆盖升级"
+                },
             )
         }.onFailure { err ->
             _state.value = UpdateInstallState(
@@ -371,11 +382,16 @@ class AndroidAppUpdater(
             ?: return "无法读取当前应用签名信息，已中止安装以确保安全"
         val archiveSigning = extractApkSigningSet(archiveInfo)
         val installedSigning = extractApkSigningSet(installedInfo)
+        val archiveFlavor = archiveInfo.applicationInfo?.metaData?.getString(META_CLIENT_FLAVOR)
+        val installedFlavor = installedInfo.applicationInfo?.metaData?.getString(META_CLIENT_FLAVOR)
+            ?: if (isMobileDevice) "mobile" else "tv"
         return verifyApkArchiveIdentity(
             archivePackageName = archiveInfo.packageName,
             expectedPackageName = appContext.packageName,
             archiveSigning = archiveSigning,
             installedSigning = installedSigning,
+            archiveFlavor = archiveFlavor,
+            installedFlavor = installedFlavor,
         )
     }
 
@@ -384,12 +400,12 @@ class AndroidAppUpdater(
         // AOSP Android 9 (API 28), 10 (API 29), and early 13 (API 33) only invoke collectCertificates()
         // inside getPackageArchiveInfo() when GET_SIGNATURES is set. Combine both flags and fall back
         // to legacy GET_SIGNATURES alone if the combined query yields no signers.
-        val combinedFlags = PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+        val combinedFlags = PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES or PackageManager.GET_META_DATA
         val primary = queryPackageArchiveInfo(pm, apkPath, combinedFlags)
         if (primary != null && extractApkSigningSet(primary).currentSigners.isNotEmpty()) {
             return primary
         }
-        val legacy = queryPackageArchiveInfo(pm, apkPath, PackageManager.GET_SIGNATURES)
+        val legacy = queryPackageArchiveInfo(pm, apkPath, PackageManager.GET_SIGNATURES or PackageManager.GET_META_DATA)
         return legacy ?: primary
     }
 
@@ -405,12 +421,12 @@ class AndroidAppUpdater(
 
     @Suppress("DEPRECATION")
     private fun readInstalledPackageInfoWithSigners(pm: PackageManager, packageName: String): PackageInfo? {
-        val combinedFlags = PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+        val combinedFlags = PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES or PackageManager.GET_META_DATA
         val primary = queryInstalledPackageInfo(pm, packageName, combinedFlags)
         if (primary != null && extractApkSigningSet(primary).currentSigners.isNotEmpty()) {
             return primary
         }
-        val legacy = queryInstalledPackageInfo(pm, packageName, PackageManager.GET_SIGNATURES)
+        val legacy = queryInstalledPackageInfo(pm, packageName, PackageManager.GET_SIGNATURES or PackageManager.GET_META_DATA)
         return legacy ?: primary
     }
 
@@ -474,6 +490,7 @@ class AndroidAppUpdater(
     companion object {
         internal const val STAGING_APK_FILENAME = "frama-update-staging.apk"
         internal const val FINAL_APK_FILENAME = "frama-update.apk"
+        internal const val META_CLIENT_FLAVOR = "frama.client_flavor"
 
         internal fun stagingApkFilename(generation: Long): String =
             "frama-update-staging-$generation.apk"
@@ -488,7 +505,7 @@ internal data class ApkSigningSet(
 
 /**
  * Pure fail-closed verifier ensuring a downloaded OTA APK matches the installed application's
- * packageName and signing certificate identity:
+ * packageName, client flavor (when present), and signing certificate identity:
  * - Both installed and archive signing sets MUST be non-empty (fail closed if unreadable).
  * - Multi-signer APKs require exact set equality (rejecting partial overlap `{A, B}` vs `{A, C}`).
  * - Single-signer APKs accept exact match or valid key rotation where the archive's lineage history
@@ -499,10 +516,17 @@ internal fun verifyApkArchiveIdentity(
     expectedPackageName: String,
     archiveSigning: ApkSigningSet,
     installedSigning: ApkSigningSet,
+    archiveFlavor: String? = null,
+    installedFlavor: String? = null,
 ): String? {
     val pkg = archivePackageName?.trim().orEmpty()
     if (pkg != expectedPackageName) {
         return "安装包标识不匹配（期望 $expectedPackageName），已中止安装以防伪造更新"
+    }
+    val cleanArchiveFlavor = archiveFlavor?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+    val cleanInstalledFlavor = installedFlavor?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+    if (cleanArchiveFlavor != null && cleanInstalledFlavor != null && cleanArchiveFlavor != cleanInstalledFlavor) {
+        return "安装包设备形态不匹配（当前为 $cleanInstalledFlavor，目标包为 $cleanArchiveFlavor），已阻止跨端覆盖安装"
     }
     if (installedSigning.currentSigners.isEmpty()) {
         return "无法校验当前应用签名证书，已中止安装以确保安全"

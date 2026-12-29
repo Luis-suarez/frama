@@ -242,6 +242,42 @@ class PlaybackSessionControllerTest {
         assertEquals(true, events.last().isPaused)
     }
 
+    @Test
+    fun resolvePlaybackManagedWithMaxBitrateForwardsLimitAndRevokesOnCancellation() = runTest {
+        val events = mutableListOf<PlaybackEventInput>()
+        val revoked = mutableListOf<String>()
+        val recordedBitrates = mutableListOf<Long?>()
+        val cellularPlan = PlaybackPlan(
+            itemId = "m-5g",
+            title = "5G Limited",
+            streamUrl = "https://emby.example/5g",
+            playSessionId = "ps-5g",
+            mediaSourceId = "src-5g",
+            serverId = "srv-a",
+            clientSessionId = "cid-5g-cancel",
+            relayStreamUrl = "http://127.0.0.1:45001/r/0123456789abcdef0123456789abcdef",
+        )
+        val repo = FakeRecordingRepository(
+            events = events,
+            revokedSessions = revoked,
+            delayedPlanToResolve = cellularPlan,
+            resolveDelayMs = 100L,
+            recordedBitrates = recordedBitrates,
+        )
+        val engine = FakePlayerEngine()
+        val controller = PlaybackSessionController(repo, engine, this)
+
+        val job = launch {
+            controller.resolvePlaybackManaged("m-5g", null, maxBitrateBps = 8_000_000L)
+        }
+        testScheduler.advanceTimeBy(25L)
+        job.cancel()
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(listOf<Long?>(8_000_000L), recordedBitrates)
+        assertEquals(listOf("cid-5g-cancel"), revoked)
+    }
+
     private class DelayedStartRecordingRepository(
         private val completedOrder: MutableList<PlaybackEventKind>,
     ) : EmbyRepository {
@@ -447,6 +483,7 @@ class PlaybackSessionControllerTest {
         private val recordedFailures: MutableList<PlaybackFailureSampleInput> = mutableListOf(),
         private var failNextDiagnosticsCount: Int = 0,
         private val onDiagnosticAttempt: (() -> Unit)? = null,
+        private val recordedBitrates: MutableList<Long?> = mutableListOf(),
     ) : EmbyRepository {
         override fun coreVersion(): String = "0.1.0"
         override suspend fun verifyServer(
@@ -484,6 +521,18 @@ class PlaybackSessionControllerTest {
             customSourceUrl: String?,
         ): AppUpdateInfo = AppUpdateInfo(currentVersion, currentVersion, false, "")
         override suspend fun resolvePlayback(itemId: String, mediaSourceId: String?): PlaybackPlan {
+            recordedBitrates += null
+            if (resolveDelayMs > 0L) {
+                kotlinx.coroutines.delay(resolveDelayMs)
+            }
+            return delayedPlanToResolve ?: error("unused")
+        }
+        override suspend fun resolvePlaybackWithOptions(
+            itemId: String,
+            mediaSourceId: String?,
+            maxBitrateBps: Long?,
+        ): PlaybackPlan {
+            recordedBitrates += maxBitrateBps
             if (resolveDelayMs > 0L) {
                 kotlinx.coroutines.delay(resolveDelayMs)
             }

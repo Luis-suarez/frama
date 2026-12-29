@@ -1,0 +1,2080 @@
+package io.github.luissuarez.frama.mobile.ui
+
+import android.content.Context
+import io.github.luissuarez.frama.domain.AppPreferences
+import io.github.luissuarez.frama.domain.AppUpdateInfo
+import io.github.luissuarez.frama.domain.BackendCapabilities
+import io.github.luissuarez.frama.domain.CellularQualityTier
+import io.github.luissuarez.frama.domain.EmbyRepository
+import io.github.luissuarez.frama.domain.EndpointProbeResult
+import io.github.luissuarez.frama.domain.EpisodeItem
+import io.github.luissuarez.frama.domain.EpisodePlaybackContext
+import io.github.luissuarez.frama.domain.HomeData
+import io.github.luissuarez.frama.domain.ItemDetail
+import io.github.luissuarez.frama.domain.LibraryQuery
+import io.github.luissuarez.frama.domain.LocalSubtitleAttachment
+import io.github.luissuarez.frama.domain.MediaCard
+import io.github.luissuarez.frama.domain.MediaLibraryView
+import io.github.luissuarez.frama.domain.MobileConfigImportReport
+import io.github.luissuarez.frama.domain.OfflineDownloadRecord
+import io.github.luissuarez.frama.domain.PlaybackSelectionMemoryInput
+import io.github.luissuarez.frama.domain.PlexDiscoveredServer
+import io.github.luissuarez.frama.domain.PlexPinInfo
+import io.github.luissuarez.frama.domain.RemoteSubtitleCandidate
+import io.github.luissuarez.frama.domain.SeasonInfo
+import io.github.luissuarez.frama.domain.ServerEndpoint
+import io.github.luissuarez.frama.domain.ServerKind
+import io.github.luissuarez.frama.domain.ServerLoginRequest
+import io.github.luissuarez.frama.domain.ServerProfile
+import io.github.luissuarez.frama.domain.SleepTimerPreset
+import io.github.luissuarez.frama.domain.UserProfile
+import io.github.luissuarez.frama.domain.VideoAspectMode
+import io.github.luissuarez.frama.domain.WatchedRestoreSnapshot
+import io.github.luissuarez.frama.domain.redactSensitiveText
+import io.github.luissuarez.frama.mobile.platform.LocalSubtitleStore
+import io.github.luissuarez.frama.mobile.platform.MobileNetworkHelper
+import io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager
+import io.github.luissuarez.frama.mobile.platform.MobilePreferencesStore
+import io.github.luissuarez.frama.mobile.platform.MobileUserSettings
+import io.github.luissuarez.frama.platform.AppUpdater
+import io.github.luissuarez.frama.player.PlaybackPlan
+import io.github.luissuarez.frama.player.PlaybackSessionController
+import io.github.luissuarez.frama.player.PlayerEngine
+import io.github.luissuarez.frama.player.TransportState
+import io.github.luissuarez.frama.state.ProfileSessionCoordinator
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
+
+enum class MobileTopTab(val label: String) {
+    HOME("首页"),
+    LIBRARY("片库"),
+    SEARCH("搜索"),
+    SETTINGS("设置"),
+}
+
+sealed interface MobileRoute {
+    data class Tab(val tab: MobileTopTab) : MobileRoute
+    data class Detail(val itemId: String) : MobileRoute
+    data class Person(val personId: String, val personName: String) : MobileRoute
+    data class Player(
+        val itemId: String,
+        val mediaSourceId: String? = null,
+        val offlineRecordKey: String? = null,
+    ) : MobileRoute
+}
+
+enum class MobileSheet {
+    SERVER_SWITCHER,
+    ADD_SERVER,
+    OFFLINE_MANAGER,
+    PUSH_TO_TV,
+    CONFIG_TRANSFER,
+    OTA_UPDATE,
+    LICENSES,
+    PLAYER_EPISODES,
+    PLAYER_TRACKS,
+    PLAYER_SPEED_SLEEP,
+    PLAYER_DIAGNOSTICS,
+}
+
+enum class LibrarySortOption(val label: String, val sortBy: String, val sortOrder: String) {
+    DATE_ADDED("最新入库", "DateCreated", "Descending"),
+    RATING("评分最高", "CommunityRating", "Descending"),
+    YEAR("发行年份", "ProductionYear", "Descending"),
+    TITLE("名称排序", "SortName", "Ascending"),
+}
+
+enum class ParentalGateAction {
+    EXIT_KIDS_MODE,
+    OPEN_SETTINGS,
+    OPEN_ADD_SERVER,
+}
+
+data class ParentalGateState(
+    val leftOperand: Int,
+    val rightOperand: Int,
+    val action: ParentalGateAction,
+    val errorMessage: String? = null,
+) {
+    val expectedAnswer: Int get() = leftOperand * rightOperand
+    val promptText: String get() = "$leftOperand × $rightOperand = ?"
+}
+
+data class MobileUiState(
+    val route: MobileRoute = MobileRoute.Tab(MobileTopTab.HOME),
+    val backStack: List<MobileRoute> = emptyList(),
+    val activeSheet: MobileSheet? = null,
+    val isLoadingBootstrap: Boolean = true,
+    val profiles: List<UserProfile> = emptyList(),
+    val activeProfile: UserProfile = UserProfile(id = "default", name = "个人空间", isActive = true),
+    val kidsModeActive: Boolean = false,
+    val servers: List<ServerProfile> = emptyList(),
+    val activeServer: ServerProfile? = null,
+    val capabilities: BackendCapabilities = BackendCapabilities(),
+    val corePrefs: AppPreferences = AppPreferences(),
+    val mobileSettings: MobileUserSettings = MobileUserSettings(),
+
+    // Home
+    val homeLoading: Boolean = false,
+    val homeData: HomeData? = null,
+    val homeError: String? = null,
+
+    // Library
+    val selectedLibraryId: String? = null,
+    val libraryLoading: Boolean = false,
+    val libraryItems: List<MediaCard> = emptyList(),
+    val libraryTotalCount: Int = 0,
+    val librarySort: LibrarySortOption = LibrarySortOption.DATE_ADDED,
+    val libraryUnplayedOnly: Boolean = false,
+    val libraryFavoritesOnly: Boolean = false,
+    val libraryMinYear: Int? = null,
+    val libraryError: String? = null,
+
+    // Search
+    val searchQuery: String = "",
+    val searchLoading: Boolean = false,
+    val searchResults: List<MediaCard> = emptyList(),
+    val recentSearches: List<String> = emptyList(),
+    val searchError: String? = null,
+
+    // Detail & Person
+    val detailLoading: Boolean = false,
+    val detail: ItemDetail? = null,
+    val detailError: String? = null,
+    val detailSeasons: List<SeasonInfo> = emptyList(),
+    val selectedSeasonId: String? = null,
+    val detailEpisodes: List<EpisodeItem> = emptyList(),
+    val detailEpisodesLoading: Boolean = false,
+    val detailEpisodesError: String? = null,
+    val personName: String = "",
+    val personLoading: Boolean = false,
+    val personItems: List<MediaCard> = emptyList(),
+
+    // Routes & Updates
+    val serverEndpoints: List<ServerEndpoint> = emptyList(),
+    val routeProbeResults: List<EndpointProbeResult> = emptyList(),
+    val routeProbing: Boolean = false,
+    val updateChecking: Boolean = false,
+    val updateInfo: AppUpdateInfo? = null,
+    val updateError: String? = null,
+
+    // Player session UI state
+    val playerLoading: Boolean = false,
+    val playerError: String? = null,
+    val activePlan: PlaybackPlan? = null,
+    val playingOfflineRecord: OfflineDownloadRecord? = null,
+    val episodeContext: EpisodePlaybackContext = EpisodePlaybackContext(),
+    val playerSeasons: List<SeasonInfo> = emptyList(),
+    val playerSelectedSeasonId: String? = null,
+    val playerSeasonEpisodes: List<EpisodeItem> = emptyList(),
+    val playerSeasonEpisodesLoading: Boolean = false,
+    val playerSeasonEpisodesError: String? = null,
+    val playerLocalSubtitles: List<LocalSubtitleAttachment> = emptyList(),
+    val remoteSubtitleCandidates: List<RemoteSubtitleCandidate> = emptyList(),
+    val remoteSubtitleSearching: Boolean = false,
+    val audioOnlyMode: Boolean = false,
+    val screenLocked: Boolean = false,
+    val sleepTimerPreset: SleepTimerPreset = SleepTimerPreset.OFF,
+    val sleepTimerRemainingSec: Int? = null,
+    val aspectMode: VideoAspectMode = VideoAspectMode.FIT,
+    val isInPipMode: Boolean = false,
+    val lastIntroSkipPositionMs: Long? = null,
+
+    // Parental gate for Kids Mode exit / sensitive settings
+    val parentalGate: ParentalGateState? = null,
+
+    // Feedback toast
+    val toastMessage: String? = null,
+    val toastIsError: Boolean = false,
+)
+
+/**
+ * Production single-source UI state machine for Android Mobile with monotonic generation tokens
+ * guarding every async load (server switch, profile switch, season switch, detail, search, playback)
+ * against out-of-order responses and rapid double-taps.
+ */
+class MobileAppStateHolder(
+    private val appContext: Context,
+    val repository: EmbyRepository,
+    val playerEngine: PlayerEngine,
+    val sessionController: PlaybackSessionController,
+    val appUpdater: AppUpdater,
+    val prefsStore: MobilePreferencesStore,
+    val offlineManager: MobileOfflineDownloadManager,
+    val localSubtitleStore: LocalSubtitleStore,
+    val appVersion: String,
+    private val scope: CoroutineScope,
+    private val onActiveServerChanged: () -> Unit,
+    private val onPlaybackExitSync: () -> Unit = {},
+) {
+    private val profileCoordinator = ProfileSessionCoordinator(repository)
+
+    private val _uiState = MutableStateFlow(
+        MobileUiState(
+            mobileSettings = prefsStore.settings.value,
+            aspectMode = prefsStore.settings.value.defaultAspectMode,
+        ),
+    )
+    val uiState: StateFlow<MobileUiState> = _uiState.asStateFlow()
+
+    // Monotonic generation tokens guarding every async operation from stale overwrites
+    private val homeGen = AtomicLong(0L)
+    private val libraryGen = AtomicLong(0L)
+    private val detailGen = AtomicLong(0L)
+    private val seasonGen = AtomicLong(0L)
+    private val playerSeasonGen = AtomicLong(0L)
+    private val searchGen = AtomicLong(0L)
+    private val playbackGen = AtomicLong(0L)
+    private val personGen = AtomicLong(0L)
+    private val profileGen = AtomicLong(0L)
+    private val serverSwitchGen = AtomicLong(0L)
+    private val endpointGen = AtomicLong(0L)
+
+    private var searchDebounceJob: Job? = null
+    private var sleepTimerJob: Job? = null
+    private var progressReportJob: Job? = null
+    private var toastClearJob: Job? = null
+    private var plexPollJob: Job? = null
+    private var subtitleOpJob: Job? = null
+    private var serverSwitchJob: Job? = null
+    private var introUndoClearJob: Job? = null
+    private var homeNeedsSilentRefresh: Boolean = false
+    private var parentalChallengeCounter: Int = 0
+
+    private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+
+    private fun resolveCellularMaxBitrateBps(): Long? =
+        if (MobileNetworkHelper.isOnMeteredCellular(appContext)) {
+            _uiState.value.mobileSettings.cellularQuality.maxBitrateBps
+        } else {
+            null
+        }
+
+    init {
+        scope.launch {
+            prefsStore.settings.collect { next ->
+                _uiState.update { it.copy(mobileSettings = next) }
+            }
+        }
+        scope.launch {
+            playerEngine.externalControlEvents.collect { evt ->
+                when (evt) {
+                    is io.github.luissuarez.frama.player.ExternalPlayerControlEvent.PlayPauseChanged -> {
+                        sessionController.reportPaused(evt.isPaused)
+                    }
+                    is io.github.luissuarez.frama.player.ExternalPlayerControlEvent.Seeked -> {
+                        sessionController.reportSeeked(evt.positionMs, evt.isPaused)
+                    }
+                }
+            }
+        }
+    }
+
+    fun bootstrap() {
+        val gen = profileGen.incrementAndGet()
+        scope.launch {
+            _uiState.update { it.copy(isLoadingBootstrap = true) }
+            runCatching {
+                val profiles = repository.listProfiles()
+                val activeProfile = profiles.firstOrNull { it.isActive }
+                    ?: profiles.firstOrNull()
+                    ?: UserProfile("default", "个人空间", true)
+                val kidsActive = isKidsProfile(activeProfile)
+                if (kidsActive) {
+                    prefsStore.setKidsProfileId(activeProfile.id)
+                }
+                repository.setKidsReadonlyBorrowMode(kidsActive)
+                val servers = repository.listServers()
+                val activeServer = servers.firstOrNull { it.isActive } ?: servers.firstOrNull()
+                val caps = activeServer?.let { repository.getBackendCapabilities(it.serverKind) }
+                    ?: BackendCapabilities()
+                val corePrefs = runCatchingCancellable { repository.getAppPreferences() }.getOrDefault(AppPreferences())
+                val recent = prefsStore.getRecentSearches(activeProfile.id)
+                playerEngine.setBufferPreset(corePrefs.defaultBufferPreset)
+                playerEngine.applySubtitleAppearance(corePrefs.subtitleAppearance)
+                playerEngine.setAssLibassEnabled(corePrefs.enableAssLibass)
+                playerEngine.setVideoAspectMode(prefsStore.settings.value.defaultAspectMode)
+                playerEngine.setPreferChineseSubtitle(prefsStore.settings.value.preferChineseSubtitle)
+
+                if (profileGen.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        isLoadingBootstrap = false,
+                        profiles = profiles,
+                        activeProfile = activeProfile,
+                        kidsModeActive = kidsActive,
+                        servers = servers,
+                        activeServer = activeServer,
+                        capabilities = caps,
+                        corePrefs = corePrefs,
+                        recentSearches = recent,
+                        activeSheet = if (servers.isEmpty()) MobileSheet.ADD_SERVER else null,
+                    )
+                }
+                onActiveServerChanged()
+                if (activeServer != null) {
+                    loadHome()
+                    loadServerEndpoints(activeServer.id)
+                    if (corePrefs.autoCheckUpdate) {
+                        scope.launch {
+                            delay(3_500L)
+                            runCatching {
+                                repository.checkAppUpdateAuto(appVersion, appUpdater.preferredAbi)
+                            }.getOrNull()?.takeIf { it.hasUpdate && !it.isDismissed }?.let { info ->
+                                _uiState.update { s -> s.copy(updateInfo = info) }
+                            }
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                if (profileGen.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        isLoadingBootstrap = false,
+                        homeError = redactSensitiveText(err.message ?: "初始化失败，请重试"),
+                    )
+                }
+            }
+        }
+    }
+
+    fun showToast(message: String, isError: Boolean = false) {
+        val safe = redactSensitiveText(message)
+        _uiState.update { it.copy(toastMessage = safe, toastIsError = isError) }
+        toastClearJob?.cancel()
+        toastClearJob = scope.launch {
+            delay(2_800L)
+            _uiState.update { it.copy(toastMessage = null) }
+        }
+    }
+
+    fun dismissToast() {
+        toastClearJob?.cancel()
+        toastClearJob = null
+        _uiState.update { it.copy(toastMessage = null) }
+    }
+
+    fun onNetworkRestored() {
+        val st = _uiState.value
+        if (st.activeServer == null) return
+        when (val r = st.route) {
+            is MobileRoute.Tab -> when (r.tab) {
+                MobileTopTab.HOME -> if (st.homeError != null || st.homeData == null) loadHome()
+                MobileTopTab.LIBRARY -> if (st.libraryError != null) loadLibraryItems(reset = true)
+                else -> Unit
+            }
+            is MobileRoute.Detail -> if (st.detailError != null) loadDetail(r.itemId)
+            else -> Unit
+        }
+    }
+
+    fun requestProtectedAction(action: ParentalGateAction) {
+        if (!_uiState.value.kidsModeActive) {
+            executeProtectedAction(action)
+            return
+        }
+        parentalChallengeCounter += 1
+        val pairs = listOf(3 to 7, 4 to 8, 6 to 7, 5 to 9, 7 to 8, 6 to 9, 4 to 7, 8 to 9)
+        val (a, b) = pairs[parentalChallengeCounter % pairs.size]
+        _uiState.update {
+            it.copy(
+                activeSheet = null,
+                parentalGate = ParentalGateState(leftOperand = a, rightOperand = b, action = action),
+            )
+        }
+    }
+
+    fun submitParentalGateAnswer(rawAnswer: String): Boolean {
+        val gate = _uiState.value.parentalGate ?: return false
+        val parsed = rawAnswer.trim().toIntOrNull()
+        if (parsed != gate.expectedAnswer) {
+            _uiState.update { it.copy(parentalGate = gate.copy(errorMessage = "答案不对，请重新计算")) }
+            return false
+        }
+        _uiState.update { it.copy(parentalGate = null) }
+        executeProtectedAction(gate.action)
+        return true
+    }
+
+    fun dismissParentalGate() {
+        _uiState.update { it.copy(parentalGate = null) }
+    }
+
+    private fun executeProtectedAction(action: ParentalGateAction) {
+        when (action) {
+            ParentalGateAction.EXIT_KIDS_MODE -> switchKidsMode(false)
+            ParentalGateAction.OPEN_SETTINGS -> selectTabInternal(MobileTopTab.SETTINGS)
+            ParentalGateAction.OPEN_ADD_SERVER -> openSheetInternal(MobileSheet.ADD_SERVER)
+        }
+    }
+
+    /**
+     * Launch an async user action (login, verify, push-to-TV, config transfer) on the state
+     * holder's lifecycle-safe scope so configuration changes or sheet recompositions never drop
+     * an in-flight operation.
+     */
+    fun launchAction(block: suspend CoroutineScope.() -> Unit): Job = scope.launch(block = block)
+
+    fun openSheet(sheet: MobileSheet?) {
+        if (sheet == MobileSheet.ADD_SERVER && _uiState.value.kidsModeActive && _uiState.value.servers.isNotEmpty()) {
+            requestProtectedAction(ParentalGateAction.OPEN_ADD_SERVER)
+            return
+        }
+        openSheetInternal(sheet)
+    }
+
+    private fun openSheetInternal(sheet: MobileSheet?) {
+        _uiState.update { it.copy(activeSheet = sheet) }
+        if (sheet == MobileSheet.OTA_UPDATE && _uiState.value.updateInfo == null) {
+            checkForUpdates(manual = true)
+        }
+        if (sheet == MobileSheet.PLAYER_EPISODES) {
+            ensurePlayerSeasonsLoaded()
+        }
+    }
+
+    fun closeSheet() {
+        _uiState.update { it.copy(activeSheet = null) }
+    }
+
+    fun selectTab(tab: MobileTopTab) {
+        if (tab == MobileTopTab.SETTINGS && _uiState.value.kidsModeActive) {
+            requestProtectedAction(ParentalGateAction.OPEN_SETTINGS)
+            return
+        }
+        selectTabInternal(tab)
+    }
+
+    private fun selectTabInternal(tab: MobileTopTab) {
+        if (_uiState.value.route is MobileRoute.Player) {
+            exitPlayer()
+        }
+        _uiState.update {
+            it.copy(
+                route = MobileRoute.Tab(tab),
+                backStack = emptyList(),
+                activeSheet = null,
+            )
+        }
+        when (tab) {
+            MobileTopTab.HOME -> {
+                if (_uiState.value.activeServer != null) {
+                    if (_uiState.value.homeData == null) {
+                        loadHome()
+                    } else if (homeNeedsSilentRefresh) {
+                        homeNeedsSilentRefresh = false
+                        loadHome(silent = true)
+                    }
+                }
+            }
+            MobileTopTab.LIBRARY -> {
+                val libs = _uiState.value.homeData?.libraries.orEmpty()
+                val curLib = _uiState.value.selectedLibraryId ?: libs.firstOrNull()?.id
+                if (curLib != null && (_uiState.value.libraryItems.isEmpty() || _uiState.value.selectedLibraryId != curLib)) {
+                    selectLibrary(curLib)
+                }
+            }
+            MobileTopTab.SETTINGS -> {
+                _uiState.value.activeServer?.id?.let(::loadServerEndpoints)
+            }
+            MobileTopTab.SEARCH -> Unit
+        }
+    }
+
+    fun openDetail(itemId: String) {
+        val current = _uiState.value.route
+        val nextStack = if (current is MobileRoute.Player) {
+            _uiState.value.backStack
+        } else {
+            _uiState.value.backStack + current
+        }
+        _uiState.update {
+            it.copy(
+                route = MobileRoute.Detail(itemId),
+                backStack = nextStack,
+                activeSheet = null,
+            )
+        }
+        loadDetail(itemId)
+    }
+
+    fun openPerson(personId: String, personName: String) {
+        val current = _uiState.value.route
+        _uiState.update {
+            it.copy(
+                route = MobileRoute.Person(personId, personName),
+                backStack = it.backStack + current,
+                activeSheet = null,
+                personName = personName,
+                personLoading = true,
+                personItems = emptyList(),
+            )
+        }
+        val gen = personGen.incrementAndGet()
+        scope.launch {
+            runCatching {
+                repository.getPersonItems(personId, personName, limit = 36)
+            }.onSuccess { items ->
+                if (personGen.get() == gen) {
+                    _uiState.update { it.copy(personLoading = false, personItems = items) }
+                }
+            }.onFailure { err ->
+                if (personGen.get() == gen) {
+                    _uiState.update { it.copy(personLoading = false) }
+                    showToast(err.message ?: "加载演职员作品失败", isError = true)
+                }
+            }
+        }
+    }
+
+    fun navigateBack(): Boolean {
+        val st = _uiState.value
+        if (st.parentalGate != null) {
+            dismissParentalGate()
+            return true
+        }
+        if (st.activeSheet != null) {
+            closeSheet()
+            return true
+        }
+        if (st.route is MobileRoute.Player) {
+            exitPlayer()
+            return true
+        }
+        val stack = st.backStack
+        if (stack.isNotEmpty()) {
+            val prev = stack.last()
+            _uiState.update { it.copy(route = prev, backStack = stack.dropLast(1)) }
+            if (prev is MobileRoute.Detail) {
+                loadDetail(prev.itemId)
+            } else if (prev is MobileRoute.Tab && prev.tab == MobileTopTab.HOME && homeNeedsSilentRefresh) {
+                homeNeedsSilentRefresh = false
+                loadHome(silent = true)
+            }
+            return true
+        }
+        if (st.route is MobileRoute.Tab && (st.route as MobileRoute.Tab).tab != MobileTopTab.HOME) {
+            selectTab(MobileTopTab.HOME)
+            return true
+        }
+        return false
+    }
+
+    fun loadHome(silent: Boolean = false) {
+        val server = _uiState.value.activeServer ?: return
+        val gen = homeGen.incrementAndGet()
+        scope.launch {
+            if (!silent) {
+                _uiState.update { it.copy(homeLoading = true, homeError = null) }
+            }
+            runCatching {
+                repository.getHomeData()
+            }.onSuccess { data ->
+                if (homeGen.get() != gen || _uiState.value.activeServer?.id != server.id) return@launch
+                val firstLibId = _uiState.value.selectedLibraryId ?: data.libraries.firstOrNull()?.id
+                _uiState.update {
+                    it.copy(
+                        homeLoading = false,
+                        homeData = data,
+                        homeError = null,
+                        selectedLibraryId = firstLibId,
+                    )
+                }
+            }.onFailure { err ->
+                if (homeGen.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        homeLoading = false,
+                        homeError = redactSensitiveText(err.message ?: "首页加载失败"),
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectLibrary(libraryId: String) {
+        _uiState.update {
+            it.copy(
+                selectedLibraryId = libraryId,
+                libraryItems = emptyList(),
+                libraryTotalCount = 0,
+                libraryError = null,
+            )
+        }
+        loadLibraryItems(reset = true)
+    }
+
+    fun updateLibrarySort(sort: LibrarySortOption) {
+        _uiState.update { it.copy(librarySort = sort) }
+        loadLibraryItems(reset = true)
+    }
+
+    fun toggleLibraryUnplayed() {
+        _uiState.update { it.copy(libraryUnplayedOnly = !it.libraryUnplayedOnly) }
+        loadLibraryItems(reset = true)
+    }
+
+    fun toggleLibraryFavorites() {
+        _uiState.update { it.copy(libraryFavoritesOnly = !it.libraryFavoritesOnly) }
+        loadLibraryItems(reset = true)
+    }
+
+    fun updateLibraryMinYear(minYear: Int?) {
+        _uiState.update { it.copy(libraryMinYear = minYear) }
+        loadLibraryItems(reset = true)
+    }
+
+    fun loadLibraryItems(reset: Boolean = false) {
+        val st = _uiState.value
+        val libId = st.selectedLibraryId ?: st.homeData?.libraries?.firstOrNull()?.id ?: return
+        val startIndex = if (reset) 0 else st.libraryItems.size
+        if (!reset && st.libraryTotalCount > 0 && st.libraryItems.size >= st.libraryTotalCount) return
+
+        val gen = libraryGen.incrementAndGet()
+        scope.launch {
+            _uiState.update { it.copy(libraryLoading = true, libraryError = null) }
+            val filterList = buildList {
+                if (st.libraryUnplayedOnly) add("IsUnplayed")
+                if (st.libraryFavoritesOnly) add("IsFavorite")
+            }.joinToString(",").takeIf { it.isNotEmpty() }
+
+            runCatching {
+                repository.getLibraryItems(
+                    LibraryQuery(
+                        parentId = libId,
+                        startIndex = startIndex,
+                        limit = 40,
+                        sortBy = st.librarySort.sortBy,
+                        sortOrder = st.librarySort.sortOrder,
+                        filters = filterList,
+                        minYear = st.libraryMinYear,
+                    ),
+                )
+            }.onSuccess { paged ->
+                if (libraryGen.get() != gen) return@launch
+                val merged = if (reset) paged.items else (st.libraryItems + paged.items).distinctBy { it.id }
+                _uiState.update {
+                    it.copy(
+                        libraryLoading = false,
+                        libraryItems = merged,
+                        libraryTotalCount = paged.totalCount,
+                        libraryError = null,
+                    )
+                }
+            }.onFailure { err ->
+                if (libraryGen.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        libraryLoading = false,
+                        libraryError = redactSensitiveText(err.message ?: "片库加载失败"),
+                    )
+                }
+            }
+        }
+    }
+
+    fun updateSearchQuery(raw: String, immediate: Boolean = false) {
+        _uiState.update { it.copy(searchQuery = raw, searchError = null) }
+        searchDebounceJob?.cancel()
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            searchGen.incrementAndGet()
+            _uiState.update { it.copy(searchLoading = false, searchResults = emptyList()) }
+            return
+        }
+        val gen = searchGen.incrementAndGet()
+        searchDebounceJob = scope.launch {
+            if (!immediate) delay(280L)
+            _uiState.update { it.copy(searchLoading = true) }
+            runCatching {
+                repository.searchItems(trimmed, limit = 36)
+            }.onSuccess { list ->
+                if (searchGen.get() != gen) return@launch
+                val updatedRecent = if (immediate && list.isNotEmpty()) {
+                    prefsStore.addRecentSearch(_uiState.value.activeProfile.id, trimmed)
+                } else {
+                    _uiState.value.recentSearches
+                }
+                _uiState.update {
+                    it.copy(
+                        searchLoading = false,
+                        searchResults = list,
+                        recentSearches = updatedRecent,
+                    )
+                }
+            }.onFailure { err ->
+                if (searchGen.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        searchLoading = false,
+                        searchError = redactSensitiveText(err.message ?: "搜索失败"),
+                    )
+                }
+            }
+        }
+    }
+
+    fun commitSearchTerm(term: String) {
+        val clean = term.trim()
+        if (clean.isEmpty()) return
+        val updated = prefsStore.addRecentSearch(_uiState.value.activeProfile.id, clean)
+        _uiState.update { it.copy(recentSearches = updated) }
+        updateSearchQuery(clean, immediate = true)
+    }
+
+    fun clearRecentSearches() {
+        prefsStore.clearRecentSearches(_uiState.value.activeProfile.id)
+        _uiState.update { it.copy(recentSearches = emptyList()) }
+    }
+
+    fun loadDetail(itemId: String) {
+        val gen = detailGen.incrementAndGet()
+        seasonGen.incrementAndGet()
+        scope.launch {
+            _uiState.update {
+                it.copy(
+                    detailLoading = true,
+                    detailError = null,
+                    detailSeasons = emptyList(),
+                    selectedSeasonId = null,
+                    detailEpisodes = emptyList(),
+                )
+            }
+            runCatching {
+                val item = repository.getItemDetail(itemId)
+                val seriesId = if (item.itemType.equals("Series", ignoreCase = true)) {
+                    item.id
+                } else {
+                    item.seriesId
+                }
+                val seasons = if (!seriesId.isNullOrBlank()) {
+                    runCatching { repository.getSeasons(seriesId) }.getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
+                Triple(item, seriesId, seasons)
+            }.onSuccess { (item, seriesId, seasons) ->
+                if (detailGen.get() != gen) return@launch
+                val initialSeasonId = item.seasonId?.takeIf { sid -> seasons.any { it.id == sid } }
+                    ?: seasons.firstOrNull()?.id
+                _uiState.update {
+                    it.copy(
+                        detailLoading = false,
+                        detail = item,
+                        detailSeasons = seasons,
+                        selectedSeasonId = initialSeasonId,
+                    )
+                }
+                if (!seriesId.isNullOrBlank() && !initialSeasonId.isNullOrBlank()) {
+                    selectDetailSeason(seriesId, initialSeasonId)
+                }
+            }.onFailure { err ->
+                if (detailGen.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        detailLoading = false,
+                        detailError = redactSensitiveText(err.message ?: "详情加载失败"),
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectDetailSeason(seriesId: String, seasonId: String) {
+        val gen = seasonGen.incrementAndGet()
+        _uiState.update {
+            it.copy(
+                selectedSeasonId = seasonId,
+                detailEpisodes = emptyList(),
+                detailEpisodesLoading = true,
+                detailEpisodesError = null,
+            )
+        }
+        scope.launch {
+            runCatchingCancellable {
+                repository.getEpisodes(seriesId, seasonId)
+            }.onSuccess { eps ->
+                if (seasonGen.get() == gen) {
+                    _uiState.update {
+                        it.copy(
+                            detailEpisodesLoading = false,
+                            detailEpisodes = eps,
+                            detailEpisodesError = null,
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                if (seasonGen.get() == gen) {
+                    _uiState.update {
+                        it.copy(
+                            detailEpisodesLoading = false,
+                            detailEpisodesError = redactSensitiveText(err.message ?: "分集加载失败"),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun toggleDetailFavorite() {
+        val det = _uiState.value.detail ?: return
+        val targetId = if (det.itemType.equals("Episode", ignoreCase = true) && !det.seriesId.isNullOrBlank()) {
+            det.seriesId!!
+        } else {
+            det.id
+        }
+        val next = !det.isFavorite
+        _uiState.update { st ->
+            st.copy(
+                detail = det.copy(isFavorite = next),
+                homeData = st.homeData?.let { home ->
+                    val nextFavs = if (next) {
+                        if (home.favoriteItems.any { it.id == targetId }) {
+                            home.favoriteItems
+                        } else {
+                            listOf(
+                                MediaCard(
+                                    id = targetId,
+                                    title = det.title,
+                                    itemType = det.itemType,
+                                    year = det.year,
+                                    rating = det.rating,
+                                    posterUrl = det.posterUrl,
+                                    backdropUrl = det.backdropUrl,
+                                    subtitle = det.genres.firstOrNull(),
+                                    durationMs = det.durationMs,
+                                    resumePositionMs = det.resumePositionMs,
+                                    playedPercentage = det.playedPercentage,
+                                ),
+                            ) + home.favoriteItems
+                        }
+                    } else {
+                        home.favoriteItems.filterNot { it.id == targetId }
+                    }
+                    home.copy(favoriteItems = nextFavs)
+                },
+            )
+        }
+        scope.launch {
+            runCatchingCancellable {
+                repository.setItemFavorite(targetId, next)
+            }.onSuccess {
+                homeNeedsSilentRefresh = true
+                showToast(if (next) "已加入收藏" else "已取消收藏")
+            }.onFailure { err ->
+                _uiState.update { it.copy(detail = det) }
+                showToast(err.message ?: "收藏操作失败", isError = true)
+            }
+        }
+    }
+
+    /**
+     * Toggle played status while preserving original playback progress so undoing "Mark Watched"
+     * cleanly restores the user's exact previous timestamp.
+     */
+    fun toggleDetailPlayed() {
+        val det = _uiState.value.detail ?: return
+        val serverId = _uiState.value.activeServer?.id ?: return
+        val profileId = _uiState.value.activeProfile.id
+        val nextPlayed = !det.isPlayed
+
+        if (nextPlayed) {
+            prefsStore.saveWatchedRestoreSnapshot(
+                profileId = profileId,
+                serverId = serverId,
+                snapshot = WatchedRestoreSnapshot(
+                    itemId = det.id,
+                    previousResumeMs = det.resumePositionMs,
+                    previousPlayedPercentage = det.playedPercentage,
+                ),
+            )
+            _uiState.update {
+                it.copy(
+                    detail = det.copy(
+                        isPlayed = true,
+                        resumePositionMs = 0L,
+                        playedPercentage = 100.0,
+                    ),
+                )
+            }
+        } else {
+            val restored = prefsStore.takeWatchedRestoreSnapshot(profileId, serverId, det.id)
+            _uiState.update {
+                it.copy(
+                    detail = det.copy(
+                        isPlayed = false,
+                        resumePositionMs = restored?.previousResumeMs ?: 0L,
+                        playedPercentage = restored?.previousPlayedPercentage ?: 0.0,
+                    ),
+                )
+            }
+        }
+
+        scope.launch {
+            runCatchingCancellable {
+                repository.setItemPlayed(det.id, nextPlayed)
+                if (!nextPlayed) {
+                    val restoredPos = _uiState.value.detail?.resumePositionMs ?: 0L
+                    if (restoredPos > 0L) {
+                        val srcId = det.preferredMediaSourceId ?: det.mediaSources.firstOrNull()?.id ?: det.id
+                        repository.recordOfflineCachedPlaybackProgress(
+                            serverId = serverId,
+                            itemId = det.id,
+                            mediaSourceId = srcId,
+                            positionMs = restoredPos,
+                            durationMs = det.durationMs,
+                            isStopped = true,
+                            clientSeq = repository.allocateClientPlaybackSeq(),
+                        )
+                    }
+                }
+            }.onSuccess {
+                val restoredPos = _uiState.value.detail?.resumePositionMs ?: 0L
+                val msg = if (nextPlayed) {
+                    "已标记为观看完成"
+                } else if (restoredPos > 0L) {
+                    "已撤销已看，恢复进度至 ${formatMobileTimeMs(restoredPos)}"
+                } else {
+                    "已取消已看标记"
+                }
+                // Update in-memory home cards immediately without firing a 7-request home reload storm.
+                _uiState.update { st ->
+                    val updatedPct = if (nextPlayed) 100.0 else (st.detail?.playedPercentage ?: 0.0)
+                    val updatedResume = if (nextPlayed) 0L else restoredPos
+                    fun patchCard(c: MediaCard): MediaCard =
+                        if (c.id == det.id) c.copy(playedPercentage = updatedPct, resumePositionMs = updatedResume) else c
+                    st.copy(
+                        homeData = st.homeData?.let { h ->
+                            h.copy(
+                                resumeItems = if (nextPlayed) {
+                                    h.resumeItems.filterNot { it.id == det.id }
+                                } else {
+                                    h.resumeItems.map(::patchCard)
+                                },
+                                favoriteItems = h.favoriteItems.map(::patchCard),
+                                latestSections = h.latestSections.map { sec ->
+                                    sec.copy(items = sec.items.map(::patchCard))
+                                },
+                            )
+                        },
+                        libraryItems = st.libraryItems.map(::patchCard),
+                    )
+                }
+                homeNeedsSilentRefresh = true
+                showToast(msg)
+            }.onFailure { err ->
+                _uiState.update { it.copy(detail = det) }
+                showToast(err.message ?: "更新观看状态失败", isError = true)
+            }
+        }
+    }
+
+    fun startOfflineDownloadForDetail(episode: EpisodeItem? = null) {
+        val det = _uiState.value.detail ?: return
+        val server = _uiState.value.activeServer ?: return
+        val profile = _uiState.value.activeProfile
+        val blockedMsg = offlineManager.startOrResumeDownload(
+            profileId = profile.id,
+            serverId = server.id,
+            itemId = det.id,
+            episodeId = episode?.id,
+            mediaSourceId = det.preferredMediaSourceId ?: det.mediaSources.firstOrNull()?.id,
+            title = det.title,
+            subtitle = episode?.let {
+                val s = it.seasonNumber ?: 1
+                val e = it.episodeNumber ?: 1
+                "S${s}E${e} · ${it.title}"
+            },
+            posterUrl = episode?.posterUrl ?: det.posterUrl,
+            durationMs = episode?.durationMs ?: det.durationMs,
+        )
+        if (blockedMsg != null) {
+            showToast(blockedMsg, isError = true)
+        } else {
+            showToast("已加入离线缓存队列")
+        }
+    }
+
+    // ======================== Playback Session ========================
+
+    fun playItem(
+        itemId: String,
+        mediaSourceId: String? = null,
+        startFromBeginning: Boolean = false,
+    ) {
+        val current = _uiState.value.route
+        val nextStack = if (current is MobileRoute.Player) {
+            _uiState.value.backStack
+        } else {
+            _uiState.value.backStack + current
+        }
+        val gen = playbackGen.incrementAndGet()
+        playerSeasonGen.incrementAndGet()
+        subtitleOpJob?.cancel()
+        subtitleOpJob = null
+        introUndoClearJob?.cancel()
+        introUndoClearJob = null
+        _uiState.update {
+            it.copy(
+                route = MobileRoute.Player(itemId = itemId, mediaSourceId = mediaSourceId),
+                backStack = nextStack,
+                activeSheet = null,
+                playerLoading = true,
+                playerError = null,
+                playingOfflineRecord = null,
+                remoteSubtitleCandidates = emptyList(),
+                remoteSubtitleSearching = false,
+                lastIntroSkipPositionMs = null,
+            )
+        }
+
+        scope.launch {
+            runCatchingCancellable {
+                val maxBitrate = resolveCellularMaxBitrateBps()
+                val resolvedPlan = sessionController.resolvePlaybackManaged(
+                    itemId = itemId,
+                    mediaSourceId = mediaSourceId,
+                    maxBitrateBps = maxBitrate,
+                )
+                val enrichedPlan = attachIsolatedLocalSubtitles(resolvedPlan)
+                val epCtx = runCatchingCancellable { repository.getEpisodePlaybackContext(itemId) }
+                    .getOrDefault(EpisodePlaybackContext())
+                enrichedPlan to epCtx
+            }.onSuccess { (plan, epCtx) ->
+                if (playbackGen.get() != gen || _uiState.value.route !is MobileRoute.Player) {
+                    sessionController.revokeDiscardedPlan(plan)
+                    return@launch
+                }
+                val startPos = if (startFromBeginning) 0L else plan.resumePositionMs
+                val localSubs = queryLocalSubtitlesForPlan(plan)
+                _uiState.update {
+                    it.copy(
+                        playerLoading = false,
+                        playerError = null,
+                        activePlan = plan,
+                        episodeContext = epCtx,
+                        playerLocalSubtitles = localSubs,
+                        playerSeasons = emptyList(),
+                        playerSelectedSeasonId = epCtx.seasonId,
+                        playerSeasonEpisodes = epCtx.seasonEpisodes,
+                        playerSeasonEpisodesLoading = false,
+                        playerSeasonEpisodesError = null,
+                    )
+                }
+                playerEngine.setPreferChineseSubtitle(_uiState.value.mobileSettings.preferChineseSubtitle)
+                playerEngine.setVideoAspectMode(_uiState.value.aspectMode)
+                playerEngine.setVideoTrackDisabled(_uiState.value.audioOnlyMode)
+                sessionController.startSession(plan, startPos, autoPlay = true)
+                startPeriodicProgressReporter()
+            }.onFailure { err ->
+                if (playbackGen.get() != gen) return@launch
+                _uiState.update {
+                    it.copy(
+                        playerLoading = false,
+                        playerError = redactSensitiveText(err.message ?: "无法解析播放地址"),
+                    )
+                }
+            }
+        }
+    }
+
+    fun playOfflineRecord(record: OfflineDownloadRecord) {
+        val latestRecord = offlineManager.findRecord(
+            profileId = record.profileId,
+            serverId = record.serverId,
+            itemId = record.itemId,
+            episodeId = record.episodeId,
+        ) ?: record
+        val plan = offlineManager.buildOfflinePlaybackPlan(latestRecord)
+        if (plan == null) {
+            showToast("本地缓存文件不可用，请重新缓存", isError = true)
+            return
+        }
+        val current = _uiState.value.route
+        val nextStack = if (current is MobileRoute.Player) {
+            _uiState.value.backStack
+        } else {
+            _uiState.value.backStack + current
+        }
+        playbackGen.incrementAndGet()
+        playerSeasonGen.incrementAndGet()
+        subtitleOpJob?.cancel()
+        subtitleOpJob = null
+        val enriched = attachIsolatedLocalSubtitles(plan)
+        val localSubs = queryLocalSubtitlesForPlan(enriched)
+        _uiState.update {
+            it.copy(
+                route = MobileRoute.Player(itemId = plan.itemId, offlineRecordKey = latestRecord.key),
+                backStack = nextStack,
+                activeSheet = null,
+                playerLoading = false,
+                playerError = null,
+                activePlan = enriched,
+                playingOfflineRecord = latestRecord,
+                episodeContext = EpisodePlaybackContext(),
+                playerLocalSubtitles = localSubs,
+                remoteSubtitleCandidates = emptyList(),
+                remoteSubtitleSearching = false,
+                lastIntroSkipPositionMs = null,
+            )
+        }
+        playerEngine.setPreferChineseSubtitle(_uiState.value.mobileSettings.preferChineseSubtitle)
+        playerEngine.setVideoAspectMode(_uiState.value.aspectMode)
+        playerEngine.setVideoTrackDisabled(_uiState.value.audioOnlyMode)
+        playerEngine.load(enriched, startPositionMs = enriched.resumePositionMs, autoPlay = true)
+        startPeriodicProgressReporter()
+    }
+
+    fun switchPlaybackSource(mediaSourceId: String) {
+        val plan = _uiState.value.activePlan ?: return
+        if (plan.mediaSourceId == mediaSourceId) return
+        val resumeMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
+        val gen = playbackGen.incrementAndGet()
+        subtitleOpJob?.cancel()
+        subtitleOpJob = null
+        _uiState.update { it.copy(playerLoading = true, activeSheet = null) }
+        scope.launch {
+            runCatchingCancellable {
+                val next = sessionController.resolvePlaybackManaged(
+                    itemId = plan.itemId,
+                    mediaSourceId = mediaSourceId,
+                    maxBitrateBps = resolveCellularMaxBitrateBps(),
+                )
+                attachIsolatedLocalSubtitles(next)
+            }.onSuccess { nextPlan ->
+                if (playbackGen.get() != gen || _uiState.value.route !is MobileRoute.Player) {
+                    sessionController.revokeDiscardedPlan(nextPlan)
+                    return@launch
+                }
+                val localSubs = queryLocalSubtitlesForPlan(nextPlan)
+                _uiState.update {
+                    it.copy(
+                        playerLoading = false,
+                        activePlan = nextPlan,
+                        playerLocalSubtitles = localSubs,
+                    )
+                }
+                sessionController.startSession(nextPlan, resumeMs, autoPlay = true)
+                showToast("已无缝切换片源版本")
+            }.onFailure { err ->
+                if (playbackGen.get() == gen) {
+                    _uiState.update { it.copy(playerLoading = false) }
+                    showToast(err.message ?: "切换片源失败", isError = true)
+                }
+            }
+        }
+    }
+
+    fun importLocalSubtitleForActivePlayback(uri: android.net.Uri) {
+        val plan = _uiState.value.activePlan ?: return
+        val expectedGen = playbackGen.get()
+        val profileId = _uiState.value.activeProfile.id
+        val serverId = plan.serverId ?: _uiState.value.activeServer?.id ?: "offline"
+        subtitleOpJob?.cancel()
+        subtitleOpJob = scope.launch {
+            val res = localSubtitleStore.importFromUri(
+                uri = uri,
+                profileId = profileId,
+                serverId = serverId,
+                itemId = plan.seriesId ?: plan.itemId,
+                episodeId = if (!plan.seriesId.isNullOrBlank()) plan.itemId else null,
+                sourceId = plan.mediaSourceId,
+            )
+            if (playbackGen.get() != expectedGen ||
+                _uiState.value.route !is MobileRoute.Player ||
+                _uiState.value.activePlan?.itemId != plan.itemId
+            ) {
+                return@launch
+            }
+            res.onSuccess { added ->
+                val resumeMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
+                val wasPlaying = playerEngine.state.value.playWhenReady
+                val updatedPlan = attachIsolatedLocalSubtitles(plan)
+                val localSubs = queryLocalSubtitlesForPlan(updatedPlan)
+                _uiState.update { it.copy(activePlan = updatedPlan, playerLocalSubtitles = localSubs) }
+                if (_uiState.value.playingOfflineRecord != null) {
+                    playerEngine.load(updatedPlan, resumeMs, autoPlay = wasPlaying)
+                } else {
+                    sessionController.startSession(updatedPlan, resumeMs, autoPlay = wasPlaying)
+                }
+                showToast("已导入并挂载本地字幕：${added.label}")
+            }.onFailure { err ->
+                showToast(err.message ?: "导入字幕失败", isError = true)
+            }
+        }
+    }
+
+    fun searchRemoteSubtitles(language: String = "chi") {
+        val plan = _uiState.value.activePlan ?: return
+        if (!_uiState.value.capabilities.supportsRemoteSubtitleSearch) {
+            showToast("当前服务器协议不支持在线字幕搜索", isError = true)
+            return
+        }
+        val expectedGen = playbackGen.get()
+        subtitleOpJob?.cancel()
+        _uiState.update { it.copy(remoteSubtitleSearching = true) }
+        subtitleOpJob = scope.launch {
+            runCatchingCancellable {
+                repository.searchRemoteSubtitles(plan.itemId, language)
+            }.onSuccess { list ->
+                if (playbackGen.get() != expectedGen || _uiState.value.route !is MobileRoute.Player) {
+                    return@launch
+                }
+                _uiState.update { it.copy(remoteSubtitleSearching = false, remoteSubtitleCandidates = list) }
+                if (list.isEmpty()) showToast("未搜索到匹配的外挂字幕")
+            }.onFailure { err ->
+                if (playbackGen.get() == expectedGen) {
+                    _uiState.update { it.copy(remoteSubtitleSearching = false) }
+                    showToast(err.message ?: "搜索外挂字幕失败", isError = true)
+                }
+            }
+        }
+    }
+
+    fun downloadAndReloadRemoteSubtitle(candidate: RemoteSubtitleCandidate) {
+        val plan = _uiState.value.activePlan ?: return
+        val expectedGen = playbackGen.get()
+        val resumeMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
+        val wasPlaying = playerEngine.state.value.playWhenReady
+        subtitleOpJob?.cancel()
+        subtitleOpJob = scope.launch {
+            runCatchingCancellable {
+                repository.downloadRemoteSubtitle(plan.itemId, candidate.id)
+                if (playbackGen.get() != expectedGen ||
+                    _uiState.value.route !is MobileRoute.Player ||
+                    _uiState.value.activePlan?.itemId != plan.itemId
+                ) {
+                    return@runCatchingCancellable null
+                }
+                val reloaded = sessionController.resolvePlaybackManaged(
+                    itemId = plan.itemId,
+                    mediaSourceId = plan.mediaSourceId,
+                    maxBitrateBps = resolveCellularMaxBitrateBps(),
+                )
+                attachIsolatedLocalSubtitles(reloaded)
+            }.onSuccess { reloaded ->
+                if (reloaded == null) return@launch
+                if (playbackGen.get() != expectedGen ||
+                    _uiState.value.route !is MobileRoute.Player ||
+                    _uiState.value.activePlan?.itemId != plan.itemId
+                ) {
+                    sessionController.revokeDiscardedPlan(reloaded)
+                    return@launch
+                }
+                _uiState.update { it.copy(activePlan = reloaded) }
+                sessionController.startSession(reloaded, resumeMs, autoPlay = wasPlaying)
+                showToast("已下载并挂载字幕：${candidate.name}")
+            }.onFailure { err ->
+                if (playbackGen.get() == expectedGen) {
+                    showToast(err.message ?: "下载字幕失败", isError = true)
+                }
+            }
+        }
+    }
+
+    fun triggerIntroSkip(targetPositionMs: Long, isAutomatic: Boolean) {
+        val prevMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
+        playerEngine.seekTo(targetPositionMs)
+        sessionController.reportSeeked(targetPositionMs, isPaused = !playerEngine.state.value.playWhenReady)
+        if (isAutomatic) {
+            _uiState.update { it.copy(lastIntroSkipPositionMs = prevMs) }
+            introUndoClearJob?.cancel()
+            introUndoClearJob = scope.launch {
+                delay(5_500L)
+                _uiState.update { it.copy(lastIntroSkipPositionMs = null) }
+            }
+        } else {
+            _uiState.update { it.copy(lastIntroSkipPositionMs = null) }
+            showToast("已跳过片头")
+        }
+    }
+
+    fun undoIntroSkip() {
+        val prevMs = _uiState.value.lastIntroSkipPositionMs ?: return
+        introUndoClearJob?.cancel()
+        introUndoClearJob = null
+        _uiState.update { it.copy(lastIntroSkipPositionMs = null) }
+        playerEngine.seekTo(prevMs)
+        sessionController.reportSeeked(prevMs, isPaused = !playerEngine.state.value.playWhenReady)
+        showToast("已撤销跳过，回到 ${formatMobileTimeMs(prevMs)}")
+    }
+
+    fun toggleAudioOnlyMode() {
+        val next = !_uiState.value.audioOnlyMode
+        _uiState.update { it.copy(audioOnlyMode = next) }
+        playerEngine.setVideoTrackDisabled(next)
+        showToast(if (next) "已切至仅音频听剧（画面已暂停省电）" else "已恢复视频画面")
+    }
+
+    fun toggleScreenLock() {
+        val next = !_uiState.value.screenLocked
+        _uiState.update { it.copy(screenLocked = next, activeSheet = if (next) null else it.activeSheet) }
+    }
+
+    fun setAspectMode(mode: VideoAspectMode) {
+        _uiState.update { it.copy(aspectMode = mode) }
+        prefsStore.updateSettings { it.copy(defaultAspectMode = mode) }
+        playerEngine.setVideoAspectMode(mode)
+    }
+
+    fun setSleepTimer(preset: SleepTimerPreset) {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        val mins = preset.durationMinutes
+        _uiState.update {
+            it.copy(
+                sleepTimerPreset = preset,
+                sleepTimerRemainingSec = mins?.times(60),
+            )
+        }
+        if (mins != null && mins > 0) {
+            sleepTimerJob = scope.launch {
+                var remaining = mins * 60
+                while (remaining > 0) {
+                    delay(1_000L)
+                    remaining -= 1
+                    _uiState.update { it.copy(sleepTimerRemainingSec = remaining) }
+                }
+                playerEngine.pause()
+                sessionController.reportPaused(isPaused = true)
+                _uiState.update {
+                    it.copy(sleepTimerPreset = SleepTimerPreset.OFF, sleepTimerRemainingSec = null)
+                }
+                showToast("定时关闭已触发，已暂停并保存进度")
+            }
+        }
+    }
+
+    fun handlePlaybackEnded() {
+        val st = _uiState.value
+        if (st.sleepTimerPreset.stopAtEpisodeEnd) {
+            setSleepTimer(SleepTimerPreset.OFF)
+            showToast("本集已播完，按定时设置自动停止")
+            return
+        }
+        val nextEp = st.episodeContext.nextEpisode
+        if (st.corePrefs.autoPlayNextEpisode && nextEp != null && st.playingOfflineRecord == null) {
+            playItem(nextEp.id)
+            showToast("正在连播下一集：${nextEp.title}")
+        }
+    }
+
+    fun saveTrackMemory(audioTrackId: String? = null, subtitleTrackId: String? = null, subtitleOff: Boolean = false) {
+        val plan = _uiState.value.activePlan ?: return
+        if (_uiState.value.playingOfflineRecord != null) return
+        val catalog = playerEngine.tracks.value
+        val audio = audioTrackId?.let { id -> catalog.audioTracks.firstOrNull { it.id == id } }
+        val sub = subtitleTrackId?.let { id -> catalog.subtitleTracks.firstOrNull { it.id == id } }
+        scope.launch {
+            runCatching {
+                repository.savePlaybackSelection(
+                    PlaybackSelectionMemoryInput(
+                        itemId = plan.itemId,
+                        seriesId = plan.seriesId,
+                        updateAudio = audio != null,
+                        audioLanguage = audio?.language,
+                        audioLabel = audio?.label,
+                        audioCodec = audio?.codec,
+                        audioTrackIndex = audio?.streamIndex,
+                        updateSubtitle = subtitleOff || sub != null,
+                        subtitleMode = if (subtitleOff) "off" else if (sub != null) "on" else null,
+                        subtitleLanguage = sub?.language,
+                        subtitleLabel = sub?.label,
+                        subtitleCodec = sub?.codec,
+                        subtitleTrackIndex = sub?.streamIndex,
+                        subtitleExternalId = sub?.formatId,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun ensurePlayerSeasonsLoaded() {
+        val seriesId = _uiState.value.activePlan?.seriesId
+            ?: _uiState.value.episodeContext.seriesId
+            ?: return
+        if (_uiState.value.playerSeasons.isNotEmpty()) return
+        val expectedPlaybackGen = playbackGen.get()
+        val gen = playerSeasonGen.incrementAndGet()
+        scope.launch {
+            runCatchingCancellable { repository.getSeasons(seriesId) }.onSuccess { seasons ->
+                if (playbackGen.get() != expectedPlaybackGen || playerSeasonGen.get() != gen) return@launch
+                val curSeason = _uiState.value.playerSelectedSeasonId ?: seasons.firstOrNull()?.id
+                _uiState.update {
+                    it.copy(
+                        playerSeasons = seasons,
+                        playerSelectedSeasonId = curSeason,
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectPlayerSeason(seasonId: String) {
+        val seriesId = _uiState.value.activePlan?.seriesId
+            ?: _uiState.value.episodeContext.seriesId
+            ?: return
+        val expectedPlaybackGen = playbackGen.get()
+        val gen = playerSeasonGen.incrementAndGet()
+        _uiState.update {
+            it.copy(
+                playerSelectedSeasonId = seasonId,
+                playerSeasonEpisodes = emptyList(),
+                playerSeasonEpisodesLoading = true,
+                playerSeasonEpisodesError = null,
+            )
+        }
+        scope.launch {
+            runCatchingCancellable { repository.getEpisodes(seriesId, seasonId) }.onSuccess { eps ->
+                if (playbackGen.get() == expectedPlaybackGen && playerSeasonGen.get() == gen) {
+                    _uiState.update {
+                        it.copy(
+                            playerSeasonEpisodesLoading = false,
+                            playerSeasonEpisodes = eps,
+                            playerSeasonEpisodesError = null,
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                if (playbackGen.get() == expectedPlaybackGen && playerSeasonGen.get() == gen) {
+                    _uiState.update {
+                        it.copy(
+                            playerSeasonEpisodesLoading = false,
+                            playerSeasonEpisodesError = redactSensitiveText(err.message ?: "分集加载失败"),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun setPipState(inPip: Boolean) {
+        _uiState.update { it.copy(isInPipMode = inPip, activeSheet = if (inPip) null else it.activeSheet) }
+    }
+
+    fun exitPlayer() {
+        // Disable auto-PiP synchronously BEFORE tearing down player so leaving the app right after
+        // closing the player can never pull Detail/Home into PiP.
+        onPlaybackExitSync()
+        playbackGen.incrementAndGet()
+        playerSeasonGen.incrementAndGet()
+        subtitleOpJob?.cancel()
+        subtitleOpJob = null
+        introUndoClearJob?.cancel()
+        introUndoClearJob = null
+        progressReportJob?.cancel()
+        progressReportJob = null
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+
+        val offlineRec = _uiState.value.playingOfflineRecord
+        val posMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
+        if (offlineRec != null) {
+            offlineManager.updatePlaybackProgress(offlineRec.key, posMs)
+            playerEngine.release()
+            scope.launch {
+                runCatchingCancellable {
+                    repository.recordOfflineCachedPlaybackProgress(
+                        serverId = offlineRec.serverId,
+                        itemId = offlineRec.episodeId ?: offlineRec.itemId,
+                        mediaSourceId = offlineRec.mediaSourceId.ifEmpty { "offline-local" },
+                        positionMs = posMs,
+                        durationMs = offlineRec.durationMs,
+                        isStopped = true,
+                        clientSeq = repository.allocateClientPlaybackSeq(),
+                    )
+                }
+            }
+        } else {
+            sessionController.finishSession(releaseEngine = true)
+        }
+
+        val stack = _uiState.value.backStack
+        val target = stack.lastOrNull() ?: MobileRoute.Tab(MobileTopTab.HOME)
+        _uiState.update {
+            it.copy(
+                route = target,
+                backStack = if (stack.isNotEmpty()) stack.dropLast(1) else emptyList(),
+                activeSheet = null,
+                activePlan = null,
+                playingOfflineRecord = null,
+                playerLoading = false,
+                playerError = null,
+                remoteSubtitleCandidates = emptyList(),
+                remoteSubtitleSearching = false,
+                audioOnlyMode = false,
+                screenLocked = false,
+                sleepTimerPreset = SleepTimerPreset.OFF,
+                sleepTimerRemainingSec = null,
+                lastIntroSkipPositionMs = null,
+            )
+        }
+        scope.launch {
+            sessionController.awaitFinalization(1_500L)
+            if (target is MobileRoute.Detail) {
+                loadDetail(target.itemId)
+            } else {
+                loadHome(silent = true)
+            }
+        }
+    }
+
+    // ======================== Server, Profile & Multi-Device ========================
+
+    suspend fun addAndLoginServer(request: ServerLoginRequest): Result<ServerProfile> = runCatching {
+        // Mobile strictly strips per-server proxy: always follows system network stack.
+        val sanitized = request.copy(proxyUrl = null)
+        val profile = repository.addAndLoginServer(sanitized)
+        refreshServersAndReload(profile)
+        profile
+    }
+
+    suspend fun verifyServer(url: String, kind: ServerKind) = runCatching {
+        repository.verifyServer(url, kind, proxyUrl = null)
+    }
+
+    suspend fun startPlexOAuth(): Result<PlexPinInfo> = runCatching {
+        repository.startPlexPinAuth(proxyUrl = null)
+    }
+
+    fun startPollingPlexOAuth(
+        pinId: Long,
+        onConnected: (ServerProfile) -> Unit,
+        onError: (String) -> Unit,
+    ) {
+        plexPollJob?.cancel()
+        plexPollJob = scope.launch {
+            repeat(60) {
+                delay(2_000L)
+                val token = runCatching { repository.pollPlexPinAuth(pinId, proxyUrl = null) }.getOrNull()
+                if (!token.isNullOrBlank()) {
+                    val discovered: List<PlexDiscoveredServer> = runCatching {
+                        repository.discoverPlexServers(token)
+                    }.getOrDefault(emptyList())
+                    val best = discovered.firstOrNull { it.isLocal } ?: discovered.firstOrNull()
+                    if (best == null) {
+                        onError("Plex 授权成功，但未发现可用媒体服务器")
+                        return@launch
+                    }
+                    addAndLoginServer(
+                        ServerLoginRequest(
+                            serverKind = ServerKind.PLEX,
+                            serverUrl = best.preferredUri,
+                            username = "Plex",
+                            password = token,
+                            displayName = best.name,
+                            proxyUrl = null,
+                        ),
+                    ).onSuccess { srv ->
+                        onConnected(srv)
+                    }.onFailure { err ->
+                        onError(redactSensitiveText(err.message ?: "连接 Plex 服务器失败"))
+                    }
+                    return@launch
+                }
+            }
+            onError("Plex 浏览器授权超时，请重新发起")
+        }
+    }
+
+    fun stopPollingPlexOAuth() {
+        plexPollJob?.cancel()
+        plexPollJob = null
+    }
+
+    fun switchServer(serverId: String) {
+        if (_uiState.value.activeServer?.id == serverId) {
+            closeSheet()
+            return
+        }
+        val gen = serverSwitchGen.incrementAndGet()
+        endpointGen.incrementAndGet()
+        searchDebounceJob?.cancel()
+        serverSwitchJob?.cancel()
+        serverSwitchJob = scope.launch {
+            runCatchingCancellable {
+                repository.switchActiveServer(serverId)
+                val servers = repository.listServers()
+                val active = servers.firstOrNull { it.id == serverId } ?: servers.firstOrNull()
+                active to servers
+            }.onSuccess { (active, servers) ->
+                if (serverSwitchGen.get() != gen) return@launch
+                val caps = active?.let { repository.getBackendCapabilities(it.serverKind) }
+                    ?: BackendCapabilities()
+                homeGen.incrementAndGet()
+                libraryGen.incrementAndGet()
+                detailGen.incrementAndGet()
+                seasonGen.incrementAndGet()
+                searchGen.incrementAndGet()
+                _uiState.update {
+                    it.copy(
+                        route = MobileRoute.Tab(MobileTopTab.HOME),
+                        backStack = emptyList(),
+                        servers = servers,
+                        activeServer = active,
+                        capabilities = caps,
+                        homeData = null,
+                        homeError = null,
+                        selectedLibraryId = null,
+                        libraryItems = emptyList(),
+                        libraryTotalCount = 0,
+                        libraryError = null,
+                        searchQuery = "",
+                        searchLoading = false,
+                        searchResults = emptyList(),
+                        detail = null,
+                        detailSeasons = emptyList(),
+                        detailEpisodes = emptyList(),
+                        serverEndpoints = emptyList(),
+                        routeProbeResults = emptyList(),
+                        activeSheet = null,
+                    )
+                }
+                onActiveServerChanged()
+                active?.let {
+                    loadHome()
+                    loadServerEndpoints(it.id)
+                    showToast("已切换至 ${it.name}")
+                }
+            }.onFailure { err ->
+                if (serverSwitchGen.get() == gen) {
+                    showToast(err.message ?: "切换服务器失败", isError = true)
+                }
+            }
+        }
+    }
+
+    fun removeServer(serverId: String) {
+        serverSwitchGen.incrementAndGet()
+        endpointGen.incrementAndGet()
+        scope.launch {
+            runCatchingCancellable {
+                repository.removeServer(serverId)
+                repository.listServers()
+            }.onSuccess { remaining ->
+                val nextActive = remaining.firstOrNull { it.isActive } ?: remaining.firstOrNull()
+                val caps = nextActive?.let { repository.getBackendCapabilities(it.serverKind) }
+                    ?: BackendCapabilities()
+                homeGen.incrementAndGet()
+                libraryGen.incrementAndGet()
+                detailGen.incrementAndGet()
+                _uiState.update {
+                    it.copy(
+                        route = if (remaining.isEmpty()) MobileRoute.Tab(MobileTopTab.HOME) else it.route,
+                        backStack = if (remaining.isEmpty()) emptyList() else it.backStack,
+                        servers = remaining,
+                        activeServer = nextActive,
+                        capabilities = caps,
+                        homeData = null,
+                        selectedLibraryId = null,
+                        libraryItems = emptyList(),
+                        detail = null,
+                        serverEndpoints = emptyList(),
+                        routeProbeResults = emptyList(),
+                        activeSheet = if (remaining.isEmpty()) MobileSheet.ADD_SERVER else it.activeSheet,
+                    )
+                }
+                onActiveServerChanged()
+                if (nextActive != null) {
+                    loadHome()
+                    loadServerEndpoints(nextActive.id)
+                }
+                showToast("已移除服务器")
+            }.onFailure { err ->
+                showToast(err.message ?: "删除服务器失败", isError = true)
+            }
+        }
+    }
+
+    /**
+     * Switch between Personal Space and Kids Mode (strict 4-way isolation: library, progress,
+     * favorites, and offline cache isolated by active Rust UserProfile id).
+     * Atomically resets navigation stack, search query, detail, and season state so zero personal
+     * space content can ever leak across profiles.
+     */
+    fun switchKidsMode(enableKids: Boolean) {
+        if (_uiState.value.route is MobileRoute.Player) {
+            exitPlayer()
+        }
+        val gen = profileGen.incrementAndGet()
+        serverSwitchGen.incrementAndGet()
+        endpointGen.incrementAndGet()
+        searchDebounceJob?.cancel()
+        searchDebounceJob = null
+        scope.launch {
+            runCatchingCancellable {
+                val all = repository.listProfiles()
+                val targetProfile = if (enableKids) {
+                    val found = all.firstOrNull(::isKidsProfile)
+                        ?: repository.createProfile(KIDS_PROFILE_NAME)
+                    prefsStore.setKidsProfileId(found.id)
+                    found
+                } else {
+                    all.firstOrNull { !isKidsProfile(it) } ?: all.first()
+                }
+                repository.setKidsReadonlyBorrowMode(enableKids)
+                profileCoordinator.switchAndLoadProfile(targetProfile.id)
+            }.onSuccess { outcome ->
+                if (profileGen.get() != gen) return@launch
+                prefsStore.updateSettings { it.copy(kidsModeEnabled = enableKids) }
+                val activeServer = outcome.servers.firstOrNull { it.isActive } ?: outcome.servers.firstOrNull()
+                val caps = activeServer?.let { repository.getBackendCapabilities(it.serverKind) }
+                    ?: BackendCapabilities()
+                playerEngine.setBufferPreset(outcome.preferences.defaultBufferPreset)
+                playerEngine.applySubtitleAppearance(outcome.preferences.subtitleAppearance)
+                playerEngine.setAssLibassEnabled(outcome.preferences.enableAssLibass)
+                playerEngine.setPreferChineseSubtitle(prefsStore.settings.value.preferChineseSubtitle)
+
+                homeGen.incrementAndGet()
+                libraryGen.incrementAndGet()
+                detailGen.incrementAndGet()
+                seasonGen.incrementAndGet()
+                searchGen.incrementAndGet()
+                personGen.incrementAndGet()
+                _uiState.update {
+                    it.copy(
+                        route = MobileRoute.Tab(MobileTopTab.HOME),
+                        backStack = emptyList(),
+                        parentalGate = null,
+                        profiles = outcome.profiles,
+                        activeProfile = outcome.activeProfile,
+                        kidsModeActive = enableKids,
+                        servers = outcome.servers,
+                        activeServer = activeServer,
+                        capabilities = caps,
+                        corePrefs = outcome.preferences,
+                        homeData = null,
+                        homeLoading = false,
+                        homeError = null,
+                        selectedLibraryId = null,
+                        libraryLoading = false,
+                        libraryItems = emptyList(),
+                        libraryTotalCount = 0,
+                        libraryError = null,
+                        searchQuery = "",
+                        searchLoading = false,
+                        searchResults = emptyList(),
+                        searchError = null,
+                        recentSearches = prefsStore.getRecentSearches(outcome.activeProfile.id),
+                        detailLoading = false,
+                        detail = null,
+                        detailError = null,
+                        detailSeasons = emptyList(),
+                        selectedSeasonId = null,
+                        detailEpisodes = emptyList(),
+                        detailEpisodesLoading = false,
+                        detailEpisodesError = null,
+                        personName = "",
+                        personLoading = false,
+                        personItems = emptyList(),
+                        serverEndpoints = emptyList(),
+                        routeProbeResults = emptyList(),
+                        activeSheet = if (outcome.servers.isEmpty()) MobileSheet.ADD_SERVER else null,
+                    )
+                }
+                onActiveServerChanged()
+                if (activeServer != null) {
+                    loadHome()
+                    loadServerEndpoints(activeServer.id)
+                }
+                showToast(if (enableKids) "已进入儿童空间" else "已返回个人空间")
+            }.onFailure { err ->
+                if (profileGen.get() == gen) {
+                    showToast(err.message ?: "切换空间失败", isError = true)
+                }
+            }
+        }
+    }
+
+    fun loadServerEndpoints(serverId: String) {
+        val gen = endpointGen.incrementAndGet()
+        scope.launch {
+            runCatchingCancellable { repository.listServerEndpoints(serverId) }.onSuccess { list ->
+                if (endpointGen.get() == gen && _uiState.value.activeServer?.id == serverId) {
+                    _uiState.update { it.copy(serverEndpoints = list) }
+                }
+            }
+        }
+    }
+
+    fun addServerEndpoint(label: String, rawUrl: String) {
+        val srvId = _uiState.value.activeServer?.id ?: return
+        val gen = endpointGen.incrementAndGet()
+        scope.launch {
+            runCatchingCancellable { repository.addServerEndpoint(srvId, label, rawUrl) }.onSuccess { list ->
+                if (endpointGen.get() == gen && _uiState.value.activeServer?.id == srvId) {
+                    _uiState.update { it.copy(serverEndpoints = list) }
+                    showToast("已添加备用线路")
+                }
+            }.onFailure { err ->
+                showToast(err.message ?: "添加线路失败", isError = true)
+            }
+        }
+    }
+
+    fun probeActiveServerEndpoints() {
+        val srvId = _uiState.value.activeServer?.id ?: return
+        val gen = endpointGen.incrementAndGet()
+        _uiState.update { it.copy(routeProbing = true) }
+        scope.launch {
+            runCatchingCancellable { repository.probeServerEndpoints(srvId) }.onSuccess { results ->
+                if (endpointGen.get() != gen || _uiState.value.activeServer?.id != srvId) return@launch
+                val refreshed = runCatchingCancellable { repository.listServerEndpoints(srvId) }
+                    .getOrDefault(_uiState.value.serverEndpoints)
+                _uiState.update {
+                    it.copy(
+                        routeProbing = false,
+                        routeProbeResults = results,
+                        serverEndpoints = refreshed,
+                    )
+                }
+                showToast("多线路测速完成")
+            }.onFailure { err ->
+                if (endpointGen.get() == gen) {
+                    _uiState.update { it.copy(routeProbing = false) }
+                    showToast(err.message ?: "线路测速失败", isError = true)
+                }
+            }
+        }
+    }
+
+    fun selectServerEndpoint(rawUrl: String) {
+        val srvId = _uiState.value.activeServer?.id ?: return
+        val gen = endpointGen.incrementAndGet()
+        scope.launch {
+            runCatchingCancellable { repository.selectServerEndpoint(srvId, rawUrl) }.onSuccess { updated ->
+                if (endpointGen.get() != gen || _uiState.value.activeServer?.id != srvId) return@launch
+                val endpoints = runCatchingCancellable { repository.listServerEndpoints(srvId) }.getOrDefault(emptyList())
+                _uiState.update {
+                    it.copy(
+                        activeServer = updated,
+                        serverEndpoints = endpoints,
+                        servers = it.servers.map { s -> if (s.id == updated.id) updated else s },
+                    )
+                }
+                onActiveServerChanged()
+                showToast("已切换至选定线路")
+            }.onFailure { err ->
+                if (endpointGen.get() == gen) {
+                    showToast(err.message ?: "切换线路失败", isError = true)
+                }
+            }
+        }
+    }
+
+    suspend fun pushServerToTv(
+        pairUrl: String,
+        serverKind: ServerKind,
+        serverUrl: String,
+        username: String,
+        password: String,
+        displayName: String?,
+        optionalTvProxy: String?,
+    ): Result<Unit> = runCatching {
+        val cleanProxy = optionalTvProxy?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            repository.validateTvProxyUrl(it)
+        }
+        repository.pushServerToLanTv(
+            pairUrl = pairUrl.trim(),
+            request = ServerLoginRequest(
+                serverKind = serverKind,
+                serverUrl = serverUrl.trim(),
+                username = username.trim(),
+                password = password,
+                displayName = displayName?.trim()?.takeIf { it.isNotEmpty() },
+                proxyUrl = cleanProxy,
+            ),
+        )
+    }
+
+    suspend fun exportEncryptedConfig(passphrase: String): Result<String> = runCatching {
+        profileCoordinator.exportEncryptedBundle(passphrase)
+    }
+
+    suspend fun importEncryptedConfigStripTvProxies(
+        payload: String,
+        passphrase: String,
+    ): Result<MobileConfigImportReport> = runCatching {
+        val report = repository.importEncryptedConfigStripProxies(payload.trim(), passphrase.trim())
+        val updatedPrefs = runCatching { repository.getAppPreferences() }.getOrDefault(_uiState.value.corePrefs)
+        _uiState.update { it.copy(corePrefs = updatedPrefs) }
+        report
+    }
+
+    fun updateCorePreferences(transform: (AppPreferences) -> AppPreferences) {
+        val next = transform(_uiState.value.corePrefs)
+        _uiState.update { it.copy(corePrefs = next) }
+        playerEngine.setBufferPreset(next.defaultBufferPreset)
+        playerEngine.applySubtitleAppearance(next.subtitleAppearance)
+        playerEngine.setAssLibassEnabled(next.enableAssLibass)
+        scope.launch {
+            runCatching { repository.saveAppPreferences(next) }.onSuccess { saved ->
+                _uiState.update { it.copy(corePrefs = saved) }
+            }.onFailure { err ->
+                showToast(err.message ?: "保存偏好失败", isError = true)
+            }
+        }
+    }
+
+    fun updateCellularQuality(tier: CellularQualityTier) {
+        prefsStore.updateSettings { it.copy(cellularQuality = tier) }
+        showToast("5G 蜂窝画质已设为：${tier.label}")
+    }
+
+    fun updateWifiOnlyDownload(enabled: Boolean) {
+        prefsStore.updateSettings { it.copy(wifiOnlyDownload = enabled) }
+    }
+
+    fun updateAutoPip(enabled: Boolean) {
+        prefsStore.updateSettings { it.copy(autoPipOnBackground = enabled) }
+    }
+
+    fun updatePreferChineseSub(enabled: Boolean) {
+        prefsStore.updateSettings { it.copy(preferChineseSubtitle = enabled) }
+        playerEngine.setPreferChineseSubtitle(enabled)
+    }
+
+    fun updateOtaChannel(channel: String) {
+        val phase = appUpdater.state.value.phase
+        if (phase == io.github.luissuarez.frama.platform.UpdateInstallPhase.DOWNLOADING ||
+            phase == io.github.luissuarez.frama.platform.UpdateInstallPhase.VERIFYING
+        ) {
+            return
+        }
+        prefsStore.updateSettings { it.copy(updateChannel = channel) }
+    }
+
+    fun checkForUpdates(manual: Boolean = true) {
+        val channel = _uiState.value.mobileSettings.updateChannel
+        val customSource = if (channel == "github") GITHUB_DIRECT_RELEASE_URL else null
+        _uiState.update { it.copy(updateChecking = true, updateError = null) }
+        scope.launch {
+            runCatching {
+                repository.checkAppUpdate(
+                    currentVersion = appVersion,
+                    preferredAbi = appUpdater.preferredAbi,
+                    customSourceUrl = customSource,
+                )
+            }.onSuccess { info ->
+                _uiState.update { it.copy(updateChecking = false, updateInfo = info, updateError = null) }
+                if (manual && !info.hasUpdate) {
+                    showToast("当前已是最新版本 ($appVersion)")
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        updateChecking = false,
+                        updateError = redactSensitiveText(err.message ?: "检查更新失败"),
+                    )
+                }
+            }
+        }
+    }
+
+    fun startOtaDownload() {
+        val info = _uiState.value.updateInfo ?: return
+        scope.launch {
+            appUpdater.downloadAndInstall(info)
+        }
+    }
+
+    private suspend fun refreshServersAndReload(active: ServerProfile) {
+        val servers = repository.listServers()
+        val caps = repository.getBackendCapabilities(active.serverKind)
+        _uiState.update {
+            it.copy(
+                servers = servers,
+                activeServer = active,
+                capabilities = caps,
+                homeData = null,
+                selectedLibraryId = null,
+                libraryItems = emptyList(),
+                activeSheet = null,
+            )
+        }
+        onActiveServerChanged()
+        loadHome()
+        loadServerEndpoints(active.id)
+    }
+
+    private fun attachIsolatedLocalSubtitles(plan: PlaybackPlan): PlaybackPlan {
+        val localAttachments = queryLocalSubtitlesForPlan(plan)
+        if (localAttachments.isEmpty()) return plan
+        val localExt = localSubtitleStore.toExternalSubtitles(localAttachments)
+        val merged = (plan.externalSubtitles + localExt).distinctBy { it.id }
+        return plan.copy(externalSubtitles = merged)
+    }
+
+    private fun queryLocalSubtitlesForPlan(plan: PlaybackPlan): List<LocalSubtitleAttachment> {
+        val profileId = _uiState.value.activeProfile.id
+        val serverId = plan.serverId ?: _uiState.value.activeServer?.id ?: "offline"
+        val itemScope = plan.seriesId ?: plan.itemId
+        val episodeScope = if (!plan.seriesId.isNullOrBlank()) plan.itemId else null
+        return localSubtitleStore.listForScope(
+            profileId = profileId,
+            serverId = serverId,
+            itemId = itemScope,
+            episodeId = episodeScope,
+            sourceId = plan.mediaSourceId,
+        )
+    }
+
+    private fun startPeriodicProgressReporter() {
+        progressReportJob?.cancel()
+        progressReportJob = scope.launch {
+            while (true) {
+                delay(12_000L)
+                val st = _uiState.value
+                if (st.route !is MobileRoute.Player) break
+                val transport = playerEngine.state.value.transport
+                if (transport == TransportState.PLAYING || transport == TransportState.PAUSED) {
+                    val offlineRec = st.playingOfflineRecord
+                    if (offlineRec != null) {
+                        val posMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
+                        offlineManager.updatePlaybackProgress(offlineRec.key, posMs)
+                        runCatchingCancellable {
+                            repository.recordOfflineCachedPlaybackProgress(
+                                serverId = offlineRec.serverId,
+                                itemId = offlineRec.episodeId ?: offlineRec.itemId,
+                                mediaSourceId = offlineRec.mediaSourceId.ifEmpty { "offline-local" },
+                                positionMs = posMs,
+                                durationMs = offlineRec.durationMs,
+                                isStopped = false,
+                                clientSeq = repository.allocateClientPlaybackSeq(),
+                            )
+                        }
+                    } else {
+                        sessionController.reportPeriodicProgress(isPaused = transport == TransportState.PAUSED)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun isKidsProfile(profile: UserProfile): Boolean {
+        val savedId = prefsStore.getKidsProfileId()
+        if (savedId != null) return profile.id == savedId
+        val normalized = profile.name.trim().lowercase()
+        return normalized == "儿童模式" || normalized == "儿童空间" || normalized == "kids" || normalized == "kids mode"
+    }
+
+    companion object {
+        private const val KIDS_PROFILE_NAME = "儿童模式"
+        private const val GITHUB_DIRECT_RELEASE_URL =
+            "https://api.github.com/repos/Luis-suarez/frama/releases/latest"
+    }
+}

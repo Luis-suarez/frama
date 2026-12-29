@@ -1,0 +1,337 @@
+package io.github.luissuarez.frama.domain
+
+/**
+ * Pure Kotlin domain models & deterministic guards shared by Android Mobile (and future clients).
+ * Strictly zero Compose / Android SDK / UniFFI dependencies.
+ */
+data class PlexDiscoveredServer(
+    val name: String,
+    val machineIdentifier: String,
+    val preferredUri: String,
+    val isLocal: Boolean,
+)
+
+data class MobileConfigImportReport(
+    val sourceProfileName: String,
+    val preferencesApplied: Boolean,
+    val mergedRouteCount: Int,
+    val strippedTvProxyCount: Int,
+    val pendingServers: List<ImportedServerHint> = emptyList(),
+)
+
+enum class CellularQualityTier(
+    val storageKey: String,
+    val label: String,
+    val description: String,
+    val maxBitrateBps: Long?,
+) {
+    ORIGINAL(
+        storageKey = "original",
+        label = "原画直出",
+        description = "不限码率，保持最高画质",
+        maxBitrateBps = null,
+    ),
+    P1080_8M(
+        storageKey = "1080p",
+        label = "1080p · 8 Mbps",
+        description = "清晰均衡，推荐 5G 使用",
+        maxBitrateBps = 8_000_000L,
+    ),
+    P720_3M(
+        storageKey = "720p",
+        label = "720p · 3 Mbps",
+        description = "省流流畅，适合高铁弱网",
+        maxBitrateBps = 3_000_000L,
+    ),
+    ;
+
+    companion object {
+        fun fromStorageKey(raw: String?): CellularQualityTier = when (raw?.trim()?.lowercase()) {
+            P1080_8M.storageKey -> P1080_8M
+            P720_3M.storageKey -> P720_3M
+            else -> ORIGINAL
+        }
+    }
+}
+
+enum class VideoAspectMode(
+    val storageKey: String,
+    val label: String,
+) {
+    FIT("fit", "原始比例"),
+    FILL("fill", "铺满去黑边"),
+    RATIO_16_9("16_9", "16:9 宽银幕"),
+    ;
+
+    companion object {
+        fun fromStorageKey(raw: String?): VideoAspectMode = when (raw?.trim()?.lowercase()) {
+            FILL.storageKey -> FILL
+            RATIO_16_9.storageKey -> RATIO_16_9
+            else -> FIT
+        }
+    }
+}
+
+enum class SleepTimerPreset(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+    val durationMinutes: Int?,
+    val stopAtEpisodeEnd: Boolean = false,
+) {
+    OFF("off", "关闭", "定时", null),
+    MIN_15("15m", "15 分钟", "15m", 15),
+    MIN_30("30m", "30 分钟", "30m", 30),
+    MIN_60("60m", "60 分钟", "60m", 60),
+    END_OF_EPISODE("end", "播完本集", "播完", null, stopAtEpisodeEnd = true),
+}
+
+enum class OfflineDownloadStatus {
+    QUEUED,
+    DOWNLOADING,
+    PAUSED,
+    COMPLETED,
+    FAILED,
+}
+
+data class OfflineDownloadRecord(
+    val key: String,
+    val profileId: String,
+    val serverId: String,
+    val itemId: String,
+    val episodeId: String?,
+    val mediaSourceId: String,
+    val title: String,
+    val subtitle: String?,
+    val posterUrl: String?,
+    val localFilePath: String,
+    val localSubtitlePaths: List<String> = emptyList(),
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long? = null,
+    val durationMs: Long? = null,
+    val lastPositionMs: Long = 0L,
+    val status: OfflineDownloadStatus = OfflineDownloadStatus.QUEUED,
+    val errorMessage: String? = null,
+    val createdAtMs: Long = 0L,
+    val completedAtMs: Long? = null,
+) {
+    val progressFraction: Float
+        get() {
+            val total = totalBytes ?: return if (status == OfflineDownloadStatus.COMPLETED) 1f else 0f
+            if (total <= 0L) return if (status == OfflineDownloadStatus.COMPLETED) 1f else 0f
+            return (downloadedBytes.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+        }
+}
+
+data class LocalSubtitleAttachment(
+    val id: String,
+    val scopeKey: String,
+    val label: String,
+    val format: String,
+    val mimeType: String,
+    val localFilePath: String,
+    val addedAtMs: Long,
+)
+
+data class LanDiscoveredServer(
+    val id: String,
+    val name: String,
+    val serverKind: ServerKind,
+    val url: String,
+    val hostIp: String,
+    val port: Int,
+    val discoverySource: String,
+) {
+    override fun toString(): String =
+        "LanDiscoveredServer(id=$id, name=$name, serverKind=$serverKind, url=${redactUrlOriginOnly(url)}, source=$discoverySource)"
+}
+
+data class ParsedClipboardServer(
+    val serverKind: ServerKind,
+    val serverUrl: String,
+    val username: String?,
+    val displayNameHint: String?,
+)
+
+enum class SkipCueKind {
+    INTRO,
+    OUTRO_NEXT,
+}
+
+data class SkipCueState(
+    val kind: SkipCueKind,
+    val label: String,
+    val targetPositionMs: Long,
+)
+
+data class WatchedRestoreSnapshot(
+    val itemId: String,
+    val previousResumeMs: Long,
+    val previousPlayedPercentage: Double?,
+)
+
+/**
+ * Deterministic isolation key for offline downloads:
+ * strictly isolates by `(profileId, serverId, itemId, episodeId)` so Kids Mode and Personal Space
+ * or different servers never collide or leak cached media.
+ */
+fun offlineIsolationKey(
+    profileId: String,
+    serverId: String,
+    itemId: String,
+    episodeId: String? = null,
+): String {
+    val cleanEp = episodeId?.trim()?.takeIf { it.isNotEmpty() } ?: "-"
+    return "${profileId.trim()}::${serverId.trim()}::${itemId.trim()}::$cleanEp"
+}
+
+/**
+ * Deterministic 5-part isolation key for imported local / mounted external subtitles:
+ * strictly isolated by `profileId + serverId + itemId + episodeId + sourceId`.
+ */
+fun subtitleIsolationKey(
+    profileId: String,
+    serverId: String,
+    itemId: String,
+    episodeId: String?,
+    sourceId: String,
+): String {
+    val cleanEp = episodeId?.trim()?.takeIf { it.isNotEmpty() } ?: "-"
+    return "${profileId.trim()}::${serverId.trim()}::${itemId.trim()}::$cleanEp::${sourceId.trim()}"
+}
+
+/**
+ * Strict half-open `[introStartMs, introEndMs)` intro skip window guard + outro next-episode cue.
+ * Guarantees target seek position never exceeds `durationMs - 1_000L` (zero overshoot).
+ */
+fun computeSkipCueState(
+    positionMs: Long,
+    durationMs: Long,
+    introStartMs: Long?,
+    introEndMs: Long?,
+    outroStartMs: Long?,
+    hasNextEpisode: Boolean,
+): SkipCueState? {
+    val safeDuration = durationMs.coerceAtLeast(0L)
+    if (introStartMs != null && introEndMs != null && introEndMs > introStartMs) {
+        val safeEnd = if (safeDuration > 2_000L) {
+            introEndMs.coerceAtMost(safeDuration - 1_000L)
+        } else {
+            introEndMs
+        }
+        if (safeEnd > introStartMs && positionMs >= introStartMs && positionMs < safeEnd) {
+            return SkipCueState(
+                kind = SkipCueKind.INTRO,
+                label = "跳过片头",
+                targetPositionMs = safeEnd,
+            )
+        }
+    }
+    if (hasNextEpisode && outroStartMs != null && safeDuration > 0L &&
+        outroStartMs in 1L until safeDuration && positionMs >= outroStartMs
+    ) {
+        return SkipCueState(
+            kind = SkipCueKind.OUTRO_NEXT,
+            label = "立即播放下一集",
+            targetPositionMs = safeDuration,
+        )
+    }
+    return null
+}
+
+/**
+ * Validate whether a resolved numeric IPv4/IPv6 address strictly belongs to RFC1918 LAN or
+ * RFC6598 CGNAT (`100.64.0.0/10`) private space (rejects public IPs, loopback `127.0.0.0/8`,
+ * link-local `169.254.0.0/16` metadata range, and unspecified `0.0.0.0`) to prevent malicious
+ * public Wi-Fi UDP 7359 / mDNS spoofing.
+ */
+fun isAllowedPrivateLanIp(rawIp: String): Boolean {
+    val clean = rawIp.trim().trim('[', ']').substringBefore('%').lowercase()
+    if (clean.isEmpty()) return false
+
+    // IPv4 literal check
+    val v4Parts = clean.split('.')
+    if (v4Parts.size == 4 && v4Parts.all { it.isNotEmpty() && it.all(Char::isDigit) }) {
+        val octets = v4Parts.map { it.toIntOrNull() ?: return false }
+        if (octets.any { it !in 0..255 }) return false
+        val a = octets[0]
+        val b = octets[1]
+        return when {
+            a == 10 -> true
+            a == 172 && b in 16..31 -> true
+            a == 192 && b == 168 -> true
+            a == 100 && b in 64..127 -> true // RFC6598 CGNAT / Tailscale
+            else -> false
+        }
+    }
+
+    // IPv6 ULA (`fc00::/7`: `fc` or `fd` first byte) — reject loopback `::1`, unspecified `::`, link-local `fe80::/10`, and global unicast.
+    if (':' in clean) {
+        if (clean == "::" || clean == "::1") return false
+        val firstHextet = clean.substringBefore(':')
+        if (firstHextet.isEmpty() || firstHextet.length > 4) return false
+        val value = firstHextet.toIntOrNull(16) ?: return false
+        val firstByte = (value ushr 8) and 0xFF
+        return (firstByte and 0xFE) == 0xFC
+    }
+
+    return false
+}
+
+private val CLIPBOARD_URL_REGEX = Regex("https?://[^\\s\"'<>\\u4e00-\\u9fff]+", RegexOption.IGNORE_CASE)
+private val CLIPBOARD_USER_REGEX = Regex(
+    "(?:账号|用户名|user(?:name)?)\\s*[:=：]\\s*([A-Za-z0-9._-]{1,48})",
+    RegexOption.IGNORE_CASE,
+)
+
+/**
+ * Smart clipboard parser for native Add-Server sheet: extracts media server URL, guesses protocol
+ * (Emby / Jellyfin / Plex / fnOS), and extracts optional username while rejecting credentials
+ * embedded in URL userinfo (`user:pass@host`).
+ */
+fun parseClipboardServerText(raw: String?): ParsedClipboardServer? {
+    val text = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val rawUrl = CLIPBOARD_URL_REGEX.find(text)?.value?.trimEnd(',', ';', '.', ')', ']', '，', '。')
+        ?: return null
+    val schemeEnd = rawUrl.indexOf("://")
+    if (schemeEnd <= 0) return null
+    val afterScheme = rawUrl.substring(schemeEnd + 3)
+    val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+    if (authority.isEmpty() || '@' in authority || authority.any { it.isWhitespace() }) {
+        return null
+    }
+
+    val normalizedUrl = rawUrl.substringBefore('?').substringBefore('#').trimEnd('/')
+    val lowerText = text.lowercase()
+    val lowerUrl = normalizedUrl.lowercase()
+    val kind = when {
+        "jellyfin" in lowerText || "jellyfin" in lowerUrl -> ServerKind.JELLYFIN
+        "plex" in lowerText || ":32400" in lowerUrl -> ServerKind.PLEX
+        "fnos" in lowerText || "飞牛" in text || ":5666" in lowerUrl || ":5667" in lowerUrl -> ServerKind.FNOS
+        else -> ServerKind.EMBY
+    }
+    val username = CLIPBOARD_USER_REGEX.find(text)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+    val hostOnly = authority.substringBefore(':').trim('[', ']')
+    val displayHint = hostOnly.takeIf { it.isNotEmpty() }?.let { "${kind.displayLabel} · $it" }
+
+    return ParsedClipboardServer(
+        serverKind = kind,
+        serverUrl = normalizedUrl,
+        username = username,
+        displayNameHint = displayHint,
+    )
+}
+
+/**
+ * Resolve MIME type for a locally imported subtitle file by extension.
+ */
+fun subtitleMimeTypeForFilename(filename: String): Pair<String, String>? {
+    val lower = filename.trim().lowercase()
+    return when {
+        lower.endsWith(".ass") -> "ASS" to "text/x-ssa"
+        lower.endsWith(".ssa") -> "SSA" to "text/x-ssa"
+        lower.endsWith(".srt") -> "SRT" to "application/x-subrip"
+        lower.endsWith(".vtt") -> "VTT" to "text/vtt"
+        else -> null
+    }
+}

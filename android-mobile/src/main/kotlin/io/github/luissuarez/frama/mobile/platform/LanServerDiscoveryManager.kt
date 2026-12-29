@@ -1,0 +1,324 @@
+package io.github.luissuarez.frama.mobile.platform
+
+import android.content.Context
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
+import android.os.Build
+import io.github.luissuarez.frama.domain.LanDiscoveredServer
+import io.github.luissuarez.frama.domain.ServerKind
+import io.github.luissuarez.frama.domain.isAllowedPrivateLanIp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.URI
+import java.util.concurrent.Executors
+
+/**
+ * Real LAN server discovery combining Android NSD (mDNS) and UDP 7359 Emby/Jellyfin broadcast.
+ *
+ * Security guardrail (docs/pitfalls.md):
+ * Every discovered endpoint MUST resolve to a verified RFC1918 or CGNAT (`100.64.0.0/10`) private IP
+ * (rejecting public IPs, loopback, and cloud metadata `169.254.x.x`) to prevent public Wi-Fi spoofing.
+ */
+class LanServerDiscoveryManager(
+    context: Context,
+    private val scope: CoroutineScope,
+) {
+    private val appContext = context.applicationContext
+    private val nsdManager = appContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
+    private val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    private val callbackExecutor = Executors.newSingleThreadExecutor()
+
+    private val _servers = MutableStateFlow<List<LanDiscoveredServer>>(emptyList())
+    val servers: StateFlow<List<LanDiscoveredServer>> = _servers.asStateFlow()
+
+    private val _isScanning = MutableStateFlow(false)
+    val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
+
+    private val activeListeners = mutableListOf<NsdManager.DiscoveryListener>()
+    private val activeInfoCallbacks = mutableListOf<Any>()
+    private var scanJob: Job? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+
+    fun startScan(durationMs: Long = 8_000L) {
+        stopScan()
+        _servers.value = emptyList()
+        _isScanning.value = true
+
+        runCatching {
+            multicastLock = wifiManager?.createMulticastLock("frama_lan_discovery")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+
+        startNsdDiscovery()
+        scanJob = scope.launch(Dispatchers.IO) {
+            runUdpBroadcastDiscovery()
+            delay(durationMs)
+            stopScan()
+        }
+    }
+
+    fun stopScan() {
+        scanJob?.cancel()
+        scanJob = null
+        val manager = nsdManager
+        synchronized(activeListeners) {
+            activeListeners.forEach { listener ->
+                runCatching { manager?.stopServiceDiscovery(listener) }
+            }
+            activeListeners.clear()
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            synchronized(activeInfoCallbacks) {
+                activeInfoCallbacks.forEach { cb ->
+                    (cb as? NsdManager.ServiceInfoCallback)?.let { infoCb ->
+                        runCatching { manager?.unregisterServiceInfoCallback(infoCb) }
+                    }
+                }
+                activeInfoCallbacks.clear()
+            }
+        }
+        runCatching {
+            if (multicastLock?.isHeld == true) {
+                multicastLock?.release()
+            }
+        }
+        multicastLock = null
+        _isScanning.value = false
+    }
+
+    fun close() {
+        stopScan()
+        runCatching { callbackExecutor.shutdownNow() }
+    }
+
+    private fun startNsdDiscovery() {
+        val manager = nsdManager ?: return
+        val serviceTypes = listOf(
+            "_emby._tcp." to ServerKind.EMBY,
+            "_jellyfin._tcp." to ServerKind.JELLYFIN,
+            "_plexmediasvr._tcp." to ServerKind.PLEX,
+            "_http._tcp." to null,
+        )
+        serviceTypes.forEach { (serviceType, hintedKind) ->
+            val listener = object : NsdManager.DiscoveryListener {
+                override fun onDiscoveryStarted(regType: String) = Unit
+                override fun onDiscoveryStopped(serviceType: String) = Unit
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
+                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
+                override fun onServiceLost(serviceInfo: NsdServiceInfo) = Unit
+
+                override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                    val lowerName = serviceInfo.serviceName.orEmpty().lowercase()
+                    val resolvedKind = hintedKind ?: when {
+                        "emby" in lowerName -> ServerKind.EMBY
+                        "jellyfin" in lowerName -> ServerKind.JELLYFIN
+                        "plex" in lowerName -> ServerKind.PLEX
+                        "fnos" in lowerName || "trim" in lowerName || "飞牛" in lowerName -> ServerKind.FNOS
+                        else -> return
+                    }
+                    resolveNsdService(manager, serviceInfo, resolvedKind)
+                }
+            }
+            runCatching {
+                manager.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, listener)
+                synchronized(activeListeners) {
+                    activeListeners += listener
+                }
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveNsdService(
+        manager: NsdManager,
+        serviceInfo: NsdServiceInfo,
+        kind: ServerKind,
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching {
+                val callback = object : NsdManager.ServiceInfoCallback {
+                    override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                        synchronized(activeInfoCallbacks) { activeInfoCallbacks.remove(this) }
+                    }
+                    override fun onServiceLost() = Unit
+                    override fun onServiceInfoCallbackUnregistered() {
+                        synchronized(activeInfoCallbacks) { activeInfoCallbacks.remove(this) }
+                    }
+                    override fun onServiceUpdated(updated: NsdServiceInfo) {
+                        val ip = updated.hostAddresses
+                            .mapNotNull { it.hostAddress }
+                            .firstOrNull(::isAllowedPrivateLanIp)
+                        val port = updated.port
+                        if (ip != null && port in 1..65_535) {
+                            publishDiscovered(
+                                name = updated.serviceName?.takeIf { it.isNotBlank() } ?: kind.displayLabel,
+                                kind = kind,
+                                hostIp = ip,
+                                port = port,
+                                source = "mDNS",
+                            )
+                        }
+                        runCatching { manager.unregisterServiceInfoCallback(this) }
+                    }
+                }
+                synchronized(activeInfoCallbacks) { activeInfoCallbacks += callback }
+                manager.registerServiceInfoCallback(serviceInfo, callbackExecutor, callback)
+            }
+        } else {
+            runCatching {
+                manager.resolveService(
+                    serviceInfo,
+                    object : NsdManager.ResolveListener {
+                        override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) = Unit
+                        override fun onServiceResolved(info: NsdServiceInfo) {
+                            val ip = info.host?.hostAddress?.takeIf(::isAllowedPrivateLanIp) ?: return
+                            val port = info.port.takeIf { it in 1..65_535 } ?: return
+                            publishDiscovered(
+                                name = info.serviceName?.takeIf { it.isNotBlank() } ?: kind.displayLabel,
+                                kind = kind,
+                                hostIp = ip,
+                                port = port,
+                                source = "mDNS",
+                            )
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    private fun runUdpBroadcastDiscovery() {
+        val probes = listOf(
+            "who is EmbyServer?" to ServerKind.EMBY,
+            "who is JellyfinServer?" to ServerKind.JELLYFIN,
+        )
+        runCatching {
+            DatagramSocket().use { socket ->
+                socket.broadcast = true
+                socket.soTimeout = 700
+                val broadcastAddr = InetAddress.getByName("255.255.255.255")
+                probes.forEach { (payload, _) ->
+                    val bytes = payload.toByteArray(Charsets.UTF_8)
+                    val packet = DatagramPacket(bytes, bytes.size, broadcastAddr, UDP_DISCOVERY_PORT)
+                    runCatching { socket.send(packet) }
+                }
+
+                val buf = ByteArray(2048)
+                val deadline = System.currentTimeMillis() + 2_200L
+                while (System.currentTimeMillis() < deadline && scanJob?.isActive == true) {
+                    val recv = DatagramPacket(buf, buf.size)
+                    val received = runCatching { socket.receive(recv); true }.getOrDefault(false)
+                    if (!received) break
+                    val senderIp = recv.address?.hostAddress?.takeIf(::isAllowedPrivateLanIp) ?: continue
+                    val body = String(recv.data, 0, recv.length, Charsets.UTF_8).trim()
+                    parseUdpDiscoveryPayload(body, senderIp)?.let { found ->
+                        publishDiscovered(
+                            name = found.name,
+                            kind = found.serverKind,
+                            hostIp = found.hostIp,
+                            port = found.port,
+                            source = found.discoverySource,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun publishDiscovered(
+        name: String,
+        kind: ServerKind,
+        hostIp: String,
+        port: Int,
+        source: String,
+    ) {
+        if (!isAllowedPrivateLanIp(hostIp)) return
+        val formattedHost = if (':' in hostIp && !hostIp.startsWith('[')) "[$hostIp]" else hostIp
+        val url = "http://$formattedHost:$port"
+        val id = "${kind.storageKey}::$hostIp:$port"
+        val entry = LanDiscoveredServer(
+            id = id,
+            name = name.trim().ifEmpty { kind.displayLabel },
+            serverKind = kind,
+            url = url,
+            hostIp = hostIp,
+            port = port,
+            discoverySource = source,
+        )
+        _servers.update { existing ->
+            if (existing.any { it.id == id }) existing else existing + entry
+        }
+    }
+
+    companion object {
+        private const val UDP_DISCOVERY_PORT = 7359
+
+        private val JSON_STRING_FIELD_REGEX = Regex(
+            pattern = "\"([A-Za-z0-9_]+)\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"",
+        )
+
+        private fun extractJsonStringField(rawJson: String, fieldName: String): String? {
+            for (match in JSON_STRING_FIELD_REGEX.findAll(rawJson)) {
+                if (match.groupValues[1].equals(fieldName, ignoreCase = true)) {
+                    return match.groupValues[2]
+                        .replace("\\/", "/")
+                        .replace("\\\"", "\"")
+                        .replace("\\\\", "\\")
+                }
+            }
+            return null
+        }
+
+        /**
+         * Pure parser for Emby / Jellyfin UDP 7359 discovery responses.
+         * Never trusts spoofed public hosts in JSON `Address`: uses verified packet source IP
+         * or requires JSON host literal to also pass [isAllowedPrivateLanIp].
+         */
+        internal fun parseUdpDiscoveryPayload(
+            rawJson: String,
+            verifiedSenderIp: String,
+        ): LanDiscoveredServer? {
+            if (!isAllowedPrivateLanIp(verifiedSenderIp)) return null
+            val trimmed = rawJson.trim()
+            if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null
+            val name = extractJsonStringField(trimmed, "Name")?.trim().orEmpty().ifEmpty { "局域网媒体服务器" }
+            val address = extractJsonStringField(trimmed, "Address")?.trim().orEmpty()
+            val parsedUri = runCatching { URI(address) }.getOrNull()
+            val rawUriHost = parsedUri?.host?.trim()?.trim('[', ']')
+            // Never allow a LAN broadcaster to redirect traffic to a DIFFERENT LAN host.
+            val candidateHost = if (rawUriHost != null && rawUriHost.equals(verifiedSenderIp.trim('[', ']'), ignoreCase = true)) {
+                rawUriHost
+            } else {
+                verifiedSenderIp.trim('[', ']')
+            }
+            val scheme = parsedUri?.scheme?.lowercase()?.takeIf { it == "http" || it == "https" } ?: "http"
+            val formattedHost = if (':' in candidateHost) "[$candidateHost]" else candidateHost
+            val port = parsedUri?.port?.takeIf { it in 1..65_535 } ?: if (scheme == "https") 8920 else 8096
+            val lowerAll = "$name $address".lowercase()
+            val kind = if ("jellyfin" in lowerAll) ServerKind.JELLYFIN else ServerKind.EMBY
+            return LanDiscoveredServer(
+                id = "${kind.storageKey}::$candidateHost:$port",
+                name = name,
+                serverKind = kind,
+                url = "$scheme://$formattedHost:$port",
+                hostIp = candidateHost,
+                port = port,
+                discoverySource = "UDP 7359",
+            )
+        }
+    }
+}

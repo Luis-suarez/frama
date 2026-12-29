@@ -68,9 +68,18 @@ class PlaybackSessionController(
     suspend fun resolvePlaybackManaged(
         itemId: String,
         mediaSourceId: String? = null,
+        maxBitrateBps: Long? = null,
     ): PlaybackPlan {
         val deferred = appScope.async {
-            repository.resolvePlayback(itemId, mediaSourceId)
+            if (maxBitrateBps != null) {
+                repository.resolvePlaybackWithOptions(
+                    itemId = itemId,
+                    mediaSourceId = mediaSourceId,
+                    maxBitrateBps = maxBitrateBps,
+                )
+            } else {
+                repository.resolvePlayback(itemId, mediaSourceId)
+            }
         }
         return try {
             deferred.await()

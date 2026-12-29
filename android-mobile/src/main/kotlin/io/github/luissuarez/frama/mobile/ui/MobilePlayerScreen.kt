@@ -1,0 +1,2229 @@
+package io.github.luissuarez.frama.mobile.ui
+
+import android.app.Activity
+import android.content.Context
+import android.media.AudioManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.systemGestures
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
+import io.github.luissuarez.frama.domain.SleepTimerPreset
+import io.github.luissuarez.frama.domain.VideoAspectMode
+import io.github.luissuarez.frama.domain.computeSkipCueState
+import io.github.luissuarez.frama.platform.formatByteSize
+import io.github.luissuarez.frama.player.BufferPreset
+import io.github.luissuarez.frama.player.Media3VideoViewport
+import io.github.luissuarez.frama.player.SubtitleStylePreset
+import io.github.luissuarez.frama.player.TransportState
+import io.github.luissuarez.frama.player.formatNetworkSpeed
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.util.Locale
+
+private enum class TrackSideTab(val label: String) {
+    AUDIO("音轨"),
+    SUBTITLE("字幕"),
+    SYNC("偏移"),
+}
+
+private enum class PlayerDragAxis {
+    NONE,
+    HORIZONTAL_SEEK,
+    VERTICAL_BRIGHTNESS,
+    VERTICAL_VOLUME,
+}
+
+@Composable
+fun MobilePlayerScreen(
+    uiState: MobileUiState,
+    stateHolder: MobileAppStateHolder,
+    isTablet: Boolean,
+    isLandscape: Boolean,
+    onRequestToggleFullscreen: (Boolean) -> Unit,
+    onRequestEnterPip: () -> Unit,
+) {
+    val context = LocalContext.current
+    val activity = context as? Activity
+    val density = LocalDensity.current
+    val gestureScope = rememberCoroutineScope()
+
+    val playerState by stateHolder.playerEngine.state.collectAsState()
+    val progress by stateHolder.playerEngine.progress.collectAsState()
+    val tracks by stateHolder.playerEngine.tracks.collectAsState()
+
+    val isFullCinemaStage = isLandscape || isTablet || uiState.isInPipMode
+    val activeSideSheet = uiState.activeSheet?.takeIf {
+        it in setOf(
+            MobileSheet.PLAYER_EPISODES,
+            MobileSheet.PLAYER_TRACKS,
+            MobileSheet.PLAYER_SPEED_SLEEP,
+            MobileSheet.PLAYER_DIAGNOSTICS,
+        )
+    }
+
+    var controlsVisible by remember { mutableStateOf(true) }
+    var lastInteractionNonce by remember { mutableIntStateOf(0) }
+    var unlockHintVisible by remember { mutableStateOf(false) }
+    var holdFast2x by remember { mutableStateOf(false) }
+    var speedBeforeHold by remember { mutableFloatStateOf(1.0f) }
+
+    // Transient HUD (brightness / volume / double-tap seek / horizontal swipe seek)
+    var hudLabel by remember { mutableStateOf<String?>(null) }
+    var hudFraction by remember { mutableFloatStateOf(0.5f) }
+    var hudIcon by remember { mutableStateOf(MobileIcon.SUN) }
+    var gestureSeekPreviewMs by remember { mutableStateOf<Long?>(null) }
+    var gestureSeekDeltaMs by remember { mutableLongStateOf(0L) }
+    var activeGestureDragging by remember { mutableStateOf(false) }
+    var doubleTapSide by remember { mutableStateOf<Int?>(null) } // -1 left, +1 right
+    var doubleTapSeq by remember { mutableIntStateOf(0) }
+    var stageSize by remember { mutableStateOf(IntSize.Zero) }
+
+    // Auto-skip intro one-shot guard per playback plan
+    var autoSkippedPlanId by remember { mutableStateOf<String?>(null) }
+
+    val subtitlePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            stateHolder.importLocalSubtitleForActivePlayback(uri)
+        }
+    }
+
+    // Trigger auto-next or sleep-end when Media3 reaches ENDED
+    LaunchedEffect(playerState.transport) {
+        if (playerState.transport == TransportState.ENDED) {
+            stateHolder.handlePlaybackEnded()
+        }
+    }
+
+    // Auto-hide controls after 4.5s while playing
+    LaunchedEffect(controlsVisible, lastInteractionNonce, playerState.transport, activeSideSheet) {
+        if (controlsVisible && activeSideSheet == null && playerState.transport == TransportState.PLAYING) {
+            delay(4_500L)
+            controlsVisible = false
+        }
+    }
+
+    // Auto-hide unlock hint after 3s
+    LaunchedEffect(unlockHintVisible, uiState.screenLocked) {
+        if (unlockHintVisible && uiState.screenLocked) {
+            delay(3_000L)
+            unlockHintVisible = false
+        }
+    }
+
+    // Auto-hide double-tap ripple
+    LaunchedEffect(doubleTapSeq) {
+        if (doubleTapSide != null) {
+            delay(650L)
+            doubleTapSide = null
+        }
+    }
+
+    // Dynamic subtitle avoidance when 300dp right glass card is open in landscape/tablet
+    val avoidancePx = remember(activeSideSheet, isFullCinemaStage, density) {
+        if (activeSideSheet != null && isFullCinemaStage) {
+            with(density) { (MobileTokens.LandscapeSideCardWidth + MobileTokens.LandscapeSideCardMargin * 2).roundToPx() }
+        } else {
+            0
+        }
+    }
+    LaunchedEffect(avoidancePx) {
+        stateHolder.playerEngine.setSubtitleHorizontalAvoidancePx(avoidancePx)
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            stateHolder.playerEngine.setSubtitleHorizontalAvoidancePx(0)
+        }
+    }
+
+    // Dynamic subtitle vertical lift when bottom controls are visible
+    LaunchedEffect(controlsVisible, activeSideSheet, isFullCinemaStage) {
+        val lift = if (controlsVisible && activeSideSheet == null && isFullCinemaStage) 0.16f else 0.05f
+        stateHolder.playerEngine.setSubtitleOverlayLift(lift)
+    }
+
+    val plan = uiState.activePlan
+    val effectiveDurationMs = progress.durationMs.takeIf { it > 0L } ?: plan?.durationMs ?: 0L
+    val skipCue = computeSkipCueState(
+        positionMs = progress.positionMs,
+        durationMs = effectiveDurationMs,
+        introStartMs = plan?.introStartMs,
+        introEndMs = plan?.introEndMs,
+        outroStartMs = plan?.outroStartMs,
+        hasNextEpisode = uiState.episodeContext.nextEpisode != null,
+    )
+
+    // Honor auto-skip intro preference strictly within `[introStart, introEnd)` with 5s undo capsule
+    LaunchedEffect(skipCue?.kind, plan?.playSessionId, uiState.corePrefs.autoSkipIntro) {
+        if (uiState.corePrefs.autoSkipIntro &&
+            skipCue != null &&
+            skipCue.kind == io.github.luissuarez.frama.domain.SkipCueKind.INTRO &&
+            plan != null &&
+            autoSkippedPlanId != plan.playSessionId
+        ) {
+            autoSkippedPlanId = plan.playSessionId
+            stateHolder.triggerIntroSkip(skipCue.targetPositionMs, isAutomatic = true)
+        }
+    }
+
+    val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val layoutDirection = LocalLayoutDirection.current
+    val systemGestureInsets = WindowInsets.systemGestures.asPaddingValues()
+    val leftEdgeGuardPx = with(density) {
+        maxOf(systemGestureInsets.calculateStartPadding(layoutDirection), 28.dp).toPx()
+    }
+    val rightEdgeGuardPx = with(density) {
+        maxOf(systemGestureInsets.calculateEndPadding(layoutDirection), 28.dp).toPx()
+    }
+    val bottomEdgeGuardPx = with(density) {
+        maxOf(systemGestureInsets.calculateBottomPadding(), 24.dp).toPx()
+    }
+
+    fun bumpControls() {
+        lastInteractionNonce += 1
+        controlsVisible = true
+    }
+
+    fun seekByDelta(deltaMs: Long) {
+        val dur = effectiveDurationMs.coerceAtLeast(1L)
+        val target = (stateHolder.playerEngine.currentPositionMs() + deltaMs).coerceIn(0L, dur)
+        stateHolder.playerEngine.seekTo(target)
+        stateHolder.sessionController.reportSeeked(target, isPaused = !playerState.playWhenReady)
+        doubleTapSide = if (deltaMs < 0) -1 else 1
+        doubleTapSeq += 1
+    }
+
+    fun adjustBrightness(deltaFraction: Float) {
+        val window = activity?.window ?: return
+        val lp = window.attributes
+        val current = if (lp.screenBrightness < 0f) 0.5f else lp.screenBrightness
+        val next = (current + deltaFraction).coerceIn(0.05f, 1.0f)
+        lp.screenBrightness = next
+        window.attributes = lp
+        hudIcon = MobileIcon.SUN
+        hudFraction = next
+        hudLabel = "亮度 ${(next * 100).toInt()}%"
+    }
+
+    fun adjustVolume(deltaFraction: Float) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+        val curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val curFrac = curVol.toFloat() / maxVol.toFloat()
+        val nextFrac = (curFrac + deltaFraction).coerceIn(0f, 1f)
+        val nextIndex = (nextFrac * maxVol).toInt().coerceIn(0, maxVol)
+        am.setStreamVolume(AudioManager.STREAM_MUSIC, nextIndex, 0)
+        hudIcon = MobileIcon.AUDIO
+        hudFraction = nextIndex.toFloat() / maxVol.toFloat()
+        hudLabel = "音量 ${(hudFraction * 100).toInt()}%"
+    }
+
+    // Core Video + Gesture + Overlay stage (reused for both Portrait top 16:9 and Landscape/Tablet full screen)
+    val videoStageComposable: @Composable (Modifier) -> Unit = { stageModifier ->
+        val keepScreenOn = !uiState.audioOnlyMode &&
+            (playerState.transport == TransportState.PLAYING || playerState.transport == TransportState.BUFFERING)
+        Box(
+            modifier = stageModifier
+                .background(Color.Black)
+                .onSizeChanged { stageSize = it }
+                .testTag("player_video_stage"),
+        ) {
+            Media3VideoViewport(
+                engine = stateHolder.playerEngine,
+                keepScreenOn = keepScreenOn,
+                modifier = Modifier.fillMaxSize(),
+            )
+
+            // Audio-only listening backdrop stage
+            if (uiState.audioOnlyMode && !uiState.isInPipMode) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.radialGradient(
+                                listOf(Color(0xEB222234), Color(0xFA07070A)),
+                            ),
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .padding(horizontal = 20.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(Color(0xDC111118))
+                            .border(1.dp, MobileTokens.Hairline, RoundedCornerShape(18.dp))
+                            .padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(Color(0x26F5C542)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            MobileVectorIcon(MobileIcon.HEADPHONES, MobileTokens.AccentGold, size = 22.dp)
+                        }
+                        Column(modifier = Modifier.weight(1f, fill = false)) {
+                            Text("后台仅音频听剧 · 视频解码已暂停省电", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.AccentGold)
+                            Text(
+                                text = plan?.title ?: "正在播放",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MobileTokens.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        MobilePrimaryCtaButton(
+                            text = "恢复画面",
+                            onClick = stateHolder::toggleAudioOnlyMode,
+                        )
+                    }
+                }
+            }
+
+            // Gesture surface: respects real WindowInsets.systemGestures + mutually exclusive
+            // horizontal swipe seek / left brightness / right volume / double-tap ±10s / hold 2x.
+            if (!uiState.isInPipMode) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(uiState.screenLocked, activeSideSheet, stageSize) {
+                            detectTapGestures(
+                                onTap = {
+                                    if (uiState.screenLocked) {
+                                        unlockHintVisible = true
+                                    } else if (activeSideSheet != null) {
+                                        stateHolder.closeSheet()
+                                    } else {
+                                        controlsVisible = !controlsVisible
+                                        if (controlsVisible) lastInteractionNonce += 1
+                                    }
+                                },
+                                onDoubleTap = { offset ->
+                                    if (uiState.screenLocked || activeSideSheet != null) return@detectTapGestures
+                                    val w = stageSize.width.toFloat().coerceAtLeast(1f)
+                                    when {
+                                        offset.x < w * 0.35f -> seekByDelta(-10_000L)
+                                        offset.x > w * 0.65f -> seekByDelta(10_000L)
+                                        else -> {
+                                            if (playerState.playWhenReady) {
+                                                stateHolder.playerEngine.pause()
+                                                stateHolder.sessionController.reportPaused(true)
+                                            } else {
+                                                stateHolder.playerEngine.play()
+                                                stateHolder.sessionController.reportPaused(false)
+                                            }
+                                            bumpControls()
+                                        }
+                                    }
+                                },
+                                onPress = { offset ->
+                                    if (uiState.screenLocked || activeSideSheet != null) return@detectTapGestures
+                                    val w = stageSize.width.toFloat().coerceAtLeast(1f)
+                                    val inCenter = offset.x in (w * 0.22f)..(w * 0.78f)
+                                    if (!inCenter) return@detectTapGestures
+                                    var engaged2x = false
+                                    val holdJob = gestureScope.launch {
+                                        delay(380L)
+                                        if (!holdFast2x && !activeGestureDragging && !uiState.screenLocked) {
+                                            speedBeforeHold = playerState.playbackSpeed
+                                            holdFast2x = true
+                                            engaged2x = true
+                                            stateHolder.playerEngine.setSpeed(2.0f)
+                                        }
+                                    }
+                                    try {
+                                        tryAwaitRelease()
+                                    } finally {
+                                        holdJob.cancel()
+                                        if (engaged2x) {
+                                            holdFast2x = false
+                                            stateHolder.playerEngine.setSpeed(speedBeforeHold)
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                        .pointerInput(
+                            uiState.screenLocked,
+                            activeSideSheet,
+                            stageSize,
+                            leftEdgeGuardPx,
+                            rightEdgeGuardPx,
+                            bottomEdgeGuardPx,
+                            effectiveDurationMs,
+                        ) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                if (uiState.screenLocked || activeSideSheet != null || stageSize.width <= 0 || stageSize.height <= 0) {
+                                    return@awaitEachGesture
+                                }
+                                val startX = down.position.x
+                                val startY = down.position.y
+                                if (startX < leftEdgeGuardPx ||
+                                    startX > stageSize.width - rightEdgeGuardPx ||
+                                    startY > stageSize.height - bottomEdgeGuardPx
+                                ) {
+                                    return@awaitEachGesture
+                                }
+
+                                val touchSlop = viewConfiguration.touchSlop
+                                var axis = PlayerDragAxis.NONE
+                                var verticalAccum = 0f
+                                var baseSeekPosMs = stateHolder.playerEngine.currentPositionMs().coerceAtLeast(0L)
+                                var pendingSeekMs: Long? = null
+
+                                try {
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (!change.pressed) {
+                                            if (axis == PlayerDragAxis.HORIZONTAL_SEEK && pendingSeekMs != null) {
+                                                val commitMs = pendingSeekMs!!
+                                                stateHolder.playerEngine.seekTo(commitMs)
+                                                stateHolder.sessionController.reportSeeked(
+                                                    commitMs,
+                                                    isPaused = !playerState.playWhenReady,
+                                                )
+                                            }
+                                            break
+                                        }
+                                        val dx = change.position.x - startX
+                                        val dy = change.position.y - startY
+                                        if (axis == PlayerDragAxis.NONE) {
+                                            if (kotlin.math.abs(dx) > touchSlop || kotlin.math.abs(dy) > touchSlop) {
+                                                if (holdFast2x) {
+                                                    holdFast2x = false
+                                                    stateHolder.playerEngine.setSpeed(speedBeforeHold)
+                                                }
+                                                activeGestureDragging = true
+                                                axis = if (kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.15f) {
+                                                    baseSeekPosMs = stateHolder.playerEngine.currentPositionMs().coerceAtLeast(0L)
+                                                    PlayerDragAxis.HORIZONTAL_SEEK
+                                                } else if (startX < stageSize.width * 0.5f) {
+                                                    PlayerDragAxis.VERTICAL_BRIGHTNESS
+                                                } else {
+                                                    PlayerDragAxis.VERTICAL_VOLUME
+                                                }
+                                            }
+                                        }
+
+                                        when (axis) {
+                                            PlayerDragAxis.HORIZONTAL_SEEK -> {
+                                                change.consume()
+                                                if (effectiveDurationMs > 0L) {
+                                                    val spanMs = (effectiveDurationMs / 2L).coerceIn(45_000L, 180_000L)
+                                                    val deltaMs = ((dx / stageSize.width.toFloat()) * spanMs).toLong()
+                                                    val targetMs = (baseSeekPosMs + deltaMs).coerceIn(0L, effectiveDurationMs)
+                                                    pendingSeekMs = targetMs
+                                                    gestureSeekPreviewMs = targetMs
+                                                    gestureSeekDeltaMs = targetMs - baseSeekPosMs
+                                                }
+                                            }
+
+                                            PlayerDragAxis.VERTICAL_BRIGHTNESS,
+                                            PlayerDragAxis.VERTICAL_VOLUME,
+                                            -> {
+                                                val stepY = change.previousPosition.y - change.position.y
+                                                change.consume()
+                                                verticalAccum += stepY
+                                                val stepThreshold = (stageSize.height * 0.04f).coerceAtLeast(14f)
+                                                if (kotlin.math.abs(verticalAccum) >= stepThreshold) {
+                                                    val delta = (verticalAccum / (stageSize.height * 0.65f)).coerceIn(-0.15f, 0.15f)
+                                                    verticalAccum = 0f
+                                                    if (axis == PlayerDragAxis.VERTICAL_BRIGHTNESS) {
+                                                        adjustBrightness(delta)
+                                                    } else {
+                                                        adjustVolume(delta)
+                                                    }
+                                                }
+                                            }
+
+                                            PlayerDragAxis.NONE -> Unit
+                                        }
+                                    }
+                                } finally {
+                                    activeGestureDragging = false
+                                    hudLabel = null
+                                    gestureSeekPreviewMs = null
+                                    gestureSeekDeltaMs = 0L
+                                }
+                            }
+                        },
+                )
+            }
+
+            // Horizontal swipe seek preview HUD (`目标时间 / 总时长 · ±XXs`)
+            gestureSeekPreviewMs?.let { targetMs ->
+                val deltaSec = gestureSeekDeltaMs / 1_000L
+                val deltaTag = if (deltaSec >= 0L) "+${deltaSec}s" else "${deltaSec}s"
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xEB0F0F16))
+                        .border(1.dp, Color(0x88F5C542), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "${formatMobileTimeMs(targetMs)} / ${formatMobileTimeMs(effectiveDurationMs)}",
+                        fontSize = 15.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                    )
+                    Text(
+                        text = deltaTag,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MobileTokens.AccentGold,
+                    )
+                }
+            }
+
+            // Release hold-2x when user taps pill or lifts finger
+            if (holdFast2x && !uiState.screenLocked) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 18.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xEB101016))
+                        .border(1.dp, Color(0xA6F5C542), RoundedCornerShape(999.dp))
+                        .clickable {
+                            holdFast2x = false
+                            stateHolder.playerEngine.setSpeed(speedBeforeHold)
+                        }
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    MobileVectorIcon(MobileIcon.SKIP_FORWARD, MobileTokens.AccentGold, size = 14.dp)
+                    Text("2.0x 倍速播放中", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.AccentGold)
+                }
+            }
+
+            // Brightness / Volume HUD
+            hudLabel?.let { text ->
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 56.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xE60F0F16))
+                        .border(1.dp, MobileTokens.Hairline, RoundedCornerShape(999.dp))
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    MobileVectorIcon(hudIcon, MobileTokens.AccentGold, size = 16.dp)
+                    Text(text, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextPrimary)
+                    Box(
+                        modifier = Modifier
+                            .width(72.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(99.dp))
+                            .background(Color(0x38FFFFFF)),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .fillMaxWidth(hudFraction.coerceIn(0f, 1f))
+                                .background(MobileTokens.AccentGold),
+                        )
+                    }
+                }
+            }
+
+            // Double-tap ±10s ripple
+            doubleTapSide?.let { side ->
+                Column(
+                    modifier = Modifier
+                        .align(if (side < 0) Alignment.CenterStart else Alignment.CenterEnd)
+                        .padding(horizontal = 36.dp)
+                        .size(88.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xCC101018))
+                        .border(1.dp, MobileTokens.Hairline, CircleShape),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    MobileVectorIcon(
+                        if (side < 0) MobileIcon.REWIND_10 else MobileIcon.FORWARD_10,
+                        MobileTokens.AccentGold,
+                        size = 22.dp,
+                    )
+                    Text(
+                        text = if (side < 0) "-10s" else "+10s",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MobileTokens.TextPrimary,
+                    )
+                }
+            }
+
+            // Screen lock floating unlock capsule (only visible on tap for 3s)
+            if (uiState.screenLocked && unlockHintVisible && !uiState.isInPipMode) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .displayCutoutPadding()
+                        .padding(start = 20.dp)
+                        .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xEB111118))
+                        .border(1.dp, MobileTokens.AccentGold, RoundedCornerShape(999.dp))
+                        .clickable {
+                            stateHolder.toggleScreenLock()
+                            bumpControls()
+                        }
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    MobileVectorIcon(MobileIcon.UNLOCK, MobileTokens.AccentGold, size = 17.dp)
+                    Text("点按解锁屏幕", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.AccentGold)
+                }
+            }
+
+            // Skip Intro / Outro Next Episode cue button (strictly `[introStart, introEnd)`)
+            if (skipCue != null && !uiState.screenLocked && !uiState.isInPipMode && activeSideSheet == null) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .displayCutoutPadding()
+                        .padding(end = 18.dp, bottom = if (controlsVisible) 104.dp else 28.dp)
+                        .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xE6101016))
+                        .border(1.dp, Color(0x94F5C542), RoundedCornerShape(999.dp))
+                        .clickable {
+                            if (skipCue.kind == io.github.luissuarez.frama.domain.SkipCueKind.INTRO) {
+                                stateHolder.triggerIntroSkip(skipCue.targetPositionMs, isAutomatic = false)
+                            } else {
+                                uiState.episodeContext.nextEpisode?.let { nextEp ->
+                                    stateHolder.playItem(nextEp.id)
+                                }
+                            }
+                        }
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    MobileVectorIcon(MobileIcon.SKIP_FORWARD, MobileTokens.AccentGold, size = 15.dp)
+                    Text(skipCue.label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextPrimary)
+                }
+            }
+
+            // 5-second undo capsule after automatic intro skip
+            if (uiState.lastIntroSkipPositionMs != null && !uiState.screenLocked && !uiState.isInPipMode && activeSideSheet == null) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .displayCutoutPadding()
+                        .padding(start = 18.dp, bottom = if (controlsVisible) 104.dp else 28.dp)
+                        .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                        .testTag("btn_undo_intro_skip")
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xEB101016))
+                        .border(1.dp, Color(0x94F5C542), RoundedCornerShape(999.dp))
+                        .clickable(onClick = stateHolder::undoIntroSkip)
+                        .padding(horizontal = 15.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("已跳过片头", fontSize = 12.5.sp, color = MobileTokens.TextPrimary)
+                    Text("撤销", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, color = MobileTokens.AccentGold)
+                }
+            }
+
+            // Buffering / Loading / Error overlay
+            if ((uiState.playerLoading || playerState.transport == TransportState.BUFFERING) && !uiState.isInPipMode) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xCC0D0D14))
+                        .border(1.dp, MobileTokens.Hairline, RoundedCornerShape(999.dp))
+                        .padding(horizontal = 16.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val speedStr = formatNetworkSpeed(progress.networkSpeedBytesPerSec)
+                    Text(
+                        text = if (speedStr != null) "缓冲中 · $speedStr" else "正在加载视频流…",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MobileTokens.TextPrimary,
+                    )
+                }
+            }
+
+            val errText = uiState.playerError ?: playerState.errorMessage
+            if (errText != null && !uiState.isInPipMode) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xD907070A))
+                        .padding(20.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .widthIn(max = 380.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(MobileTokens.Surface)
+                            .border(1.dp, MobileTokens.Hairline, RoundedCornerShape(18.dp))
+                            .padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            MobileVectorIcon(MobileIcon.WARNING, MobileTokens.Error, size = 20.dp)
+                            Text("播放遇到问题", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = MobileTokens.TextPrimary)
+                        }
+                        Text(errText, fontSize = 12.5.sp, color = MobileTokens.TextSecondary)
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            MobileTonalButton(text = "返回", onClick = stateHolder::exitPlayer, modifier = Modifier.weight(1f))
+                            MobilePrimaryCtaButton(
+                                text = "重试起播",
+                                onClick = {
+                                    val route = uiState.route as? MobileRoute.Player
+                                    if (route != null) {
+                                        stateHolder.playItem(route.itemId, route.mediaSourceId)
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Light-translucent player chrome (CENTER 60%-70% COMPLETELY CLEAR, ZERO SCRIM!)
+            if (controlsVisible && !uiState.screenLocked && !uiState.isInPipMode && activeSideSheet == null && errText == null) {
+                // Top soft exponential gradient ONLY in top band (<= 0.48 alpha, center completely untouched)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .height(if (isFullCinemaStage) 96.dp else 70.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                0.0f to Color(0x7A050508), // 0.48 alpha
+                                0.55f to Color(0x29050508), // 0.16 alpha
+                                1.0f to Color.Transparent,
+                            ),
+                        ),
+                )
+
+                // Top bar
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .then(if (isFullCinemaStage) Modifier.displayCutoutPadding().statusBarsPadding() else Modifier)
+                        .padding(
+                            horizontal = if (isTablet) 26.dp else 14.dp,
+                            vertical = if (isTablet) 14.dp else if (isFullCinemaStage) 10.dp else 6.dp,
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        val isPhoneLandscape = !isTablet && isLandscape
+                        MobileCircleIconButton(
+                            icon = MobileIcon.BACK,
+                            contentDescription = if (isPhoneLandscape) "返回竖屏播放" else "退出播放器",
+                            onClick = {
+                                if (isPhoneLandscape) {
+                                    onRequestToggleFullscreen(false)
+                                } else {
+                                    stateHolder.exitPlayer()
+                                }
+                            },
+                            containerColor = Color(0x70101016),
+                            size = 48.dp,
+                            iconSize = 19.dp,
+                            modifier = Modifier.testTag("btn_player_back"),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            CinemaDualShadowText(
+                                text = plan?.title ?: "正在加载…",
+                                fontSize = if (isTablet) 16.sp else if (isFullCinemaStage) 15.sp else 13.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                maxLines = 1,
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                plan?.videoBadge?.takeIf { it.isNotBlank() }?.let { badge ->
+                                    MobileSpecPill(
+                                        text = badge,
+                                        textColor = MobileTokens.AccentGold,
+                                        backgroundColor = Color(0xB30A0A0E),
+                                        borderColor = Color(0x88F5C542),
+                                    )
+                                }
+                                val subtitleBadge = if (uiState.playingOfflineRecord != null) {
+                                    "本地离线直读"
+                                } else {
+                                    uiState.activeServer?.name.orEmpty()
+                                }
+                                if (subtitleBadge.isNotBlank()) {
+                                    CinemaDualShadowText(
+                                        text = subtitleBadge,
+                                        fontSize = 11.5.sp,
+                                        color = Color(0xF5FFFFFF),
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (isFullCinemaStage) {
+                            MobileCircleIconButton(
+                                icon = MobileIcon.HEADPHONES,
+                                contentDescription = "后台仅音频听剧",
+                                onClick = stateHolder::toggleAudioOnlyMode,
+                                tint = if (uiState.audioOnlyMode) MobileTokens.AccentGold else Color.White,
+                                containerColor = Color(0x70101016),
+                                size = 48.dp,
+                                iconSize = 18.dp,
+                            )
+                            MobileCircleIconButton(
+                                icon = MobileIcon.PIP,
+                                contentDescription = "画中画小窗",
+                                onClick = onRequestEnterPip,
+                                containerColor = Color(0x70101016),
+                                size = 48.dp,
+                                iconSize = 18.dp,
+                            )
+                            MobileCircleIconButton(
+                                icon = MobileIcon.LOCK,
+                                contentDescription = "锁定播放屏幕",
+                                onClick = {
+                                    stateHolder.toggleScreenLock()
+                                    unlockHintVisible = true
+                                },
+                                containerColor = Color(0x70101016),
+                                size = 48.dp,
+                                iconSize = 18.dp,
+                                modifier = Modifier.testTag("btn_player_lock"),
+                            )
+                        } else {
+                            MobileCircleIconButton(
+                                icon = MobileIcon.PIP,
+                                contentDescription = "画中画小窗",
+                                onClick = onRequestEnterPip,
+                                containerColor = Color(0x70101016),
+                                size = 48.dp,
+                                iconSize = 18.dp,
+                            )
+                        }
+                    }
+                }
+
+                // Bottom soft gradient ONLY in bottom dock (<= 0.62 alpha, preserving central 65% clear view)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(if (isTablet) 142.dp else if (isFullCinemaStage) 128.dp else 96.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                0.0f to Color.Transparent,
+                                0.45f to Color(0x4D050508), // 0.30 alpha
+                                1.0f to Color(0x9E050508), // 0.62 alpha
+                            ),
+                        ),
+                )
+
+                // Bottom progress & control dock
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .testTag("player_landscape_controls")
+                        .then(if (isFullCinemaStage) Modifier.displayCutoutPadding().navigationBarsPadding() else Modifier)
+                        .padding(
+                            start = if (isTablet) 26.dp else 14.dp,
+                            end = if (isTablet) 26.dp else 14.dp,
+                            bottom = if (isTablet) 18.dp else if (isFullCinemaStage) 10.dp else 4.dp,
+                        ),
+                ) {
+                    var scrubbing by remember { mutableStateOf(false) }
+                    var scrubPosMs by remember { mutableLongStateOf(0L) }
+                    val shownPos = if (scrubbing) scrubPosMs else progress.positionMs
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CinemaDualShadowText(
+                            text = formatMobileTimeMs(shownPos),
+                            fontSize = if (isTablet) 12.5.sp else 11.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                        )
+                        CinemaSeekBar(
+                            positionMs = shownPos,
+                            bufferedMs = progress.bufferedPositionMs,
+                            durationMs = effectiveDurationMs,
+                            onScrubChange = { nextMs ->
+                                scrubbing = true
+                                scrubPosMs = nextMs
+                                lastInteractionNonce += 1
+                            },
+                            onScrubFinished = { finalMs ->
+                                scrubbing = false
+                                stateHolder.playerEngine.seekTo(finalMs)
+                                stateHolder.sessionController.reportSeeked(finalMs, isPaused = !playerState.playWhenReady)
+                            },
+                            onScrubCancel = {
+                                scrubbing = false
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("slider_player_seek"),
+                        )
+                        CinemaDualShadowText(
+                            text = formatMobileTimeMs(effectiveDurationMs),
+                            fontSize = if (isTablet) 12.5.sp else 11.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xF0FFFFFF),
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            PlayerDockButton(
+                                icon = if (playerState.playWhenReady) MobileIcon.PAUSE else MobileIcon.PLAY,
+                                label = null,
+                                contentDesc = if (playerState.playWhenReady) "暂停" else "播放",
+                                onClick = {
+                                    if (playerState.playWhenReady) {
+                                        stateHolder.playerEngine.pause()
+                                        stateHolder.sessionController.reportPaused(true)
+                                    } else {
+                                        stateHolder.playerEngine.play()
+                                        stateHolder.sessionController.reportPaused(false)
+                                    }
+                                    bumpControls()
+                                },
+                                testTagName = "btn_player_play_pause",
+                            )
+                            if (isFullCinemaStage) {
+                                PlayerDockButton(
+                                    icon = MobileIcon.REWIND_10,
+                                    label = "-10s",
+                                    contentDesc = "快退 10 秒",
+                                    onClick = { seekByDelta(-10_000L); bumpControls() },
+                                )
+                                PlayerDockButton(
+                                    icon = MobileIcon.FORWARD_10,
+                                    label = "+10s",
+                                    contentDesc = "快进 10 秒",
+                                    onClick = { seekByDelta(10_000L); bumpControls() },
+                                )
+                                if (uiState.episodeContext.nextEpisode != null) {
+                                    PlayerDockButton(
+                                        icon = MobileIcon.NEXT_EPISODE,
+                                        label = "下一集",
+                                        contentDesc = "播放下一集",
+                                        onClick = {
+                                            uiState.episodeContext.nextEpisode?.let { stateHolder.playItem(it.id) }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (isFullCinemaStage) {
+                                val hasEpisodes = uiState.episodeContext.seasonEpisodes.isNotEmpty() || !plan?.seriesId.isNullOrBlank()
+                                if (hasEpisodes) {
+                                    PlayerDockButton(
+                                        icon = MobileIcon.EPISODES,
+                                        label = "选集",
+                                        contentDesc = "分季选集",
+                                        onClick = { stateHolder.openSheet(MobileSheet.PLAYER_EPISODES) },
+                                        testTagName = "btn_player_episodes",
+                                    )
+                                }
+                                PlayerDockButton(
+                                    icon = MobileIcon.MOON,
+                                    label = uiState.sleepTimerPreset.shortLabel,
+                                    contentDesc = "定时关闭",
+                                    highlighted = uiState.sleepTimerPreset != SleepTimerPreset.OFF,
+                                    onClick = { stateHolder.openSheet(MobileSheet.PLAYER_SPEED_SLEEP) },
+                                )
+                                PlayerDockButton(
+                                    icon = MobileIcon.SPEED,
+                                    label = "${String.format(Locale.US, "%.2gx", playerState.playbackSpeed)}",
+                                    contentDesc = "播放倍速",
+                                    highlighted = kotlin.math.abs(playerState.playbackSpeed - 1.0f) > 0.01f,
+                                    onClick = { stateHolder.openSheet(MobileSheet.PLAYER_SPEED_SLEEP) },
+                                    testTagName = "btn_player_speed",
+                                )
+                                PlayerDockButton(
+                                    icon = MobileIcon.SUBTITLE,
+                                    label = "音轨·字幕",
+                                    contentDesc = "音轨与字幕设置",
+                                    onClick = { stateHolder.openSheet(MobileSheet.PLAYER_TRACKS) },
+                                    testTagName = "btn_player_tracks",
+                                )
+                                PlayerDockButton(
+                                    icon = MobileIcon.INFO,
+                                    label = "诊断",
+                                    contentDesc = "实时解码诊断",
+                                    onClick = { stateHolder.openSheet(MobileSheet.PLAYER_DIAGNOSTICS) },
+                                    testTagName = "btn_player_diag",
+                                )
+                                if (!isTablet && isLandscape) {
+                                    PlayerDockButton(
+                                        icon = MobileIcon.EXIT_FULLSCREEN,
+                                        label = null,
+                                        contentDesc = "退出横屏全屏",
+                                        onClick = { onRequestToggleFullscreen(false) },
+                                        testTagName = "btn_player_exit_fullscreen",
+                                    )
+                                }
+                            } else {
+                                PlayerDockButton(
+                                    icon = MobileIcon.SPEED,
+                                    label = "${String.format(Locale.US, "%.2gx", playerState.playbackSpeed)}",
+                                    contentDesc = "倍速",
+                                    onClick = { stateHolder.openSheet(MobileSheet.PLAYER_SPEED_SLEEP) },
+                                )
+                                PlayerDockButton(
+                                    icon = MobileIcon.SUBTITLE,
+                                    label = "轨·字",
+                                    contentDesc = "音轨与字幕",
+                                    onClick = { stateHolder.openSheet(MobileSheet.PLAYER_TRACKS) },
+                                )
+                                PlayerDockButton(
+                                    icon = MobileIcon.FULLSCREEN,
+                                    label = null,
+                                    contentDesc = "切换横屏全屏播放",
+                                    onClick = { onRequestToggleFullscreen(true) },
+                                    testTagName = "btn_player_fullscreen",
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Landscape / Tablet Right Floating Glass Card (`300dp` width, `10dp` air gap, `18dp` radius, <=0.18 backdrop)
+            if (activeSideSheet != null && isFullCinemaStage && !uiState.isInPipMode) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MobileTokens.PlayerCardBackdropScrim)
+                        .clickable(onClick = stateHolder::closeSheet),
+                    contentAlignment = Alignment.CenterEnd,
+                ) {
+                    PlayerSideFloatingCard(
+                        sheet = activeSideSheet,
+                        uiState = uiState,
+                        playerState = playerState,
+                        tracks = tracks,
+                        stateHolder = stateHolder,
+                        onPickLocalSubtitle = {
+                            subtitlePickerLauncher.launch(arrayOf("*/*"))
+                        },
+                        onClose = stateHolder::closeSheet,
+                        modifier = Modifier
+                            .displayCutoutPadding()
+                            .padding(MobileTokens.LandscapeSideCardMargin)
+                            .width(MobileTokens.LandscapeSideCardWidth)
+                            .heightIn(max = if (isTablet) 520.dp else 356.dp)
+                            .testTag("player_right_floating_card"),
+                    )
+                }
+            }
+        }
+    }
+
+    if (isFullCinemaStage) {
+        videoStageComposable(Modifier.fillMaxSize())
+    } else {
+        // Phone Portrait Playback Mode: Top 16:9 video + Bottom companion episodes / detail / actions panel
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MobileTokens.Bg)
+                .testTag("screen_player_portrait"),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(statusTop)
+                    .background(Color.Black),
+            )
+            videoStageComposable(
+                Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f),
+            )
+            PortraitPlayerCompanionPanel(
+                uiState = uiState,
+                playerState = playerState,
+                tracks = tracks,
+                stateHolder = stateHolder,
+                onPickLocalSubtitle = { subtitlePickerLauncher.launch(arrayOf("*/*")) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+            )
+        }
+
+        // Portrait player bottom sheet for tracks / speed / diag
+        if (activeSideSheet != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0x99000000))
+                    .clickable(onClick = stateHolder::closeSheet),
+                contentAlignment = Alignment.BottomCenter,
+            ) {
+                PlayerSideFloatingCard(
+                    sheet = activeSideSheet,
+                    uiState = uiState,
+                    playerState = playerState,
+                    tracks = tracks,
+                    stateHolder = stateHolder,
+                    onPickLocalSubtitle = { subtitlePickerLauncher.launch(arrayOf("*/*")) },
+                    onClose = stateHolder::closeSheet,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 460.dp)
+                        .navigationBarsPadding()
+                        .padding(10.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CinemaSeekBar(
+    positionMs: Long,
+    bufferedMs: Long,
+    durationMs: Long,
+    onScrubChange: (Long) -> Unit,
+    onScrubFinished: (Long) -> Unit,
+    onScrubCancel: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val safeDur = durationMs.coerceAtLeast(1L)
+    val progressFrac = (positionMs.toFloat() / safeDur.toFloat()).coerceIn(0f, 1f)
+    val bufferedFrac = (bufferedMs.toFloat() / safeDur.toFloat()).coerceIn(progressFrac, 1f)
+    var barWidthPx by remember { mutableIntStateOf(1) }
+    var lastScrubMs by remember { mutableLongStateOf(positionMs) }
+
+    Box(
+        modifier = modifier
+            .height(MobileTokens.MinTouchTarget)
+            .onSizeChanged { barWidthPx = it.width.coerceAtLeast(1) }
+            .pointerInput(safeDur, barWidthPx) {
+                detectTapGestures { offset ->
+                    val frac = (offset.x / barWidthPx.toFloat()).coerceIn(0f, 1f)
+                    val target = (frac * safeDur).toLong()
+                    lastScrubMs = target
+                    onScrubChange(target)
+                    onScrubFinished(target)
+                }
+            }
+            .pointerInput(safeDur, barWidthPx) {
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        val frac = (offset.x / barWidthPx.toFloat()).coerceIn(0f, 1f)
+                        val target = (frac * safeDur).toLong()
+                        lastScrubMs = target
+                        onScrubChange(target)
+                    },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        val frac = (change.position.x / barWidthPx.toFloat()).coerceIn(0f, 1f)
+                        val target = (frac * safeDur).toLong()
+                        lastScrubMs = target
+                        onScrubChange(target)
+                    },
+                    onDragEnd = { onScrubFinished(lastScrubMs) },
+                    onDragCancel = { onScrubCancel() },
+                )
+            }
+            .semantics {
+                contentDescription = "播放进度条"
+                stateDescription = "${(progressFrac * 100).toInt()}%"
+                progressBarRangeInfo = ProgressBarRangeInfo(progressFrac, 0f..1f)
+                setProgress { targetFrac ->
+                    val target = (targetFrac.coerceIn(0f, 1f) * safeDur).toLong()
+                    onScrubChange(target)
+                    onScrubFinished(target)
+                    true
+                }
+            },
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        // High-luminance-safe obsidian cinema track (dark outline + dark glass base + amber fill)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(4.5.dp)
+                .clip(RoundedCornerShape(99.dp))
+                .background(Color(0x66101018))
+                .border(0.8.dp, Color(0x99050508), RoundedCornerShape(99.dp)),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(bufferedFrac)
+                    .background(Color(0x88FFFFFF)),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(progressFrac)
+                    .background(MobileTokens.AccentGold),
+            )
+        }
+        // Crisp 15dp pure-white circular thumb with dark ring aligned on active tip
+        val thumbOffsetDp = with(LocalDensity.current) {
+            ((barWidthPx * progressFrac) - 7.5.dp.toPx()).coerceIn(0f, (barWidthPx - 15.dp.toPx()).coerceAtLeast(0f)).toDp()
+        }
+        Box(
+            modifier = Modifier
+                .padding(start = thumbOffsetDp)
+                .size(15.dp)
+                .clip(CircleShape)
+                .background(Color.White)
+                .border(1.5.dp, Color(0x99050508), CircleShape),
+        )
+    }
+}
+
+@Composable
+private fun PlayerDockButton(
+    icon: MobileIcon,
+    label: String?,
+    contentDesc: String,
+    highlighted: Boolean = false,
+    onClick: () -> Unit,
+    testTagName: String? = null,
+) {
+    val tint = if (highlighted) MobileTokens.AccentGold else Color.White
+    Row(
+        modifier = Modifier
+            .defaultMinSize(minWidth = MobileTokens.MinTouchTarget, minHeight = MobileTokens.MinTouchTarget)
+            .then(if (testTagName != null) Modifier.testTag(testTagName) else Modifier)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .semantics { contentDescription = contentDesc }
+            .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        MobileVectorIcon(icon, tint, size = 17.dp)
+        if (!label.isNullOrBlank()) {
+            CinemaDualShadowText(
+                text = label,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = tint,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PortraitPlayerCompanionPanel(
+    uiState: MobileUiState,
+    playerState: io.github.luissuarez.frama.player.PlayerUiState,
+    tracks: io.github.luissuarez.frama.player.TrackCatalog,
+    stateHolder: MobileAppStateHolder,
+    onPickLocalSubtitle: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val plan = uiState.activePlan
+    LaunchedEffect(plan?.seriesId) {
+        if (!plan?.seriesId.isNullOrBlank()) {
+            stateHolder.ensurePlayerSeasonsLoaded()
+        }
+    }
+
+    LazyColumn(
+        modifier = modifier
+            .background(MobileTokens.Bg)
+            .navigationBarsPadding(),
+        contentPadding = PaddingValues(vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        item(key = "portrait_meta") {
+            Column(
+                modifier = Modifier.padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = plan?.title ?: "正在加载影片…",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MobileTokens.TextPrimary,
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    plan?.videoBadge?.takeIf { it.isNotBlank() }?.let {
+                        MobileSpecPill(text = it, textColor = MobileTokens.AccentGold, borderColor = Color(0x73F5C542))
+                    }
+                    playerState.videoResolution?.let { MobileSpecPill(text = it) }
+                    MobileSpecPill(text = "${String.format(Locale.US, "%.2gx", playerState.playbackSpeed)}")
+                }
+            }
+        }
+
+        item(key = "portrait_quick_actions") {
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                item(key = "act_tracks") {
+                    MobileTonalButton(
+                        text = "音轨(${tracks.audioTracks.size})·字幕(${tracks.subtitleTracks.size})",
+                        icon = MobileIcon.SUBTITLE,
+                        onClick = { stateHolder.openSheet(MobileSheet.PLAYER_TRACKS) },
+                    )
+                }
+                item(key = "act_speed") {
+                    MobileTonalButton(
+                        text = "倍速·定时",
+                        icon = MobileIcon.SPEED,
+                        onClick = { stateHolder.openSheet(MobileSheet.PLAYER_SPEED_SLEEP) },
+                    )
+                }
+                item(key = "act_audio_only") {
+                    MobileTonalButton(
+                        text = if (uiState.audioOnlyMode) "恢复画面" else "后台听剧",
+                        icon = MobileIcon.HEADPHONES,
+                        activeColor = if (uiState.audioOnlyMode) MobileTokens.AccentGold else null,
+                        onClick = stateHolder::toggleAudioOnlyMode,
+                    )
+                }
+                item(key = "act_local_sub") {
+                    MobileTonalButton(
+                        text = "导入本地字幕",
+                        icon = MobileIcon.FOLDER_OPEN,
+                        onClick = onPickLocalSubtitle,
+                    )
+                }
+                item(key = "act_diag") {
+                    MobileTonalButton(
+                        text = "诊断",
+                        icon = MobileIcon.INFO,
+                        onClick = { stateHolder.openSheet(MobileSheet.PLAYER_DIAGNOSTICS) },
+                    )
+                }
+            }
+        }
+
+        // Episodes companion list (for Series)
+        val hasSeries = !plan?.seriesId.isNullOrBlank() || uiState.episodeContext.seasonEpisodes.isNotEmpty()
+        val episodes = if (uiState.playerSeasons.isNotEmpty()) {
+            uiState.playerSeasonEpisodes
+        } else {
+            uiState.episodeContext.seasonEpisodes
+        }
+        if (hasSeries) {
+            item(key = "portrait_ep_header") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text("选集列表", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = MobileTokens.TextPrimary)
+                    if (uiState.playerSeasons.size > 1) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            uiState.playerSeasons.forEach { sn ->
+                                val selected = sn.id == uiState.playerSelectedSeasonId
+                                Box(
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                                        .clickable { stateHolder.selectPlayerSeason(sn.id) }
+                                        .semantics { this.selected = selected },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    MobileSpecPill(
+                                        text = sn.title,
+                                        textColor = if (selected) MobileTokens.AccentGold else MobileTokens.TextSecondary,
+                                        borderColor = if (selected) Color(0x88F5C542) else MobileTokens.HairlineSubtle,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (uiState.playerSeasonEpisodesLoading) {
+                item(key = "portrait_ep_loading") {
+                    Text(
+                        "正在加载分集列表…",
+                        fontSize = 13.sp,
+                        color = MobileTokens.TextMuted,
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                    )
+                }
+            } else if (uiState.playerSeasonEpisodesError != null) {
+                item(key = "portrait_ep_err") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(uiState.playerSeasonEpisodesError, fontSize = 12.5.sp, color = MobileTokens.Error, modifier = Modifier.weight(1f))
+                        uiState.playerSelectedSeasonId?.let { sid ->
+                            MobileTonalButton(text = "重试", onClick = { stateHolder.selectPlayerSeason(sid) })
+                        }
+                    }
+                }
+            } else {
+                items(episodes, key = { "pep_${it.id}" }) { ep ->
+                    val isCurrent = ep.id == plan?.itemId
+                    Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                        PlayerEpisodeCompactRow(
+                            episode = ep,
+                            isCurrent = isCurrent,
+                            onClick = { if (!isCurrent) stateHolder.playItem(ep.id) },
+                        )
+                    }
+                }
+            }
+        } else if (uiState.detail != null) {
+            item(key = "portrait_movie_overview") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MobileTokens.Surface)
+                        .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(14.dp))
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text("影片简介", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextPrimary)
+                    Text(
+                        text = uiState.detail.overview?.takeIf { it.isNotBlank() } ?: "暂无简介",
+                        fontSize = 13.sp,
+                        color = MobileTokens.TextSecondary,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Right-side `300dp` rounded translucent glass floating card for landscape phone & tablet playback:
+ * - Merges top tabs / season switcher with the 48dp close button in ONE compact header row.
+ * - Air gap `10dp`, corner radius `18dp`, translucent obsidian glass (`PlayerCardGlass`).
+ */
+@Composable
+private fun PlayerSideFloatingCard(
+    sheet: MobileSheet,
+    uiState: MobileUiState,
+    playerState: io.github.luissuarez.frama.player.PlayerUiState,
+    tracks: io.github.luissuarez.frama.player.TrackCatalog,
+    stateHolder: MobileAppStateHolder,
+    onPickLocalSubtitle: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var trackTab by remember(sheet) { mutableStateOf(TrackSideTab.AUDIO) }
+    val plan = uiState.activePlan
+
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(MobileTokens.LandscapeSideCardCorner))
+            .background(MobileTokens.PlayerCardGlass)
+            .border(1.dp, Color(0x29FFFFFF), RoundedCornerShape(MobileTokens.LandscapeSideCardCorner))
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val ev = awaitPointerEvent()
+                        ev.changes.forEach { it.consume() }
+                    }
+                }
+            },
+    ) {
+        // Single-row compact header merging Tabs / Seasons + Close button
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .padding(start = 10.dp, end = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                when (sheet) {
+                    MobileSheet.PLAYER_TRACKS -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            TrackSideTab.entries.forEach { tab ->
+                                val selected = trackTab == tab
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .clickable { trackTab = tab }
+                                        .semantics { this.selected = selected },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(30.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(if (selected) Color(0x29FFFFFF) else Color.Transparent),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = tab.label,
+                                            fontSize = 12.5.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                            color = if (selected) MobileTokens.TextPrimary else MobileTokens.TextSecondary,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    MobileSheet.PLAYER_EPISODES -> {
+                        if (uiState.playerSeasons.size > 1) {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                uiState.playerSeasons.forEach { sn ->
+                                    val selected = sn.id == uiState.playerSelectedSeasonId
+                                    Box(
+                                        modifier = Modifier
+                                            .defaultMinSize(minWidth = 56.dp, minHeight = 48.dp)
+                                            .clickable { stateHolder.selectPlayerSeason(sn.id) }
+                                            .semantics { this.selected = selected },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .height(30.dp)
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(if (selected) Color(0x29F5C542) else Color.Transparent)
+                                                .border(
+                                                    1.dp,
+                                                    if (selected) Color(0x73F5C542) else Color.Transparent,
+                                                    RoundedCornerShape(999.dp),
+                                                )
+                                                .padding(horizontal = 10.dp),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = sn.title,
+                                                fontSize = 12.sp,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                                color = if (selected) MobileTokens.AccentGold else MobileTokens.TextSecondary,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            val epCount = uiState.playerSeasonEpisodes.ifEmpty { uiState.episodeContext.seasonEpisodes }.size
+                            Text(
+                                text = "选集 · 共 $epCount 集",
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MobileTokens.TextPrimary,
+                            )
+                        }
+                    }
+
+                    MobileSheet.PLAYER_SPEED_SLEEP -> {
+                        Text("倍速、定时与画面", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = MobileTokens.TextPrimary)
+                    }
+
+                    MobileSheet.PLAYER_DIAGNOSTICS -> {
+                        Text("实时解码与网络诊断", fontSize = 13.5.sp, fontWeight = FontWeight.Bold, color = MobileTokens.TextPrimary)
+                    }
+
+                    else -> Unit
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onClose)
+                    .semantics { contentDescription = "关闭浮卡" },
+                contentAlignment = Alignment.Center,
+            ) {
+                MobileVectorIcon(MobileIcon.CLOSE, MobileTokens.TextSecondary, size = 17.dp)
+            }
+        }
+
+        Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(MobileTokens.HairlineSubtle))
+
+        // Scrollable card body with subtle bottom fade indicator
+        Box(modifier = Modifier.fillMaxWidth().weight(1f, fill = false)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 22.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                when (sheet) {
+                    MobileSheet.PLAYER_EPISODES -> {
+                        val eps = if (uiState.playerSeasons.isNotEmpty()) {
+                            uiState.playerSeasonEpisodes
+                        } else {
+                            uiState.episodeContext.seasonEpisodes
+                        }
+                        when {
+                            uiState.playerSeasonEpisodesLoading -> {
+                                Text("正在加载该季分集…", fontSize = 12.5.sp, color = MobileTokens.TextMuted, modifier = Modifier.padding(8.dp))
+                            }
+                            uiState.playerSeasonEpisodesError != null -> {
+                                Column(
+                                    modifier = Modifier.padding(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(uiState.playerSeasonEpisodesError, fontSize = 12.sp, color = MobileTokens.Error)
+                                    uiState.playerSelectedSeasonId?.let { sid ->
+                                        MobileTonalButton(text = "重新加载分集", onClick = { stateHolder.selectPlayerSeason(sid) })
+                                    }
+                                }
+                            }
+                            eps.isEmpty() -> {
+                                Text("当前影片暂无分集列表", fontSize = 12.5.sp, color = MobileTokens.TextMuted, modifier = Modifier.padding(8.dp))
+                            }
+                            else -> {
+                                eps.forEach { ep ->
+                                    val isCurrent = ep.id == plan?.itemId
+                                    PlayerEpisodeCompactRow(
+                                        episode = ep,
+                                        isCurrent = isCurrent,
+                                        onClick = {
+                                            if (!isCurrent) {
+                                                onClose()
+                                                stateHolder.playItem(ep.id)
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                MobileSheet.PLAYER_TRACKS -> {
+                    when (trackTab) {
+                        TrackSideTab.AUDIO -> {
+                            Text("音轨（FFmpeg + 硬件直通）", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextMuted)
+                            if (tracks.audioTracks.isEmpty()) {
+                                Text("等待音轨元数据…", fontSize = 12.sp, color = MobileTokens.TextMuted)
+                            } else {
+                                tracks.audioTracks.forEach { t ->
+                                    SideOptionTile(
+                                        title = t.label,
+                                        subtitle = listOfNotNull(t.language, t.codec).joinToString(" · "),
+                                        selected = t.isSelected,
+                                        onClick = {
+                                            stateHolder.playerEngine.selectAudioTrack(t.id)
+                                            stateHolder.saveTrackMemory(audioTrackId = t.id)
+                                        },
+                                    )
+                                }
+                            }
+                            if (plan != null && plan.mediaSources.size > 1) {
+                                Text("片源版本", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextMuted)
+                                plan.mediaSources.forEach { src ->
+                                    val selected = src.id == plan.mediaSourceId
+                                    SideOptionTile(
+                                        title = src.name,
+                                        subtitle = listOfNotNull(
+                                            src.videoBadge,
+                                            src.sizeBytes?.let(::formatByteSize),
+                                        ).joinToString(" · "),
+                                        selected = selected,
+                                        onClick = { stateHolder.switchPlaybackSource(src.id) },
+                                    )
+                                }
+                            }
+                        }
+
+                        TrackSideTab.SUBTITLE -> {
+                            val subDisabled = tracks.subtitleTracks.none { it.isSelected }
+                            SideOptionTile(
+                                title = "关闭字幕",
+                                subtitle = "不渲染任何文本或图形字幕",
+                                selected = subDisabled,
+                                onClick = {
+                                    stateHolder.playerEngine.selectSubtitleTrack(null)
+                                    stateHolder.saveTrackMemory(subtitleOff = true)
+                                },
+                            )
+                            tracks.subtitleTracks.forEach { t ->
+                                SideOptionTile(
+                                    title = t.label,
+                                    subtitle = listOfNotNull(
+                                        if (t.isAssSubtitle) "ASS 特效 (libass)" else t.codec,
+                                        t.language,
+                                    ).joinToString(" · "),
+                                    selected = t.isSelected,
+                                    onClick = {
+                                        stateHolder.playerEngine.selectSubtitleTrack(t.id)
+                                        stateHolder.saveTrackMemory(subtitleTrackId = t.id)
+                                    },
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                MobileTonalButton(
+                                    text = "导入本地字幕",
+                                    icon = MobileIcon.FOLDER_OPEN,
+                                    onClick = onPickLocalSubtitle,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (uiState.capabilities.supportsRemoteSubtitleSearch && uiState.playingOfflineRecord == null) {
+                                    MobileTonalButton(
+                                        text = if (uiState.remoteSubtitleSearching) "搜索中…" else "在线搜字幕",
+                                        icon = MobileIcon.SEARCH,
+                                        onClick = { stateHolder.searchRemoteSubtitles() },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+
+                            if (uiState.remoteSubtitleCandidates.isNotEmpty()) {
+                                Text("在线候选字幕", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextMuted)
+                                uiState.remoteSubtitleCandidates.take(6).forEach { cand ->
+                                    SideOptionTile(
+                                        title = cand.name,
+                                        subtitle = listOfNotNull(cand.providerName, cand.format, cand.language).joinToString(" · "),
+                                        selected = false,
+                                        onClick = { stateHolder.downloadAndReloadRemoteSubtitle(cand) },
+                                    )
+                                }
+                            }
+                        }
+
+                        TrackSideTab.SYNC -> {
+                            OffsetStepperCard(
+                                title = "音画偏移",
+                                valueLabel = "${if (playerState.audioOffsetMs >= 0) "+" else ""}${playerState.audioOffsetMs} ms",
+                                leftLabel = "-50ms",
+                                rightLabel = "+50ms",
+                                onLeft = { stateHolder.playerEngine.setAudioOffsetMs(playerState.audioOffsetMs - 50L) },
+                                onReset = { stateHolder.playerEngine.setAudioOffsetMs(0L) },
+                                onRight = { stateHolder.playerEngine.setAudioOffsetMs(playerState.audioOffsetMs + 50L) },
+                            )
+                            OffsetStepperCard(
+                                title = "字幕偏移",
+                                valueLabel = String.format(Locale.US, "%+.1f s", playerState.subtitleOffsetMs / 1000.0),
+                                leftLabel = "-0.5s",
+                                rightLabel = "+0.5s",
+                                onLeft = { stateHolder.playerEngine.setSubtitleOffsetMs(playerState.subtitleOffsetMs - 500L) },
+                                onReset = { stateHolder.playerEngine.setSubtitleOffsetMs(0L) },
+                                onRight = { stateHolder.playerEngine.setSubtitleOffsetMs(playerState.subtitleOffsetMs + 500L) },
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text("libass ASS 特效渲染", fontSize = 12.5.sp, color = MobileTokens.TextPrimary)
+                                MobileToggleSwitch(
+                                    checked = playerState.assLibassEnabled,
+                                    onCheckedChange = { enabled ->
+                                        stateHolder.updateCorePreferences { it.copy(enableAssLibass = enabled) }
+                                    },
+                                    label = "libass 特效字幕开关",
+                                )
+                            }
+                            Text("标准字幕外观与字号", fontSize = 11.sp, color = MobileTokens.TextMuted)
+                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                                SubtitleStylePreset.entries.forEach { preset ->
+                                    val selected = playerState.subtitleAppearance.stylePreset == preset
+                                    SideGridTile(
+                                        label = preset.label,
+                                        selected = selected,
+                                        onClick = {
+                                            stateHolder.updateCorePreferences {
+                                                it.copy(subtitleAppearance = it.subtitleAppearance.copy(stylePreset = preset))
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                                listOf(0.85f to "小", 1.0f to "标准", 1.25f to "大", 1.5f to "特大").forEach { (sc, lb) ->
+                                    val selected = kotlin.math.abs(playerState.subtitleAppearance.scale - sc) < 0.05f
+                                    SideGridTile(
+                                        label = lb,
+                                        selected = selected,
+                                        onClick = {
+                                            stateHolder.updateCorePreferences {
+                                                it.copy(subtitleAppearance = it.subtitleAppearance.copy(scale = sc))
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                MobileSheet.PLAYER_SPEED_SLEEP -> {
+                    Text("播放倍速（0.5x ~ 3.0x Sonic 不变调）", fontSize = 11.sp, color = MobileTokens.TextMuted)
+                    val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 2.5f, 3.0f)
+                    speeds.chunked(4).forEach { row ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                            row.forEach { sp ->
+                                val selected = kotlin.math.abs(playerState.playbackSpeed - sp) < 0.02f
+                                SideGridTile(
+                                    label = "${String.format(Locale.US, "%.2gx", sp)}",
+                                    selected = selected,
+                                    onClick = { stateHolder.playerEngine.setSpeed(sp) },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+
+                    Text("定时关闭（到时自动暂停并保存进度）", fontSize = 11.sp, color = MobileTokens.TextMuted)
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+                        SleepTimerPreset.entries.forEach { preset ->
+                            SideGridTile(
+                                label = if (preset == SleepTimerPreset.OFF) "关" else preset.shortLabel,
+                                selected = uiState.sleepTimerPreset == preset,
+                                onClick = { stateHolder.setSleepTimer(preset) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                    uiState.sleepTimerRemainingSec?.let { rem ->
+                        Text("剩余 ${rem / 60} 分 ${rem % 60} 秒后自动暂停", fontSize = 11.sp, color = MobileTokens.AccentGold)
+                    }
+
+                    Text("画面比例", fontSize = 11.sp, color = MobileTokens.TextMuted)
+                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
+                        VideoAspectMode.entries.forEach { mode ->
+                            SideGridTile(
+                                label = mode.label,
+                                selected = uiState.aspectMode == mode,
+                                onClick = { stateHolder.setAspectMode(mode) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+
+                MobileSheet.PLAYER_DIAGNOSTICS -> {
+                    val transportLabel = when (playerState.transport) {
+                        TransportState.IDLE -> "空闲"
+                        TransportState.READY -> "已就绪"
+                        TransportState.BUFFERING -> "缓冲中"
+                        TransportState.PLAYING -> "播放中"
+                        TransportState.PAUSED -> "已暂停"
+                        TransportState.ENDED -> "播放完成"
+                        TransportState.ERROR -> "播放异常"
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x0DFFFFFF))
+                            .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(12.dp))
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        DiagLine("播放模式", if (uiState.audioOnlyMode) "仅音频省电模式" else "原生硬解 + ASS 特效字幕")
+                        DiagLine("视频分辨率", playerState.videoResolution ?: "探测中")
+                        DiagLine("视频解码器", playerState.activeVideoDecoder ?: "探测中")
+                        DiagLine("音频解码器", playerState.activeAudioDecoder ?: "探测中")
+                        DiagLine("播放状态", transportLabel)
+                        DiagLine("同步偏移", "${playerState.audioOffsetMs}ms / ${playerState.subtitleOffsetMs}ms")
+                    }
+                    Text("缓冲策略预设", fontSize = 11.sp, color = MobileTokens.TextMuted)
+                    BufferPreset.entries.forEach { preset ->
+                        SideOptionTile(
+                            title = preset.label.substringBefore("（"),
+                            subtitle = preset.label,
+                            selected = playerState.bufferPreset == preset,
+                            onClick = {
+                                stateHolder.updateCorePreferences { it.copy(defaultBufferPreset = preset) }
+                            },
+                        )
+                    }
+                }
+
+                else -> Unit
+            }
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(26.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color.Transparent, MobileTokens.PlayerCardGlass),
+                        ),
+                    ),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PlayerEpisodeCompactRow(
+    episode: io.github.luissuarez.frama.domain.EpisodeItem,
+    isCurrent: Boolean,
+    onClick: () -> Unit,
+) {
+    val watched = (episode.playedPercentage ?: 0.0) >= 95.0
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 54.dp)
+            .clip(RoundedCornerShape(11.dp))
+            .background(if (isCurrent) Color(0x1CF5C542) else Color(0x0DFFFFFF))
+            .border(
+                1.dp,
+                if (isCurrent) Color(0x88F5C542) else MobileTokens.HairlineSubtle,
+                RoundedCornerShape(11.dp),
+            )
+            .clickable(onClick = onClick)
+            .padding(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(68.dp)
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(7.dp))
+                .background(MobileTokens.SurfaceElevated),
+        ) {
+            if (!episode.posterUrl.isNullOrBlank()) {
+                AsyncImage(
+                    model = episode.posterUrl,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            if (watched) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(3.dp)
+                        .size(15.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xCC0A0A0E)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    MobileVectorIcon(MobileIcon.CHECK, MobileTokens.Success, size = 9.dp)
+                }
+            }
+        }
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            val num = episode.episodeNumber?.let { "$it. " }.orEmpty()
+            Text(
+                text = "$num${episode.title}",
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MobileTokens.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "S${episode.seasonNumber ?: 1}E${episode.episodeNumber ?: 1}",
+                    fontSize = 11.sp,
+                    color = MobileTokens.TextMuted,
+                )
+                Text(
+                    text = when {
+                        isCurrent -> "播放中"
+                        watched -> "已看完"
+                        episode.resumePositionMs > 5_000L -> formatMobileTimeMs(episode.resumePositionMs)
+                        else -> formatDurationBadge(episode.durationMs)
+                    },
+                    fontSize = 11.sp,
+                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                    color = when {
+                        isCurrent -> MobileTokens.AccentGold
+                        watched -> MobileTokens.Success
+                        else -> MobileTokens.TextMuted
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SideOptionTile(
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+            .clip(RoundedCornerShape(11.dp))
+            .background(if (selected) Color(0x1CF5C542) else Color(0x0DFFFFFF))
+            .border(
+                1.dp,
+                if (selected) Color(0x8CF5C542) else MobileTokens.HairlineSubtle,
+                RoundedCornerShape(11.dp),
+            )
+            .clickable(onClick = onClick)
+            .semantics { this.selected = selected }
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (subtitle.isNotBlank()) {
+                Text(subtitle, fontSize = 11.sp, color = MobileTokens.TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        if (selected) {
+            Box(
+                modifier = Modifier
+                    .size(20.dp)
+                    .clip(CircleShape)
+                    .background(MobileTokens.AccentGold),
+                contentAlignment = Alignment.Center,
+            ) {
+                MobileVectorIcon(MobileIcon.CHECK, MobileTokens.CtaText, size = 12.dp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SideGridTile(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) Color(0x24F5C542) else Color(0x0EFFFFFF))
+            .border(
+                1.dp,
+                if (selected) Color(0x8FF5C542) else MobileTokens.HairlineSubtle,
+                RoundedCornerShape(10.dp),
+            )
+            .clickable(onClick = onClick)
+            .semantics { this.selected = selected }
+            .padding(horizontal = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (selected) MobileTokens.AccentGold else MobileTokens.TextPrimary,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun OffsetStepperCard(
+    title: String,
+    valueLabel: String,
+    leftLabel: String,
+    rightLabel: String,
+    onLeft: () -> Unit,
+    onReset: () -> Unit,
+    onRight: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(11.dp))
+            .background(Color(0x0DFFFFFF))
+            .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(11.dp))
+            .padding(9.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(title, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextPrimary)
+            Text(valueLabel, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = MobileTokens.AccentGold)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            SideGridTile(label = leftLabel, selected = false, onClick = onLeft, modifier = Modifier.weight(1f))
+            SideGridTile(label = "归零", selected = false, onClick = onReset, modifier = Modifier.weight(0.8f))
+            SideGridTile(label = rightLabel, selected = false, onClick = onRight, modifier = Modifier.weight(1f))
+        }
+    }
+}
+
+@Composable
+private fun DiagLine(key: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(key, fontSize = 11.5.sp, color = MobileTokens.TextMuted)
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = value,
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+            color = MobileTokens.TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}

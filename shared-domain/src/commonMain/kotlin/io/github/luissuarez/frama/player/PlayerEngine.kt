@@ -5,6 +5,7 @@ import io.github.luissuarez.frama.domain.PlaybackFailureReport
 import io.github.luissuarez.frama.domain.RememberedTrackSelection
 import io.github.luissuarez.frama.domain.ServerAuthContext
 import io.github.luissuarez.frama.domain.StreamTrackMetadata
+import io.github.luissuarez.frama.domain.VideoAspectMode
 import io.github.luissuarez.frama.domain.redactUrlOriginOnly
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -326,6 +327,10 @@ interface PlayerEngine {
     fun setAudioOffsetMs(offsetMs: Long) {}
     fun setAssLibassEnabled(enabled: Boolean) {}
     fun setAutoFrameRateEnabled(enabled: Boolean) {}
+    fun setVideoTrackDisabled(disabled: Boolean) {}
+    fun setVideoAspectMode(mode: VideoAspectMode) {}
+    fun setSubtitleHorizontalAvoidancePx(endPaddingPx: Int) {}
+    fun setPreferChineseSubtitle(prefer: Boolean) {}
     fun release()
 }
 
@@ -887,5 +892,51 @@ fun resolveInitialSubtitleTrack(
         SubtitleTrackResolution.Select(match.id, exactMatch = false)
     } else {
         SubtitleTrackResolution.KeepDefault
+    }
+}
+
+/**
+ * Compute uniform scale factor for the libass overlay container when a right-hand floating card
+ * overlaps the active video bounds, ensuring bilingual bottom ASS lines NEVER clip off the left
+ * edge of AspectRatioFrameLayout and NEVER collide with the right floating card.
+ */
+fun computeSafeAssAvoidanceScale(
+    rootWidthPx: Int,
+    videoWidthPx: Int,
+    endPaddingPx: Int,
+    safeGapPx: Int = 24,
+): Float {
+    if (endPaddingPx <= 0 || videoWidthPx <= 0) return 1f
+    val rightLetterboxPx = ((rootWidthPx - videoWidthPx) / 2).coerceAtLeast(0)
+    val overlapInVideoPx = (endPaddingPx - rightLetterboxPx).coerceAtLeast(0)
+    if (overlapInVideoPx <= 0) return 1f
+    val availableWidth = (videoWidthPx - overlapInVideoPx - safeGapPx).coerceAtLeast(1)
+    return (availableWidth.toFloat() / videoWidthPx.toFloat()).coerceIn(0.68f, 1.0f)
+}
+
+/**
+ * Format raw Media3 codec/MIME strings (e.g. `mp4a.40.2`, `ec-3`, `vnd.dts.hd`) into concise,
+ * user-friendly cinema labels without leaking raw technical MIME codes.
+ */
+fun formatFriendlyAudioCodec(rawCodec: String?, sampleMimeType: String?): String? {
+    val probe = listOfNotNull(rawCodec, sampleMimeType)
+        .joinToString(" ")
+        .trim()
+        .lowercase()
+    if (probe.isEmpty()) return null
+    return when {
+        "truehd" in probe || "mlp" in probe -> "TrueHD"
+        "ec-3" in probe || "eac3" in probe || "eac-3" in probe -> "EAC3"
+        "ac-3" in probe || "ac3" in probe -> "AC3"
+        "dts" in probe -> "DTS"
+        "mp4a" in probe || "aac" in probe -> "AAC"
+        "opus" in probe -> "Opus"
+        "flac" in probe -> "FLAC"
+        "alac" in probe -> "ALAC"
+        "vorbis" in probe -> "Vorbis"
+        "mpeg" in probe || "mp3" in probe -> "MP3"
+        "pcm" in probe || "raw" in probe -> "PCM"
+        else -> rawCodec?.trim()?.takeIf { it.isNotEmpty() }?.uppercase()
+            ?: sampleMimeType?.substringAfter("/")?.trim()?.takeIf { it.isNotEmpty() }?.uppercase()
     }
 }

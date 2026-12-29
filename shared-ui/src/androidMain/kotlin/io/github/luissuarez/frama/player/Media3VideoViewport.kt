@@ -16,6 +16,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.SubtitleView
+import io.github.luissuarez.frama.domain.VideoAspectMode
 
 /**
  * Internal Android viewport host contract so video viewports bind through an interface
@@ -28,6 +29,7 @@ internal interface AndroidSurfaceViewportHost {
         subtitleView: SubtitleView,
         assOverlayContainer: FrameLayout,
         onAspectRatioChanged: (Float) -> Unit,
+        onResizeModeChanged: (VideoAspectMode) -> Unit = {},
     )
 
     fun detachViews(surfaceView: SurfaceView)
@@ -42,6 +44,7 @@ internal interface AndroidSurfaceViewportHost {
 fun Media3VideoViewport(
     engine: PlayerEngine,
     modifier: Modifier = Modifier,
+    keepScreenOn: Boolean = true,
 ) {
     val viewportHost = engine as? AndroidSurfaceViewportHost ?: return
     val context = LocalContext.current
@@ -49,7 +52,7 @@ fun Media3VideoViewport(
     val holder = remember(context) {
         val root = FrameLayout(context).apply {
             setBackgroundColor(Color.BLACK)
-            keepScreenOn = true
+            this.keepScreenOn = keepScreenOn
         }
         val aspectFrame = AspectRatioFrameLayout(context).apply {
             resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
@@ -106,12 +109,37 @@ fun Media3VideoViewport(
     }
 
     DisposableEffect(viewportHost, holder) {
+        var naturalAspectRatio = 16f / 9f
+        var activeMode = VideoAspectMode.FIT
+        fun applyAspect() {
+            when (activeMode) {
+                VideoAspectMode.FIT -> {
+                    holder.aspectFrame.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    holder.aspectFrame.setAspectRatio(naturalAspectRatio)
+                }
+                VideoAspectMode.FILL -> {
+                    holder.aspectFrame.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                    holder.aspectFrame.setAspectRatio(naturalAspectRatio)
+                }
+                VideoAspectMode.RATIO_16_9 -> {
+                    holder.aspectFrame.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
+                    holder.aspectFrame.setAspectRatio(16f / 9f)
+                }
+            }
+        }
         viewportHost.attachViews(
             surfaceView = holder.surfaceView,
             subtitleView = holder.subtitleView,
             assOverlayContainer = holder.assOverlayContainer,
             onAspectRatioChanged = { ratio ->
-                holder.aspectFrame.setAspectRatio(ratio)
+                if (ratio > 0f) {
+                    naturalAspectRatio = ratio
+                    applyAspect()
+                }
+            },
+            onResizeModeChanged = { mode ->
+                activeMode = mode
+                applyAspect()
             },
         )
         onDispose {
@@ -121,6 +149,11 @@ fun Media3VideoViewport(
 
     AndroidView(
         factory = { holder.root },
+        update = { rootView ->
+            if (rootView.keepScreenOn != keepScreenOn) {
+                rootView.keepScreenOn = keepScreenOn
+            }
+        },
         modifier = modifier,
     )
 }

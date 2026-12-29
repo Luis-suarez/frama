@@ -40,12 +40,12 @@ object FramaImageLoader {
 
     fun currentAuthContext(): ServerAuthContext? = activeAuthRef.get()
 
-    fun install(context: Context) {
+    fun install(context: Context, followSystemProxy: Boolean = false) {
         val appContext = context.applicationContext
-        SingletonImageLoader.setSafe { getOrCreate(appContext) }
+        SingletonImageLoader.setSafe { getOrCreate(appContext, followSystemProxy) }
     }
 
-    fun getOrCreate(context: Context): ImageLoader {
+    fun getOrCreate(context: Context, followSystemProxy: Boolean = false): ImageLoader {
         singleton?.let { return it }
         return synchronized(this) {
             singleton?.let { return it }
@@ -56,7 +56,9 @@ object FramaImageLoader {
                 maxHeapBytes = Runtime.getRuntime().maxMemory(),
                 lowRamMode = lowRamMode,
             )
-            val imageCallFactory = EmbyOriginSafeHttp.createImageCallFactory { activeAuthRef.get() }
+            val imageCallFactory = EmbyOriginSafeHttp.createImageCallFactory(
+                followSystemProxy = followSystemProxy,
+            ) { activeAuthRef.get() }
             ImageLoader.Builder(appContext)
                 .components {
                     add(OkHttpNetworkFetcherFactory(callFactory = { imageCallFactory }))

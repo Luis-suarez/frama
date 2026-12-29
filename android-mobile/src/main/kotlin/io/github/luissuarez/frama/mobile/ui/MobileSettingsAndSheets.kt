@@ -1,0 +1,2100 @@
+package io.github.luissuarez.frama.mobile.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import io.github.luissuarez.frama.domain.CellularQualityTier
+import io.github.luissuarez.frama.domain.OfflineDownloadRecord
+import io.github.luissuarez.frama.domain.OfflineDownloadStatus
+import io.github.luissuarez.frama.domain.ServerKind
+import io.github.luissuarez.frama.domain.ServerLoginRequest
+import io.github.luissuarez.frama.domain.parseClipboardServerText
+import io.github.luissuarez.frama.domain.redactSensitiveText
+import io.github.luissuarez.frama.mobile.platform.LanServerDiscoveryManager
+import io.github.luissuarez.frama.mobile.platform.MobileNetworkHelper
+import io.github.luissuarez.frama.mobile.platform.TvQrScannerView
+import io.github.luissuarez.frama.platform.UpdateInstallPhase
+import io.github.luissuarez.frama.platform.UpdateInstallState
+import io.github.luissuarez.frama.platform.formatByteSize
+import io.github.luissuarez.frama.player.BufferPreset
+
+private enum class SettingsTabGroup(val label: String, val icon: MobileIcon) {
+    SERVER("服务器与多端协同", MobileIcon.SERVER),
+    NETWORK("线路、缓存与 5G", MobileIcon.WIFI),
+    PLAYBACK("播放与字幕", MobileIcon.SLIDERS),
+    UPDATE("应用更新与关于", MobileIcon.DOWNLOAD),
+}
+
+/**
+ * Completely de-TV-ified Mobile Settings screen:
+ * - Zero in-app per-account proxy UI or proxy badges (follows Android system network stack).
+ * - Multi-route speed test + 4-bar signal strength, Offline Cache manager, 5G cellular quality 3-tier,
+ *   LAN TV QR push wizard, encrypted FRAMA-CFG-V1 transfer, and dual-channel APK OTA.
+ */
+@Composable
+fun MobileSettingsScreen(
+    uiState: MobileUiState,
+    offlineCount: Int,
+    isTablet: Boolean,
+    stateHolder: MobileAppStateHolder,
+) {
+    val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val horizontalPad = if (isTablet) 28.dp else 16.dp
+    var activeGroup by remember { mutableStateOf(SettingsTabGroup.SERVER) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MobileTokens.Bg)
+            .padding(top = statusTop + 12.dp)
+            .testTag("screen_settings"),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = horizontalPad, vertical = 4.dp)) {
+            Text(
+                text = "设置",
+                style = MaterialTheme.typography.headlineMedium,
+                color = MobileTokens.TextPrimary,
+            )
+            Text(
+                text = "${uiState.activeProfile.name} · v${stateHolder.appVersion}",
+                fontSize = 12.5.sp,
+                color = MobileTokens.TextMuted,
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        if (isTablet) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = horizontalPad),
+                horizontalArrangement = Arrangement.spacedBy(20.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .width(236.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(MobileTokens.Surface)
+                        .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(18.dp))
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    SettingsTabGroup.entries.forEach { tab ->
+                        val selected = activeGroup == tab
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (selected) Color(0x1AFFFFFF) else Color.Transparent)
+                                .clickable { activeGroup = tab }
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            MobileVectorIcon(
+                                tab.icon,
+                                if (selected) MobileTokens.TextPrimary else MobileTokens.TextSecondary,
+                                size = 18.dp,
+                            )
+                            Text(
+                                text = tab.label,
+                                fontSize = 13.5.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (selected) MobileTokens.TextPrimary else MobileTokens.TextSecondary,
+                            )
+                        }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .verticalScroll(rememberScrollState())
+                        .padding(bottom = 28.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    when (activeGroup) {
+                        SettingsTabGroup.SERVER -> SettingsServerCard(uiState, stateHolder)
+                        SettingsTabGroup.NETWORK -> {
+                            SettingsRoutesCard(uiState, stateHolder)
+                            SettingsOfflineAndCellularCard(uiState, offlineCount, stateHolder)
+                        }
+                        SettingsTabGroup.PLAYBACK -> SettingsPlaybackCard(uiState, stateHolder)
+                        SettingsTabGroup.UPDATE -> SettingsUpdateCard(uiState, stateHolder)
+                    }
+                }
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = horizontalPad, end = horizontalPad, bottom = 32.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                SettingsServerCard(uiState, stateHolder)
+                SettingsRoutesCard(uiState, stateHolder)
+                SettingsOfflineAndCellularCard(uiState, offlineCount, stateHolder)
+                SettingsPlaybackCard(uiState, stateHolder)
+                SettingsUpdateCard(uiState, stateHolder)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsGroupCard(
+    title: String,
+    trailing: (@Composable () -> Unit)? = null,
+    content: @Composable () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(MobileTokens.Surface)
+            .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(18.dp)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = title,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MobileTokens.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            trailing?.invoke()
+        }
+        content()
+    }
+}
+
+@Composable
+private fun SettingsActionRow(
+    icon: MobileIcon,
+    iconTint: Color = MobileTokens.TextPrimary,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+    testTagName: String? = null,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (testTagName != null) Modifier.testTag(testTagName) else Modifier)
+            .border(0.5.dp, MobileTokens.HairlineSubtle)
+            .defaultMinSize(minHeight = 60.dp)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(MobileTokens.SurfaceElevated)
+                .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(10.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            MobileVectorIcon(icon, iconTint, size = 18.dp)
+        }
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(text = title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = MobileTokens.TextPrimary)
+            Text(
+                text = subtitle,
+                fontSize = 12.sp,
+                color = MobileTokens.TextMuted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        MobileVectorIcon(MobileIcon.CHEVRON_RIGHT, MobileTokens.TextSecondary, size = 17.dp)
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(0.5.dp, MobileTokens.HairlineSubtle)
+            .defaultMinSize(minHeight = 60.dp)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(text = title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = MobileTokens.TextPrimary)
+            Text(text = subtitle, fontSize = 12.sp, color = MobileTokens.TextMuted)
+        }
+        MobileToggleSwitch(checked = checked, onCheckedChange = onCheckedChange, label = title)
+    }
+}
+
+@Composable
+private fun SettingsServerCard(
+    uiState: MobileUiState,
+    stateHolder: MobileAppStateHolder,
+) {
+    val srv = uiState.activeServer
+    SettingsGroupCard(
+        title = "媒体服务器与多端协同",
+        trailing = srv?.let {
+            {
+                val accent = mobileServerAccent(it.serverKind)
+                MobileSpecPill(
+                    text = it.serverKind.displayLabel,
+                    textColor = accent,
+                    borderColor = accent.copy(alpha = 0.45f),
+                )
+            }
+        },
+    ) {
+        SettingsActionRow(
+            icon = MobileIcon.PLUS,
+            iconTint = MobileTokens.AccentGold,
+            title = "添加媒体服务器",
+            subtitle = "局域网自动发现 NAS、剪贴板粘贴或浏览器授权登录 Plex",
+            onClick = { stateHolder.openSheet(MobileSheet.ADD_SERVER) },
+            testTagName = "row_add_server",
+        )
+        SettingsActionRow(
+            icon = MobileIcon.SERVER,
+            iconTint = srv?.let { mobileServerAccent(it.serverKind) } ?: MobileTokens.TextPrimary,
+            title = "${srv?.name ?: "尚未配置"}（共 ${uiState.servers.size} 台）",
+            subtitle = "${uiState.activeProfile.name} · ${srv?.baseUrl ?: "点击切换服务器或儿童空间"}",
+            onClick = { stateHolder.openSheet(MobileSheet.SERVER_SWITCHER) },
+            testTagName = "row_switch_server",
+        )
+        SettingsActionRow(
+            icon = MobileIcon.SCAN,
+            title = "扫码推送配置给客厅电视",
+            subtitle = "扫描电视端配服二维码，一键将服务器推送至 Android TV",
+            onClick = { stateHolder.openSheet(MobileSheet.PUSH_TO_TV) },
+            testTagName = "row_push_tv",
+        )
+        SettingsActionRow(
+            icon = MobileIcon.FILE_TEXT,
+            title = "加密配置包导入与导出",
+            subtitle = "多设备跨端迁移配置，导入时自动适配本机网络",
+            onClick = { stateHolder.openSheet(MobileSheet.CONFIG_TRANSFER) },
+            testTagName = "row_config_transfer",
+        )
+    }
+}
+
+@Composable
+private fun SettingsRoutesCard(
+    uiState: MobileUiState,
+    stateHolder: MobileAppStateHolder,
+) {
+    val srv = uiState.activeServer ?: return
+    var showAddRoute by remember { mutableStateOf(false) }
+    var routeLabel by remember { mutableStateOf("") }
+    var routeUrl by remember { mutableStateOf("") }
+
+    SettingsGroupCard(
+        title = "多线路测速 · ${srv.name}",
+        trailing = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .clickable { showAddRoute = !showAddRoute }
+                        .padding(horizontal = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (showAddRoute) "收起" else "+ 线路",
+                        fontSize = 12.5.sp,
+                        color = MobileTokens.TextSecondary,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .clickable(enabled = !uiState.routeProbing) { stateHolder.probeActiveServerEndpoints() }
+                        .padding(horizontal = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (uiState.routeProbing) "测速中" else "测速",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MobileTokens.AccentGold,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+        },
+    ) {
+        Column(
+            modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            val probeByUrl = uiState.routeProbeResults.associateBy { it.baseUrl }
+            val endpoints = uiState.serverEndpoints
+            if (endpoints.isEmpty()) {
+                RouteTile(
+                    label = "默认线路",
+                    url = srv.baseUrl,
+                    latencyMs = probeByUrl[srv.baseUrl]?.latencyMs,
+                    reachable = probeByUrl[srv.baseUrl]?.reachable ?: true,
+                    active = true,
+                    onClick = null,
+                )
+            } else {
+                endpoints.forEach { ep ->
+                    val probe = probeByUrl[ep.baseUrl]
+                    RouteTile(
+                        label = ep.label,
+                        url = ep.baseUrl,
+                        latencyMs = probe?.latencyMs ?: ep.lastLatencyMs,
+                        reachable = probe?.reachable ?: true,
+                        active = ep.isActiveUrl,
+                        onClick = if (ep.isActiveUrl) null else {
+                            { stateHolder.selectServerEndpoint(ep.baseUrl) }
+                        },
+                    )
+                }
+            }
+
+            if (showAddRoute) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MobileTokens.SurfaceElevated)
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    MobileTextField(
+                        value = routeLabel,
+                        onValueChange = { routeLabel = it },
+                        label = "线路名称",
+                        placeholder = "例如：家庭内网 / 备用域名",
+                    )
+                    MobileTextField(
+                        value = routeUrl,
+                        onValueChange = { routeUrl = it },
+                        label = "线路地址",
+                        placeholder = "https://alt.example.com:8920",
+                    )
+                    MobilePrimaryCtaButton(
+                        text = "添加备用线路",
+                        onClick = {
+                            if (routeUrl.isNotBlank()) {
+                                stateHolder.addServerEndpoint(routeLabel.ifBlank { "备用线路" }, routeUrl.trim())
+                                routeLabel = ""
+                                routeUrl = ""
+                                showAddRoute = false
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0x0AFFFFFF))
+                    .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(12.dp))
+                    .padding(10.dp),
+            ) {
+                Text(
+                    text = "网络访问自动跟随系统设置，外出切换 Wi-Fi 与 5G 时无需手动调整代理。",
+                    fontSize = 12.sp,
+                    color = MobileTokens.TextMuted,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RouteTile(
+    label: String,
+    url: String,
+    latencyMs: Long?,
+    reachable: Boolean,
+    active: Boolean,
+    onClick: (() -> Unit)?,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .defaultMinSize(minHeight = 56.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (active) Color(0x144ADE80) else MobileTokens.SurfaceElevated)
+            .border(
+                1.dp,
+                if (active) Color(0x6B4ADE80) else MobileTokens.HairlineSubtle,
+                RoundedCornerShape(12.dp),
+            )
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = label,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MobileTokens.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (active) {
+                    MobileSpecPill(
+                        text = "使用中",
+                        textColor = MobileTokens.Success,
+                        backgroundColor = Color(0x244ADE80),
+                        borderColor = Color(0x5C4ADE80),
+                    )
+                }
+            }
+            Text(
+                text = url,
+                fontSize = 11.5.sp,
+                fontFamily = FontFamily.Monospace,
+                color = MobileTokens.TextMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            SignalBarsIcon(latencyMs = latencyMs, reachable = reachable, size = 16.dp)
+            Text(
+                text = when {
+                    !reachable -> "不可达"
+                    latencyMs != null -> "${latencyMs} ms"
+                    else -> "未测"
+                },
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                color = when {
+                    !reachable -> MobileTokens.Error
+                    latencyMs == null -> MobileTokens.TextMuted
+                    latencyMs <= 120L -> MobileTokens.Success
+                    latencyMs <= 280L -> MobileTokens.AccentGold
+                    else -> MobileTokens.Error
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsOfflineAndCellularCard(
+    uiState: MobileUiState,
+    offlineCount: Int,
+    stateHolder: MobileAppStateHolder,
+) {
+    SettingsGroupCard(
+        title = "离线缓存与 5G 流量策略",
+        trailing = {
+            MobileSpecPill(
+                text = uiState.mobileSettings.cellularQuality.label,
+                textColor = MobileTokens.AccentGold,
+                borderColor = Color(0x73F5C542),
+            )
+        },
+    ) {
+        SettingsActionRow(
+            icon = MobileIcon.DOWNLOAD,
+            iconTint = MobileTokens.Success,
+            title = "离线缓存管理",
+            subtitle = "${uiState.activeProfile.name} 已缓存 $offlineCount 项 · 支持断点续传与无网直读",
+            onClick = { stateHolder.openSheet(MobileSheet.OFFLINE_MANAGER) },
+            testTagName = "row_offline_manager",
+        )
+        SettingsSwitchRow(
+            title = "仅 Wi-Fi 缓存离线内容",
+            subtitle = "切至 5G / 4G 移动数据时自动暂停或拦截离线下载任务",
+            checked = uiState.mobileSettings.wifiOnlyDownload,
+            onCheckedChange = stateHolder::updateWifiOnlyDownload,
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .border(0.5.dp, MobileTokens.HairlineSubtle)
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "5G 蜂窝流媒体画质保护",
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MobileTokens.TextSecondary,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+            CellularQualityTier.entries.forEach { tier ->
+                val selected = uiState.mobileSettings.cellularQuality == tier
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 52.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (selected) Color(0x1AF5C542) else MobileTokens.SurfaceElevated)
+                        .border(
+                            1.dp,
+                            if (selected) Color(0x88F5C542) else MobileTokens.HairlineSubtle,
+                            RoundedCornerShape(12.dp),
+                        )
+                        .clickable { stateHolder.updateCellularQuality(tier) }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(tier.label, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextPrimary)
+                        Text(tier.description, fontSize = 11.5.sp, color = MobileTokens.TextMuted)
+                    }
+                    if (selected) {
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .background(MobileTokens.AccentGold),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            MobileVectorIcon(MobileIcon.CHECK, MobileTokens.CtaText, size = 13.dp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsPlaybackCard(
+    uiState: MobileUiState,
+    stateHolder: MobileAppStateHolder,
+) {
+    SettingsGroupCard(title = "播放与字幕") {
+        SettingsSwitchRow(
+            title = "特效字幕原生渲染",
+            subtitle = "保留动画与蓝光片源的内封字体与 ASS 特效排版",
+            checked = uiState.corePrefs.enableAssLibass,
+            onCheckedChange = { enabled ->
+                stateHolder.updateCorePreferences { it.copy(enableAssLibass = enabled) }
+            },
+        )
+        SettingsSwitchRow(
+            title = "自动跳过片头",
+            subtitle = "进入片头章节自动跳过，5 秒内可一键撤销",
+            checked = uiState.corePrefs.autoSkipIntro,
+            onCheckedChange = { enabled ->
+                stateHolder.updateCorePreferences { it.copy(autoSkipIntro = enabled) }
+            },
+        )
+        SettingsSwitchRow(
+            title = "剧集自动连播下一集",
+            subtitle = "当前分集播完后自动续播下一集，支持跨季连播",
+            checked = uiState.corePrefs.autoPlayNextEpisode,
+            onCheckedChange = { enabled ->
+                stateHolder.updateCorePreferences { it.copy(autoPlayNextEpisode = enabled) }
+            },
+        )
+        SettingsSwitchRow(
+            title = "返回桌面自动进入画中画",
+            subtitle = "播放视频时切回桌面自动缩为悬浮小窗",
+            checked = uiState.mobileSettings.autoPipOnBackground,
+            onCheckedChange = stateHolder::updateAutoPip,
+        )
+        SettingsSwitchRow(
+            title = "优先匹配简体中文 / 双语字幕",
+            subtitle = "起播时优先自动选中中文字幕轨道",
+            checked = uiState.mobileSettings.preferChineseSubtitle,
+            onCheckedChange = stateHolder::updatePreferChineseSub,
+        )
+        SettingsSwitchRow(
+            title = "本地安全媒体中继保护",
+            subtitle = "通过本机安全通道转发视频流，避免跳转泄露凭据",
+            checked = uiState.corePrefs.enableLocalMediaRelay,
+            onCheckedChange = { enabled ->
+                stateHolder.updateCorePreferences { it.copy(enableLocalMediaRelay = enabled) }
+            },
+        )
+        SettingsSwitchRow(
+            title = "儿童模式空间隔离",
+            subtitle = "片库、进度、收藏与离线缓存独立隔离，退出需家长验证",
+            checked = uiState.kidsModeActive,
+            onCheckedChange = { enableKids ->
+                if (!enableKids && uiState.kidsModeActive) {
+                    stateHolder.requestProtectedAction(ParentalGateAction.EXIT_KIDS_MODE)
+                } else {
+                    stateHolder.switchKidsMode(enableKids)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun SettingsUpdateCard(
+    uiState: MobileUiState,
+    stateHolder: MobileAppStateHolder,
+) {
+    SettingsGroupCard(title = "应用更新与关于") {
+        SettingsSwitchRow(
+            title = "启动时自动检查更新",
+            subtitle = "优先使用 OCI 东京高速镜像，异常自动回退 GitHub Releases",
+            checked = uiState.corePrefs.autoCheckUpdate,
+            onCheckedChange = { enabled ->
+                stateHolder.updateCorePreferences { it.copy(autoCheckUpdate = enabled) }
+            },
+        )
+        SettingsActionRow(
+            icon = MobileIcon.DOWNLOAD,
+            iconTint = if (uiState.updateInfo?.hasUpdate == true) MobileTokens.AccentGold else MobileTokens.TextPrimary,
+            title = "当前版本 v${stateHolder.appVersion}",
+            subtitle = if (uiState.updateInfo?.hasUpdate == true) {
+                "发现新版本 ${uiState.updateInfo.latestVersion} · 点击校验并升级"
+            } else {
+                "Frama 帧影 · 私人影院播放器"
+            },
+            onClick = { stateHolder.openSheet(MobileSheet.OTA_UPDATE) },
+            testTagName = "row_ota_update",
+        )
+        SettingsActionRow(
+            icon = MobileIcon.FILE_TEXT,
+            title = "开源许可与第三方声明",
+            subtitle = "MPL-2.0 源码协议与 Media3 / FFmpeg / libass / ZXing 许可声明",
+            onClick = { stateHolder.openSheet(MobileSheet.LICENSES) },
+        )
+    }
+}
+
+// ======================== Modal Sheet Host & Content ========================
+
+@Composable
+fun MobileSheetHost(
+    uiState: MobileUiState,
+    offlineRecords: List<OfflineDownloadRecord>,
+    updateInstallState: UpdateInstallState,
+    stateHolder: MobileAppStateHolder,
+    lanDiscovery: LanServerDiscoveryManager,
+) {
+    val sheet = uiState.activeSheet ?: return
+    if (sheet in setOf(
+            MobileSheet.PLAYER_EPISODES,
+            MobileSheet.PLAYER_TRACKS,
+            MobileSheet.PLAYER_SPEED_SLEEP,
+            MobileSheet.PLAYER_DIAGNOSTICS,
+        )
+    ) {
+        return
+    }
+
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val title = when (sheet) {
+        MobileSheet.SERVER_SWITCHER -> "媒体服务器与空间"
+        MobileSheet.ADD_SERVER -> "添加媒体服务器"
+        MobileSheet.OFFLINE_MANAGER -> "离线缓存 · ${uiState.activeProfile.name}"
+        MobileSheet.PUSH_TO_TV -> "扫码推送配置给电视"
+        MobileSheet.CONFIG_TRANSFER -> "加密配置包迁移"
+        MobileSheet.OTA_UPDATE -> "应用更新"
+        MobileSheet.LICENSES -> "开源许可与第三方声明"
+        else -> ""
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xC8000000))
+            .clickable(onClick = stateHolder::closeSheet)
+            .imePadding(),
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        val sheetMaxContentHeight = (maxHeight * 0.78f).coerceIn(220.dp, 580.dp)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 540.dp)
+                .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+                .background(Color(0xFA111218))
+                .border(1.dp, MobileTokens.Hairline, RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            awaitPointerEvent().changes.forEach { it.consume() }
+                        }
+                    }
+                }
+                .padding(bottom = navBottom + 14.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 10.dp, bottom = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(38.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(99.dp))
+                        .background(Color(0x47FFFFFF)),
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 18.dp, end = 8.dp, top = 4.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = title,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MobileTokens.TextPrimary,
+                    modifier = Modifier.weight(1f),
+                )
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = stateHolder::closeSheet)
+                        .semantics { contentDescription = "关闭弹窗" },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    MobileVectorIcon(MobileIcon.CLOSE, MobileTokens.TextSecondary, size = 18.dp)
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(MobileTokens.HairlineSubtle),
+            )
+
+            if (sheet == MobileSheet.PUSH_TO_TV) {
+                PushToTvSheetLayout(
+                    uiState = uiState,
+                    stateHolder = stateHolder,
+                    maxContentHeight = sheetMaxContentHeight,
+                )
+            } else {
+                val scrollState = rememberScrollState()
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = sheetMaxContentHeight),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(scrollState)
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        when (sheet) {
+                            MobileSheet.SERVER_SWITCHER -> ServerSwitcherSheetContent(uiState, stateHolder)
+                            MobileSheet.ADD_SERVER -> AddServerSheetContent(stateHolder, lanDiscovery)
+                            MobileSheet.OFFLINE_MANAGER -> OfflineManagerSheetContent(uiState, offlineRecords, stateHolder)
+                            MobileSheet.CONFIG_TRANSFER -> ConfigTransferSheetContent(stateHolder)
+                            MobileSheet.OTA_UPDATE -> OtaUpdateSheetContent(uiState, updateInstallState, stateHolder)
+                            MobileSheet.LICENSES -> LicensesSheetContent()
+                            else -> Unit
+                        }
+                    }
+                    if (scrollState.canScrollForward) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .height(32.dp)
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(Color.Transparent, Color(0xF5111218)),
+                                    ),
+                                ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ServerSwitcherSheetContent(
+    uiState: MobileUiState,
+    stateHolder: MobileAppStateHolder,
+) {
+    var pendingDeleteServerId by remember { mutableStateOf<String?>(null) }
+
+    Text(
+        text = "浏览空间与家长保护",
+        fontSize = 12.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = MobileTokens.TextSecondary,
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        SpaceCardOption(
+            title = "个人空间",
+            badge = "主力空间",
+            selected = !uiState.kidsModeActive,
+            onClick = {
+                if (uiState.kidsModeActive) {
+                    stateHolder.requestProtectedAction(ParentalGateAction.EXIT_KIDS_MODE)
+                }
+            },
+            modifier = Modifier.weight(1f),
+        )
+        SpaceCardOption(
+            title = "儿童模式",
+            badge = "家长保护",
+            selected = uiState.kidsModeActive,
+            onClick = { if (!uiState.kidsModeActive) stateHolder.switchKidsMode(true) },
+            modifier = Modifier.weight(1f),
+        )
+    }
+
+    MobilePrimaryCtaButton(
+        text = "添加媒体服务器",
+        icon = MobileIcon.PLUS,
+        onClick = { stateHolder.openSheet(MobileSheet.ADD_SERVER) },
+        modifier = Modifier.fillMaxWidth(),
+    )
+
+    Text(
+        text = "已保存服务器（${uiState.servers.size} 台）",
+        fontSize = 12.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = MobileTokens.TextSecondary,
+    )
+
+    uiState.servers.forEach { srv ->
+        val selected = srv.id == uiState.activeServer?.id
+        val dotColor = mobileServerAccent(srv.serverKind)
+        val confirmingDelete = pendingDeleteServerId == srv.id
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .defaultMinSize(minHeight = 56.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (selected) Color(0x1AF5C542) else MobileTokens.SurfaceElevated)
+                        .border(
+                            1.dp,
+                            if (selected) Color(0x8CF5C542) else MobileTokens.HairlineSubtle,
+                            RoundedCornerShape(14.dp),
+                        )
+                        .clickable { stateHolder.switchServer(srv.id) }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(dotColor),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = srv.name,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MobileTokens.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            MobileSpecPill(
+                                text = srv.serverKind.shortBadge,
+                                textColor = dotColor,
+                                borderColor = dotColor.copy(alpha = 0.45f),
+                            )
+                        }
+                        Text(
+                            text = "${srv.username} · ${srv.baseUrl}",
+                            fontSize = 11.5.sp,
+                            color = MobileTokens.TextMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (selected) {
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .background(MobileTokens.AccentGold),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            MobileVectorIcon(MobileIcon.CHECK, MobileTokens.CtaText, size = 13.dp)
+                        }
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0x1EFF6B6B))
+                        .border(1.dp, Color(0x55FF6B6B), RoundedCornerShape(12.dp))
+                        .clickable { pendingDeleteServerId = if (confirmingDelete) null else srv.id }
+                        .semantics { contentDescription = "删除服务器 ${srv.name}" },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    MobileVectorIcon(MobileIcon.TRASH, MobileTokens.Error, size = 18.dp)
+                }
+            }
+
+            if (confirmingDelete) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0x26FF6B6B))
+                        .border(1.dp, Color(0x66FF6B6B), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "确认移除「${srv.name}」？（已下载的离线文件将保留）",
+                        fontSize = 12.sp,
+                        color = Color(0xFFFFC2C2),
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    MobileTonalButton(
+                        text = "取消",
+                        onClick = { pendingDeleteServerId = null },
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    MobileTonalButton(
+                        text = "确认移除",
+                        activeColor = MobileTokens.Error,
+                        activeBg = Color(0x33FF6B6B),
+                        activeBorder = Color(0x99FF6B6B),
+                        onClick = {
+                            pendingDeleteServerId = null
+                            stateHolder.removeServer(srv.id)
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpaceCardOption(
+    title: String,
+    badge: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .defaultMinSize(minHeight = 60.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (selected) Color(0x1AF5C542) else MobileTokens.SurfaceElevated)
+            .border(
+                1.dp,
+                if (selected) Color(0x8CF5C542) else MobileTokens.HairlineSubtle,
+                RoundedCornerShape(14.dp),
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column {
+            Text(title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextPrimary)
+            Text(badge, fontSize = 11.5.sp, color = MobileTokens.TextMuted)
+        }
+        if (selected) {
+            MobileVectorIcon(MobileIcon.CHECK, MobileTokens.AccentGold, size = 18.dp)
+        }
+    }
+}
+
+@Composable
+private fun AddServerSheetContent(
+    stateHolder: MobileAppStateHolder,
+    lanDiscovery: LanServerDiscoveryManager,
+) {
+    val context = LocalContext.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
+    val discovered by lanDiscovery.servers.collectAsState()
+    val scanning by lanDiscovery.isScanning.collectAsState()
+
+    var selectedKind by remember { mutableStateOf(ServerKind.EMBY) }
+    var displayName by remember { mutableStateOf("") }
+    var serverUrl by remember { mutableStateOf("") }
+    var username by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+    var feedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var plexPinCode by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        lanDiscovery.startScan()
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            lanDiscovery.stopScan()
+            stateHolder.stopPollingPlexOAuth()
+        }
+    }
+
+    // LAN NSD / UDP discovery header + Smart clipboard parse button
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = if (scanning) "局域网扫描 NAS 中…" else "局域网自动发现 NAS",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MobileTokens.TextSecondary,
+            )
+            if (!scanning) {
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .clickable { lanDiscovery.startScan() },
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text("重扫", fontSize = 12.sp, color = MobileTokens.AccentGold)
+                }
+            }
+        }
+        Row(
+            modifier = Modifier
+                .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                .clickable {
+                    val clip = MobileNetworkHelper.readClipboardText(context)
+                    val parsed = parseClipboardServerText(clip)
+                    if (parsed != null) {
+                        selectedKind = parsed.serverKind
+                        serverUrl = parsed.serverUrl
+                        parsed.username?.let { username = it }
+                        if (displayName.isBlank()) {
+                            displayName = parsed.displayNameHint.orEmpty()
+                        }
+                        feedback = true to "已从剪贴板识别 ${parsed.serverKind.displayLabel} 服务器地址"
+                    } else {
+                        feedback = false to "未在剪贴板中识别到有效的 http/https 媒体服务器地址"
+                    }
+                }
+                .testTag("btn_clipboard_parse")
+                .padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            MobileVectorIcon(MobileIcon.CLIPBOARD, MobileTokens.AccentGold, size = 15.dp)
+            Text("剪贴板智能粘贴", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.AccentGold)
+        }
+    }
+
+    if (discovered.isNotEmpty()) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            discovered.forEach { lan ->
+                val accent = mobileServerAccent(lan.serverKind)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 52.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MobileTokens.SurfaceElevated)
+                        .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(12.dp))
+                        .clickable {
+                            selectedKind = lan.serverKind
+                            serverUrl = lan.url
+                            if (displayName.isBlank()) displayName = lan.name
+                            feedback = true to "已填入局域网发现地址（${lan.discoverySource}）"
+                        }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Box(modifier = Modifier.size(9.dp).clip(CircleShape).background(accent))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(lan.name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextPrimary, maxLines = 1)
+                            Text(lan.url, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = MobileTokens.TextMuted, maxLines = 1)
+                        }
+                    }
+                    MobileSpecPill(text = lan.discoverySource, textColor = MobileTokens.Success)
+                }
+            }
+        }
+    } else if (!scanning) {
+        Text(
+            text = "未发现局域网广播服务器，可直接填写下方地址或使用剪贴板粘贴。",
+            fontSize = 11.5.sp,
+            color = MobileTokens.TextMuted,
+        )
+    }
+
+    // 4-server protocol selector (>= 48dp touch height)
+    Text("选择媒体协议", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextSecondary)
+    ProtocolKindSelector(
+        selectedKind = selectedKind,
+        onSelect = {
+            selectedKind = it
+            feedback = null
+        },
+    )
+
+    if (selectedKind == ServerKind.PLEX) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(MobileTokens.SurfaceElevated)
+                .border(1.dp, MobileTokens.Hairline, RoundedCornerShape(16.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("系统浏览器一键授权", fontSize = 14.5.sp, fontWeight = FontWeight.Bold, color = MobileTokens.TextPrimary)
+                MobileSpecPill(text = "安全授权", textColor = MobileTokens.AccentGold)
+            }
+            Text(
+                text = "拉起系统浏览器登录 Plex 账号，授权完成后自动发现并接入名下服务器。",
+                fontSize = 12.5.sp,
+                color = MobileTokens.TextSecondary,
+            )
+            plexPinCode?.let { code ->
+                Text(
+                    text = "等待浏览器完成授权（验证码：$code）…",
+                    fontSize = 12.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = MobileTokens.AccentGold,
+                )
+            }
+            FeedbackBanner(feedback)
+            MobilePrimaryCtaButton(
+                text = if (busy) "正在启动 Plex 授权…" else "通过浏览器授权接入 Plex",
+                icon = MobileIcon.EXTERNAL_LINK,
+                enabled = !busy,
+                onClick = {
+                    busy = true
+                    feedback = null
+                    stateHolder.launchAction {
+                        stateHolder.startPlexOAuth().onSuccess { pin ->
+                            busy = false
+                            plexPinCode = pin.code
+                            MobileNetworkHelper.openCustomTab(context, pin.authUrl)
+                            feedback = true to "已打开系统浏览器，请在页面中确认授权"
+                            stateHolder.startPollingPlexOAuth(
+                                pinId = pin.pinId,
+                                onConnected = { srv ->
+                                    plexPinCode = null
+                                    stateHolder.showToast("已接入 Plex：${srv.name}")
+                                },
+                                onError = { msg ->
+                                    plexPinCode = null
+                                    feedback = false to msg
+                                },
+                            )
+                        }.onFailure { err ->
+                            busy = false
+                            feedback = false to redactSensitiveText(err.message ?: "启动 Plex 授权失败")
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+    } else {
+        MobileTextField(
+            value = displayName,
+            onValueChange = { displayName = it },
+            label = "服务器备注（选填）",
+            placeholder = "例如：家庭影院主服",
+            testTagName = "input_server_name",
+        )
+        MobileTextField(
+            value = serverUrl,
+            onValueChange = { serverUrl = it },
+            label = "服务器地址",
+            placeholder = selectedKind.urlHint,
+            keyboardType = KeyboardType.Uri,
+            testTagName = "input_server_url",
+        )
+        MobileTextField(
+            value = username,
+            onValueChange = { username = it },
+            label = "用户名",
+            placeholder = "请输入媒体服务器账号",
+            testTagName = "input_server_user",
+        )
+        MobileTextField(
+            value = password,
+            onValueChange = { password = it },
+            label = "密码",
+            placeholder = "无密码账号可留空",
+            isPassword = !showPassword,
+            imeAction = ImeAction.Done,
+            onImeAction = {
+                focusManager.clearFocus()
+                keyboardController?.hide()
+            },
+            trailing = {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clickable { showPassword = !showPassword }
+                        .semantics { contentDescription = if (showPassword) "隐藏密码" else "显示密码" },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    MobileVectorIcon(
+                        if (showPassword) MobileIcon.EYE_OFF else MobileIcon.EYE,
+                        MobileTokens.TextSecondary,
+                        size = 18.dp,
+                    )
+                }
+            },
+            testTagName = "input_server_pass",
+        )
+
+        FeedbackBanner(feedback)
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            MobileTonalButton(
+                text = "测试连接",
+                enabled = !busy && serverUrl.isNotBlank(),
+                onClick = {
+                    busy = true
+                    feedback = null
+                    stateHolder.launchAction {
+                        stateHolder.verifyServer(serverUrl.trim(), selectedKind).onSuccess { info ->
+                            busy = false
+                            if (displayName.isBlank()) displayName = info.serverName
+                            feedback = true to "连接成功：${info.serverName}（v${info.version}）"
+                        }.onFailure { err ->
+                            busy = false
+                            feedback = false to redactSensitiveText(err.message ?: "连接失败，请检查地址与网络")
+                        }
+                    }
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("btn_test_server"),
+            )
+            MobilePrimaryCtaButton(
+                text = if (busy) "连接中…" else "保存并连接",
+                enabled = !busy && serverUrl.isNotBlank() && username.isNotBlank(),
+                onClick = {
+                    busy = true
+                    feedback = null
+                    stateHolder.launchAction {
+                        stateHolder.addAndLoginServer(
+                            ServerLoginRequest(
+                                serverKind = selectedKind,
+                                serverUrl = serverUrl.trim(),
+                                username = username.trim(),
+                                password = password,
+                                displayName = displayName.trim().takeIf { it.isNotEmpty() },
+                                proxyUrl = null,
+                            ),
+                        ).onSuccess { srv ->
+                            busy = false
+                            stateHolder.showToast("已连接服务器：${srv.name}")
+                        }.onFailure { err ->
+                            busy = false
+                            feedback = false to redactSensitiveText(err.message ?: "登录失败，请检查账号密码")
+                        }
+                    }
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("btn_save_server"),
+            )
+        }
+    }
+}
+
+@Composable
+private fun OfflineManagerSheetContent(
+    uiState: MobileUiState,
+    records: List<OfflineDownloadRecord>,
+    stateHolder: MobileAppStateHolder,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = "共 ${records.size} 项离线缓存（空间已隔离）",
+            fontSize = 12.5.sp,
+            color = MobileTokens.TextSecondary,
+        )
+        MobileSpecPill(
+            text = if (uiState.mobileSettings.wifiOnlyDownload) "仅 Wi-Fi 缓存" else "允许 5G 缓存",
+            textColor = if (uiState.mobileSettings.wifiOnlyDownload) MobileTokens.Success else MobileTokens.AccentGold,
+        )
+    }
+
+    if (records.isEmpty()) {
+        MobileEmptyState(
+            icon = MobileIcon.DOWNLOAD,
+            title = "当前空间暂无离线缓存",
+            description = "可在任意影片详情页或分集列表一键缓存，通勤与航班无网直读播放。",
+        )
+        return
+    }
+
+    records.forEach { rec ->
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(MobileTokens.SurfaceElevated)
+                .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(14.dp))
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(rec.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (!rec.subtitle.isNullOrBlank()) {
+                        Text(rec.subtitle!!, fontSize = 12.sp, color = MobileTokens.TextSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                val badge = when (rec.status) {
+                    OfflineDownloadStatus.COMPLETED -> "已完成"
+                    OfflineDownloadStatus.DOWNLOADING -> "下载 ${(rec.progressFraction * 100).toInt()}%"
+                    OfflineDownloadStatus.PAUSED -> "已暂停"
+                    OfflineDownloadStatus.QUEUED -> "排队中"
+                    OfflineDownloadStatus.FAILED -> "失败"
+                }
+                MobileSpecPill(
+                    text = badge,
+                    textColor = when (rec.status) {
+                        OfflineDownloadStatus.COMPLETED -> MobileTokens.Success
+                        OfflineDownloadStatus.FAILED -> MobileTokens.Error
+                        else -> MobileTokens.AccentGold
+                    },
+                )
+            }
+
+            if (rec.status == OfflineDownloadStatus.DOWNLOADING || rec.status == OfflineDownloadStatus.PAUSED) {
+                LinearProgressIndicator(
+                    progress = { rec.progressFraction },
+                    color = MobileTokens.AccentGold,
+                    trackColor = Color(0x26FFFFFF),
+                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(99.dp)),
+                )
+            }
+
+            val sizeLine = buildString {
+                append(formatByteSize(rec.downloadedBytes))
+                rec.totalBytes?.let { append(" / ${formatByteSize(it)}") }
+                rec.errorMessage?.let { append(" · $it") }
+            }
+            Text(text = sizeLine, fontSize = 11.5.sp, color = MobileTokens.TextMuted)
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                when (rec.status) {
+                    OfflineDownloadStatus.COMPLETED -> {
+                        MobilePrimaryCtaButton(
+                            text = "离线播放",
+                            icon = MobileIcon.PLAY,
+                            onClick = { stateHolder.playOfflineRecord(rec) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    OfflineDownloadStatus.DOWNLOADING -> {
+                        MobileTonalButton(
+                            text = "暂停",
+                            icon = MobileIcon.PAUSE,
+                            onClick = { stateHolder.offlineManager.pauseDownload(rec.key) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    else -> {
+                        MobilePrimaryCtaButton(
+                            text = "继续下载",
+                            icon = MobileIcon.DOWNLOAD,
+                            onClick = {
+                                val blocked = stateHolder.offlineManager.startOrResumeDownload(
+                                    profileId = rec.profileId,
+                                    serverId = rec.serverId,
+                                    itemId = rec.itemId,
+                                    episodeId = rec.episodeId,
+                                    mediaSourceId = rec.mediaSourceId,
+                                    title = rec.title,
+                                    subtitle = rec.subtitle,
+                                    posterUrl = rec.posterUrl,
+                                    durationMs = rec.durationMs,
+                                )
+                                if (blocked != null) stateHolder.showToast(blocked, isError = true)
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                MobileTonalButton(
+                    text = "删除",
+                    icon = MobileIcon.TRASH,
+                    activeColor = MobileTokens.Error,
+                    activeBg = Color(0x1CFF6B6B),
+                    activeBorder = Color(0x55FF6B6B),
+                    onClick = { stateHolder.offlineManager.cancelAndDelete(rec.key) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PushToTvSheetLayout(
+    uiState: MobileUiState,
+    stateHolder: MobileAppStateHolder,
+    maxContentHeight: androidx.compose.ui.unit.Dp,
+) {
+    val active = uiState.activeServer
+    var tvPairUrl by remember { mutableStateOf("") }
+    var serverKind by remember(active?.id) { mutableStateOf(active?.serverKind ?: ServerKind.EMBY) }
+    var serverUrl by remember(active?.id) { mutableStateOf(active?.baseUrl.orEmpty()) }
+    var username by remember(active?.id) { mutableStateOf(active?.username.orEmpty()) }
+    var password by remember { mutableStateOf("") }
+    var displayName by remember(active?.id) { mutableStateOf(active?.name.orEmpty()) }
+    var includeTvProxy by remember { mutableStateOf(false) }
+    var tvProxyDraft by remember { mutableStateOf("") }
+    var feedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    var pushing by remember { mutableStateOf(false) }
+    var showScanner by remember { mutableStateOf(true) }
+    val scrollState = rememberScrollState()
+
+    val isLoopbackServer = remember(serverUrl) {
+        val low = serverUrl.trim().lowercase()
+        "://127.0.0.1" in low || "://localhost" in low || "://[::1]" in low
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = maxContentHeight),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(scrollState)
+                    .padding(horizontal = 18.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (showScanner) {
+                    TvQrScannerView(
+                        onQrScanned = { scanned ->
+                            tvPairUrl = scanned.trim()
+                            showScanner = false
+                            feedback = true to "已识别客厅 Android TV 配服二维码"
+                        },
+                    )
+                } else {
+                    MobileTonalButton(
+                        text = "重新扫描电视二维码",
+                        icon = MobileIcon.SCAN,
+                        onClick = { showScanner = true },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+
+                MobileTextField(
+                    value = tvPairUrl,
+                    onValueChange = { tvPairUrl = it },
+                    label = "电视配服地址",
+                    placeholder = "http://192.168.x.x:端口/pair/…",
+                    testTagName = "input_tv_pair_url",
+                )
+
+                Text(
+                    text = "请在可信家庭局域网内使用，凭据将通过局域网 HTTP 直传至电视。",
+                    fontSize = 11.5.sp,
+                    color = MobileTokens.TextMuted,
+                )
+
+                ProtocolKindSelector(
+                    selectedKind = serverKind,
+                    onSelect = { serverKind = it },
+                )
+
+                MobileTextField(
+                    value = displayName,
+                    onValueChange = { displayName = it },
+                    label = "服务器名称（选填）",
+                    placeholder = "例如：家庭影院主服",
+                )
+                MobileTextField(
+                    value = serverUrl,
+                    onValueChange = { serverUrl = it },
+                    label = "媒体服务器地址",
+                    placeholder = serverKind.urlHint,
+                )
+                if (isLoopbackServer) {
+                    FeedbackBanner(false to "当前地址为本机回环地址，客厅电视无法访问，请改填 NAS 局域网或外网地址")
+                }
+                MobileTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = "用户名",
+                    placeholder = "请输入账号",
+                )
+                MobileTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = "密码 / 访问令牌",
+                    placeholder = "请输入登录密码或令牌",
+                    isPassword = true,
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("附带电视专用局域网代理", fontSize = 13.5.sp, fontWeight = FontWeight.Medium, color = MobileTokens.TextPrimary)
+                        Text("仅发给客厅电视，绝不影响本机网络设置", fontSize = 11.5.sp, color = MobileTokens.TextMuted)
+                    }
+                    MobileToggleSwitch(checked = includeTvProxy, onCheckedChange = { includeTvProxy = it }, label = "附带电视专用代理")
+                }
+
+                if (includeTvProxy) {
+                    MobileTextField(
+                        value = tvProxyDraft,
+                        onValueChange = { tvProxyDraft = it },
+                        label = "电视代理地址",
+                        placeholder = "http://192.168.x.x:7890",
+                    )
+                }
+
+                FeedbackBanner(feedback)
+            }
+            if (scrollState.canScrollForward) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(32.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Transparent, Color(0xF5111218)),
+                            ),
+                        ),
+                )
+            }
+        }
+
+        // Sticky footer so primary submit CTA is ALWAYS visible and never clipped below fold
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFA111218))
+                .border(0.5.dp, MobileTokens.HairlineSubtle)
+                .padding(horizontal = 18.dp, vertical = 10.dp),
+        ) {
+            MobilePrimaryCtaButton(
+                text = if (pushing) "正在推送至客厅电视…" else "一键推送配置给客厅电视",
+                icon = MobileIcon.SHARE,
+                enabled = !pushing && tvPairUrl.isNotBlank() && serverUrl.isNotBlank() && username.isNotBlank(),
+                onClick = {
+                    pushing = true
+                    feedback = null
+                    stateHolder.launchAction {
+                        stateHolder.pushServerToTv(
+                            pairUrl = tvPairUrl,
+                            serverKind = serverKind,
+                            serverUrl = serverUrl,
+                            username = username,
+                            password = password,
+                            displayName = displayName,
+                            optionalTvProxy = if (includeTvProxy) tvProxyDraft else null,
+                        ).onSuccess {
+                            pushing = false
+                            password = ""
+                            tvProxyDraft = ""
+                            feedback = true to "已成功推送配置至客厅 Android TV"
+                            stateHolder.showToast("已推送配置至客厅电视")
+                        }.onFailure { err ->
+                            pushing = false
+                            feedback = false to redactSensitiveText(err.message ?: "推送失败，请确认与电视处于同一局域网")
+                        }
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("btn_push_tv_submit"),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ProtocolKindSelector(
+    selectedKind: ServerKind,
+    onSelect: (ServerKind) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(MobileTokens.Surface)
+            .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(14.dp))
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        ServerKind.entries.forEach { kind ->
+            val selected = selectedKind == kind
+            val dot = mobileServerAccent(kind)
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(if (selected) MobileTokens.SurfaceHigh else Color.Transparent)
+                    .clickable { onSelect(kind) }
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(dot))
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = kind.shortBadge,
+                    fontSize = 12.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (selected) MobileTokens.TextPrimary else MobileTokens.TextSecondary,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConfigTransferSheetContent(stateHolder: MobileAppStateHolder) {
+    val context = LocalContext.current
+    var exportPass by remember { mutableStateOf("") }
+    var exportedCode by remember { mutableStateOf<String?>(null) }
+    var importPayload by remember { mutableStateOf("") }
+    var importPass by remember { mutableStateOf("") }
+    var feedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+
+    Text(
+        text = "可导出或导入加密配置包（不含账号密码）。若包含电视专用代理，导入手机时将自动移除并沿用系统网络。",
+        fontSize = 12.sp,
+        color = MobileTokens.TextSecondary,
+    )
+
+    MobileTextField(value = exportPass, onValueChange = { exportPass = it }, label = "导出加密口令", placeholder = "至少 6 位字符", isPassword = true)
+    MobileTonalButton(
+        text = "生成加密配置包并复制",
+        icon = MobileIcon.SHARE,
+        enabled = exportPass.trim().length >= 6,
+        onClick = {
+            stateHolder.launchAction {
+                stateHolder.exportEncryptedConfig(exportPass).onSuccess { bundle ->
+                    exportedCode = bundle
+                    MobileNetworkHelper.copyToClipboard(context, "Frama Config", bundle)
+                    feedback = true to "已生成加密配置包并复制到剪贴板"
+                }.onFailure { err ->
+                    feedback = false to redactSensitiveText(err.message ?: "导出失败")
+                }
+            }
+        },
+        modifier = Modifier.fillMaxWidth(),
+    )
+
+    exportedCode?.let { code ->
+        Text(
+            text = code.take(96) + if (code.length > 96) "…" else "",
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+            color = MobileTokens.AccentGold,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color(0xFF0B0B10))
+                .padding(10.dp),
+        )
+    }
+
+    MobileTextField(value = importPayload, onValueChange = { importPayload = it }, label = "加密配置包内容", placeholder = "粘贴已复制的加密配置文本")
+    MobileTextField(value = importPass, onValueChange = { importPass = it }, label = "解包口令", placeholder = "输入导出时设置的口令", isPassword = true)
+    FeedbackBanner(feedback)
+
+    MobilePrimaryCtaButton(
+        text = "解密并合并导入",
+        enabled = importPayload.isNotBlank() && importPass.trim().length >= 6,
+        onClick = {
+            stateHolder.launchAction {
+                stateHolder.importEncryptedConfigStripTvProxies(importPayload, importPass).onSuccess { report ->
+                    val strippedNote = if (report.strippedTvProxyCount > 0) {
+                        "；已自动移除 ${report.strippedTvProxyCount} 条电视代理"
+                    } else {
+                        ""
+                    }
+                    feedback = true to "导入成功（合并 ${report.mergedRouteCount} 条线路，待登录 ${report.pendingServers.size} 台$strippedNote）"
+                }.onFailure { err ->
+                    feedback = false to redactSensitiveText(err.message ?: "导入失败，请核对口令或内容")
+                }
+            }
+        },
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+@Composable
+private fun OtaUpdateSheetContent(
+    uiState: MobileUiState,
+    installState: UpdateInstallState,
+    stateHolder: MobileAppStateHolder,
+) {
+    val isDownloading = installState.phase == UpdateInstallPhase.DOWNLOADING ||
+        installState.phase == UpdateInstallPhase.VERIFYING
+    val channel = uiState.mobileSettings.updateChannel
+    val info = uiState.updateInfo
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        val ociSelected = channel == "oci"
+        MobileTonalButton(
+            text = "OCI 东京高速镜像",
+            enabled = !isDownloading,
+            activeColor = if (ociSelected) MobileTokens.AccentGold else null,
+            activeBg = if (ociSelected) Color(0x1CF5C542) else null,
+            activeBorder = if (ociSelected) Color(0x88F5C542) else null,
+            onClick = { stateHolder.updateOtaChannel("oci") },
+            modifier = Modifier.weight(1f),
+        )
+        MobileTonalButton(
+            text = "GitHub 直连",
+            enabled = !isDownloading,
+            activeColor = if (!ociSelected) MobileTokens.AccentGold else null,
+            activeBg = if (!ociSelected) Color(0x1CF5C542) else null,
+            activeBorder = if (!ociSelected) Color(0x88F5C542) else null,
+            onClick = { stateHolder.updateOtaChannel("github") },
+            modifier = Modifier.weight(1f),
+        )
+    }
+
+    if (isDownloading) {
+        Text("下载期间已锁定渠道切换，完成后自动校验 SHA-256 与应用签名。", fontSize = 11.5.sp, color = MobileTokens.TextMuted)
+    }
+
+    if (uiState.updateChecking) {
+        Text("正在检查更新清单…", fontSize = 13.sp, color = MobileTokens.TextSecondary)
+    } else if (uiState.updateError != null) {
+        FeedbackBanner(false to uiState.updateError)
+    } else if (info != null) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(MobileTokens.SurfaceElevated)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = if (info.hasUpdate) "发现新版本：v${info.latestVersion}" else "已是最新版本（v${info.currentVersion}）",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (info.hasUpdate) MobileTokens.AccentGold else MobileTokens.Success,
+            )
+            Text("通道来源：${info.sourceLabel}", fontSize = 12.sp, color = MobileTokens.TextSecondary)
+            if (!info.notesPreview.isNullOrBlank()) {
+                Text(info.notesPreview!!, fontSize = 12.5.sp, color = MobileTokens.TextPrimary)
+            }
+        }
+    }
+
+    if (installState.phase != UpdateInstallPhase.IDLE) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            installState.message?.let { Text(it, fontSize = 12.5.sp, color = MobileTokens.TextPrimary) }
+            if (isDownloading) {
+                LinearProgressIndicator(
+                    progress = { installState.progress ?: 0f },
+                    color = MobileTokens.AccentGold,
+                    trackColor = Color(0x26FFFFFF),
+                    modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(99.dp)),
+                )
+            }
+        }
+    }
+
+    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+        if (isDownloading) {
+            MobileTonalButton(
+                text = "取消下载",
+                activeColor = MobileTokens.Error,
+                onClick = { stateHolder.appUpdater.cancel() },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        } else if (installState.phase == UpdateInstallPhase.PERMISSION_REQUIRED) {
+            MobilePrimaryCtaButton(
+                text = "前往授权安装",
+                onClick = { stateHolder.appUpdater.openUnknownSourcesSettings() },
+                modifier = Modifier.weight(1f),
+            )
+            MobileTonalButton(
+                text = "重试安装",
+                onClick = { stateHolder.appUpdater.retryInstallDownloaded() },
+                modifier = Modifier.weight(1f),
+            )
+        } else {
+            MobileTonalButton(
+                text = "重新检查",
+                onClick = { stateHolder.checkForUpdates(manual = true) },
+                modifier = Modifier.weight(1f),
+            )
+            if (info?.hasUpdate == true) {
+                MobilePrimaryCtaButton(
+                    text = "立即下载升级",
+                    icon = MobileIcon.DOWNLOAD,
+                    onClick = stateHolder::startOtaDownload,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LicensesSheetContent() {
+    val context = LocalContext.current
+    val notices = remember(context) { MobileNetworkHelper.readBundledLicensesText(context) }
+    Text(
+        text = notices,
+        fontSize = 11.5.sp,
+        fontFamily = FontFamily.Monospace,
+        color = MobileTokens.TextSecondary,
+        lineHeight = 16.sp,
+    )
+}
+
+@Composable
+private fun FeedbackBanner(feedback: Pair<Boolean, String>?) {
+    if (feedback == null) return
+    val (ok, msg) = feedback
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("sheet_feedback_banner")
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (ok) Color(0x1F4ADE80) else Color(0x1FFF6B6B))
+            .border(
+                1.dp,
+                if (ok) Color(0x554ADE80) else Color(0x66FF6B6B),
+                RoundedCornerShape(10.dp),
+            )
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+    ) {
+        Text(
+            text = msg,
+            fontSize = 12.sp,
+            color = if (ok) MobileTokens.Success else Color(0xFFFF9C9C),
+        )
+    }
+}
+
+@Composable
+private fun MobileTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    label: String? = null,
+    isPassword: Boolean = false,
+    keyboardType: KeyboardType = KeyboardType.Text,
+    imeAction: ImeAction = ImeAction.Next,
+    onImeAction: (() -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null,
+    testTagName: String? = null,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        if (!label.isNullOrBlank()) {
+            Text(
+                text = label,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = MobileTokens.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            placeholder = {
+                Text(
+                    text = placeholder,
+                    color = MobileTokens.TextMuted,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
+            singleLine = true,
+            visualTransformation = if (isPassword) PasswordVisualTransformation() else VisualTransformation.None,
+            keyboardOptions = KeyboardOptions(keyboardType = keyboardType, imeAction = imeAction),
+            keyboardActions = KeyboardActions(
+                onDone = { onImeAction?.invoke() },
+                onGo = { onImeAction?.invoke() },
+            ),
+            trailingIcon = trailing,
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = MobileTokens.TextPrimary,
+                unfocusedTextColor = MobileTokens.TextPrimary,
+                focusedBorderColor = MobileTokens.AccentGold,
+                unfocusedBorderColor = MobileTokens.Hairline,
+                focusedContainerColor = MobileTokens.SurfaceElevated,
+                unfocusedContainerColor = MobileTokens.SurfaceElevated,
+                cursorColor = MobileTokens.AccentGold,
+            ),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (testTagName != null) Modifier.testTag(testTagName) else Modifier),
+        )
+    }
+}

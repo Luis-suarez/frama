@@ -156,4 +156,55 @@ interface EmbyRepository {
         PlaybackDiagnosticsSummary()
 
     suspend fun clearPlaybackFailureSamples(): Int = 0
+
+    // --- Mobile / Cross-device incremental capabilities (all have safe defaults for TV zero-regression) ---
+
+    fun validateTvProxyUrl(rawProxyUrl: String): String =
+        normalizePasswordlessHttpProxyUrl(rawProxyUrl)
+            ?: throw FramaError.InvalidInput("代理地址格式无效，请使用 http://地址:端口")
+
+    suspend fun pushServerToLanTv(pairUrl: String, request: ServerLoginRequest): Unit =
+        throw FramaError.InvalidInput("当前环境不支持推送配置给客厅电视")
+
+    suspend fun importEncryptedConfigStripProxies(
+        payload: String,
+        passphrase: String,
+    ): MobileConfigImportReport {
+        val report = importEncryptedConfig(payload, passphrase)
+        return MobileConfigImportReport(
+            sourceProfileName = report.sourceProfileName,
+            preferencesApplied = report.preferencesApplied,
+            mergedRouteCount = report.mergedRouteCount,
+            strippedTvProxyCount = 0,
+            pendingServers = report.pendingServers.map { it.copy(proxyUrl = null) },
+        )
+    }
+
+    suspend fun discoverPlexServers(plexToken: String): List<PlexDiscoveredServer> = emptyList()
+
+    suspend fun resolvePlaybackWithOptions(
+        itemId: String,
+        mediaSourceId: String? = null,
+        maxBitrateBps: Long? = null,
+    ): PlaybackPlan = resolvePlayback(itemId, mediaSourceId)
+
+    suspend fun resolveOfflineDownload(
+        itemId: String,
+        mediaSourceId: String? = null,
+        expectedServerId: String? = null,
+    ): PlaybackPlan = resolvePlayback(itemId, mediaSourceId)
+
+    suspend fun recordOfflineCachedPlaybackProgress(
+        serverId: String,
+        itemId: String,
+        mediaSourceId: String,
+        positionMs: Long,
+        durationMs: Long?,
+        isStopped: Boolean,
+        clientSeq: Long? = null,
+    ): Boolean = false
+
+    fun allocateClientPlaybackSeq(): Long = 0L
+
+    fun setKidsReadonlyBorrowMode(enabled: Boolean) {}
 }

@@ -116,4 +116,96 @@ class AndroidAppUpdaterTest {
         assertNotNull(mismatchErr)
         assertTrue(mismatchErr.contains("签名证书"))
     }
+
+    @Test
+    fun verifyApkArchiveIdentityRejectsCrossFlavorTvMobileOverwrite() {
+        // Mobile app receiving TV APK MUST be rejected even with identical package & signer.
+        val tvOverMobile = verifyApkArchiveIdentity(
+            archivePackageName = "io.github.luissuarez.frama",
+            expectedPackageName = "io.github.luissuarez.frama",
+            archiveSigning = ApkSigningSet(currentSigners = setOf(certA)),
+            installedSigning = ApkSigningSet(currentSigners = setOf(certA)),
+            archiveFlavor = "tv",
+            installedFlavor = "mobile",
+        )
+        assertNotNull(tvOverMobile)
+        assertTrue(tvOverMobile.contains("不匹配"))
+
+        // TV app receiving Mobile APK MUST be rejected.
+        val mobileOverTv = verifyApkArchiveIdentity(
+            archivePackageName = "io.github.luissuarez.frama",
+            expectedPackageName = "io.github.luissuarez.frama",
+            archiveSigning = ApkSigningSet(currentSigners = setOf(certA)),
+            installedSigning = ApkSigningSet(currentSigners = setOf(certA)),
+            archiveFlavor = "mobile",
+            installedFlavor = "tv",
+        )
+        assertNotNull(mobileOverTv)
+
+        // Same flavor passes cleanly.
+        assertNull(
+            verifyApkArchiveIdentity(
+                archivePackageName = "io.github.luissuarez.frama",
+                expectedPackageName = "io.github.luissuarez.frama",
+                archiveSigning = ApkSigningSet(currentSigners = setOf(certA)),
+                installedSigning = ApkSigningSet(currentSigners = setOf(certA)),
+                archiveFlavor = "mobile",
+                installedFlavor = "mobile",
+            ),
+        )
+    }
+
+    @Test
+    fun whitelistMediaDataSourceConfinesFileUrisToOfflineAndSubtitleDirs() {
+        val tempFilesDir = kotlin.io.path.createTempDirectory("frama-whitelist-test").toFile()
+        try {
+            val offlineDir = java.io.File(tempFilesDir, "offline_media").apply { mkdirs() }
+            val subDir = java.io.File(tempFilesDir, "local_subtitles").apply { mkdirs() }
+            val dbDir = java.io.File(tempFilesDir.parentFile, "databases").apply { mkdirs() }
+
+            val okMovie = java.io.File(offlineDir, "clip.mkv").apply { writeText("ok") }
+            val okSub = java.io.File(subDir, "sub.ass").apply { writeText("ok") }
+            val secretDb = java.io.File(dbDir, "emby.db").apply { writeText("secret") }
+            val escapeTraversal = java.io.File(offlineDir, "../databases/emby.db")
+
+            val allowedRoots = listOf(offlineDir, subDir)
+            assertTrue(
+                io.github.luissuarez.frama.player.isAllowedWhitelistedLocalFilePath(
+                    scheme = "file",
+                    rawPath = okMovie.absolutePath,
+                    allowedRoots = allowedRoots,
+                ),
+            )
+            assertTrue(
+                io.github.luissuarez.frama.player.isAllowedWhitelistedLocalFilePath(
+                    scheme = "file",
+                    rawPath = okSub.absolutePath,
+                    allowedRoots = allowedRoots,
+                ),
+            )
+            kotlin.test.assertFalse(
+                io.github.luissuarez.frama.player.isAllowedWhitelistedLocalFilePath(
+                    scheme = "file",
+                    rawPath = secretDb.absolutePath,
+                    allowedRoots = allowedRoots,
+                ),
+            )
+            kotlin.test.assertFalse(
+                io.github.luissuarez.frama.player.isAllowedWhitelistedLocalFilePath(
+                    scheme = "file",
+                    rawPath = escapeTraversal.absolutePath,
+                    allowedRoots = allowedRoots,
+                ),
+            )
+            kotlin.test.assertFalse(
+                io.github.luissuarez.frama.player.isAllowedWhitelistedLocalFilePath(
+                    scheme = "content",
+                    rawPath = okMovie.absolutePath,
+                    allowedRoots = allowedRoots,
+                ),
+            )
+        } finally {
+            tempFilesDir.deleteRecursively()
+        }
+    }
 }

@@ -1272,31 +1272,55 @@ pub fn normalize_sha256_hex(raw: &str) -> Option<String> {
 }
 
 /// Choose the most compatible APK asset for `preferred_abi`:
-/// 1) Exact ABI match (e.g. `armeabi-v7a` for TCL/Sony 32-bit Android TV)
-/// 2) Universal APK (`universal` or ABI-agnostic `.apk`)
+/// 1) Flavor-scoped match: `"mobile:<abi>"` restricts candidates to APKs containing `"mobile"`,
+///    while legacy unscoped `"<abi>"` (Android TV) prefers non-mobile APKs so dual-APK releases
+///    never cross-install between TV and phone/tablet.
+/// 2) Exact ABI match (e.g. `armeabi-v7a` for TCL/Sony 32-bit Android TV, `arm64-v8a` for phones)
+/// 3) Universal APK (`universal` or ABI-agnostic `.apk`)
 ///
 /// Never returns an incompatible architecture-specific APK.
 pub fn select_apk_asset<'a>(
     assets: &'a [GithubReleaseAssetDto],
     preferred_abi: &str,
 ) -> Option<&'a GithubReleaseAssetDto> {
-    let apks: Vec<&GithubReleaseAssetDto> = assets
+    let raw_pref = preferred_abi.trim().to_ascii_lowercase();
+    let (wanted_flavor, wanted_abi) = match raw_pref.split_once(':') {
+        Some((flavor, abi)) => (Some(flavor.trim()), abi.trim()),
+        None => (None, raw_pref.as_str()),
+    };
+    let all_apks: Vec<&GithubReleaseAssetDto> = assets
         .iter()
         .filter(|a| {
             a.name.to_ascii_lowercase().ends_with(".apk")
                 && !a.browser_download_url.trim().is_empty()
         })
         .collect();
+    if all_apks.is_empty() {
+        return None;
+    }
+
+    let apks: Vec<&GithubReleaseAssetDto> = match wanted_flavor {
+        Some("mobile") => all_apks
+            .into_iter()
+            .filter(|a| a.name.to_ascii_lowercase().contains("mobile"))
+            .collect(),
+        // Legacy Android TV clients omit the flavor prefix and pass raw ABI (e.g. "arm64-v8a").
+        // Strictly exclude mobile APKs with ZERO fallback so a mobile-only release can never
+        // overwrite an Android TV installation with the same applicationId.
+        _ => all_apks
+            .into_iter()
+            .filter(|a| !a.name.to_ascii_lowercase().contains("mobile"))
+            .collect(),
+    };
     if apks.is_empty() {
         return None;
     }
 
-    let wanted_abi = preferred_abi.trim().to_ascii_lowercase();
     if !wanted_abi.is_empty() {
         if let Some(exact) = apks
             .iter()
             .copied()
-            .find(|a| a.name.to_ascii_lowercase().contains(&wanted_abi))
+            .find(|a| a.name.to_ascii_lowercase().contains(wanted_abi))
         {
             return Some(exact);
         }
@@ -1755,5 +1779,50 @@ mod tests {
             "triple-encoded secret leaked: {triple}"
         );
         assert!(triple.to_string().contains("keep=ok"));
+    }
+
+    #[test]
+    fn select_apk_asset_isolates_mobile_and_tv_flavors_cleanly() {
+        let assets = vec![
+            GithubReleaseAssetDto {
+                name: "frama-tv-v0.3.0-arm64-v8a.apk".to_string(),
+                browser_download_url: "https://example.invalid/tv-arm64.apk".to_string(),
+                size: 100,
+                sha256: None,
+            },
+            GithubReleaseAssetDto {
+                name: "frama-mobile-v0.3.0-arm64-v8a.apk".to_string(),
+                browser_download_url: "https://example.invalid/mobile-arm64.apk".to_string(),
+                size: 100,
+                sha256: None,
+            },
+            GithubReleaseAssetDto {
+                name: "frama-mobile-v0.3.0-universal.apk".to_string(),
+                browser_download_url: "https://example.invalid/mobile-universal.apk".to_string(),
+                size: 100,
+                sha256: None,
+            },
+        ];
+        // Legacy Android TV query without prefix must never pick a mobile APK.
+        let tv = select_apk_asset(&assets, "arm64-v8a").expect("tv asset");
+        assert_eq!(tv.name, "frama-tv-v0.3.0-arm64-v8a.apk");
+
+        // Mobile query must strictly pick mobile flavor, falling back to mobile-universal only.
+        let mob_exact = select_apk_asset(&assets, "mobile:arm64-v8a").expect("mobile exact");
+        assert_eq!(mob_exact.name, "frama-mobile-v0.3.0-arm64-v8a.apk");
+
+        let mob_fallback = select_apk_asset(&assets, "mobile:x86_64").expect("mobile universal");
+        assert_eq!(mob_fallback.name, "frama-mobile-v0.3.0-universal.apk");
+
+        // TV-only release must return None for mobile query rather than cross-installing TV APK.
+        let tv_only = vec![assets[0].clone()];
+        assert!(select_apk_asset(&tv_only, "mobile:arm64-v8a").is_none());
+
+        // Mobile-only release must return None for legacy unprefixed TV query AND explicit tv: query
+        // rather than cross-installing Mobile APK onto an Android TV device.
+        let mobile_only = vec![assets[1].clone(), assets[2].clone()];
+        assert!(select_apk_asset(&mobile_only, "arm64-v8a").is_none());
+        assert!(select_apk_asset(&mobile_only, "tv:arm64-v8a").is_none());
+        assert!(select_apk_asset(&mobile_only, "").is_none());
     }
 }

@@ -427,7 +427,7 @@ impl EmbyCore {
                 .apk_url
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && top_level_apk_matches_flavor(s, preferred_abi))
             {
                 let resolved = Url::parse(raw_apk)
                     .or_else(|_| release_api_url.join(raw_apk))
@@ -596,10 +596,48 @@ pub(crate) fn normalize_subtitle_style(raw: Option<&str>) -> &'static str {
     }
 }
 
+pub(crate) fn top_level_apk_matches_flavor(raw_apk_url: &str, preferred_abi: &str) -> bool {
+    let prefers_mobile = preferred_abi
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("mobile:");
+    let lower = raw_apk_url.to_ascii_lowercase();
+    if prefers_mobile {
+        lower.contains("mobile")
+    } else {
+        !lower.contains("mobile")
+    }
+}
+
 pub(crate) fn normalize_buffer_preset(raw: Option<&str>) -> &'static str {
     match raw.map(str::trim).unwrap_or("standard") {
         "high_bitrate" => "high_bitrate",
         "fast_start" => "fast_start",
         _ => "standard",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::top_level_apk_matches_flavor;
+
+    #[test]
+    fn top_level_apk_url_strictly_enforces_mobile_and_tv_flavor_isolation() {
+        assert!(top_level_apk_matches_flavor(
+            "https://example.invalid/frama-mobile-v1.0.0-arm64-v8a.apk",
+            "mobile:arm64-v8a"
+        ));
+        assert!(!top_level_apk_matches_flavor(
+            "https://example.invalid/frama-tv-v1.0.0-arm64-v8a.apk",
+            "mobile:arm64-v8a"
+        ));
+        assert!(top_level_apk_matches_flavor(
+            "https://example.invalid/frama-tv-v1.0.0-arm64-v8a.apk",
+            "arm64-v8a"
+        ));
+        assert!(!top_level_apk_matches_flavor(
+            "https://example.invalid/frama-mobile-v1.0.0-arm64-v8a.apk",
+            "arm64-v8a"
+        ));
     }
 }

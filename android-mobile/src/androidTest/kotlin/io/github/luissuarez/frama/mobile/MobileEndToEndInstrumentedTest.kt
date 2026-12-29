@@ -1,0 +1,589 @@
+package io.github.luissuarez.frama.mobile
+
+import android.content.pm.ActivityInfo
+import android.os.ParcelFileDescriptor
+import android.util.Log
+import android.view.inputmethod.InputMethodManager
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import io.github.luissuarez.frama.domain.OfflineDownloadStatus
+import io.github.luissuarez.frama.domain.ServerKind
+import io.github.luissuarez.frama.mobile.ui.MobileRoute
+import io.github.luissuarez.frama.mobile.ui.MobileSheet
+import io.github.luissuarez.frama.mobile.ui.MobileTopTab
+import io.github.luissuarez.frama.mobile.ui.ParentalGateAction
+import io.github.luissuarez.frama.player.Media3PlayerEngine
+import io.github.luissuarez.frama.player.TransportState
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.File
+
+/**
+ * Full real-APK end-to-end instrumentation verification on Frama_Phone_API34 and Frama_Tablet_API34.
+ *
+ * Connects over real HTTP Emby protocol to the host test media server (`http://127.0.0.1:18096`
+ * via `adb reverse`), exercises server onboarding, home/library/search/detail/favorite/played/undo,
+ * real disk offline download + real offline playback & resume persistence, real Media3 + FFmpeg +
+ * libass playback of an ffmpeg-synthesized bright-scene multi-track MKV on BOTH phone & tablet,
+ * real audio/subtitle track switching (ASS -> SRT -> Off -> ASS), seek accuracy, real 1.5x speed
+ * clock verification, lock-screen guard, right floating 300dp card + ASS avoidance, Kids Mode
+ * cross-space atomic reset + parental arithmetic lock, >=48dp touch targets & TalkBack semantics,
+ * real 1.3x large-font scaling without Activity recreation, and full decoder teardown.
+ */
+@RunWith(AndroidJUnit4::class)
+class MobileEndToEndInstrumentedTest {
+
+    @get:Rule
+    val composeRule = createAndroidComposeRule<MobileMainActivity>()
+
+    private fun serverUrl(): String =
+        InstrumentationRegistry.getArguments().getString("frama_test_server_url")
+            ?: "http://10.0.2.2:18096"
+
+    private fun runShellCommandFully(cmd: String): String {
+        val uiAuto = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val pfd = uiAuto.executeShellCommand(cmd)
+        return ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+            input.readBytes().toString(Charsets.UTF_8)
+        }
+    }
+
+    private fun captureStage(name: String, settleMs: Long = 1_200L) {
+        composeRule.waitForIdle()
+        Thread.sleep(settleMs)
+        Log.i(CAPTURE_TAG, "STAGE_READY:$name")
+        Thread.sleep(1_400L)
+    }
+
+    private fun waitUntil(
+        timeoutMs: Long = 15_000L,
+        diagnostic: () -> String = { "condition not met" },
+        predicate: () -> Boolean,
+    ) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (predicate()) return
+            Thread.sleep(200L)
+        }
+        assertTrue("Timed out after ${timeoutMs}ms: ${diagnostic()}", predicate())
+    }
+
+    private fun hideKeyboard() {
+        composeRule.runOnUiThread {
+            val imm = composeRule.activity.getSystemService(InputMethodManager::class.java)
+            imm?.hideSoftInputFromWindow(composeRule.activity.window.decorView.windowToken, 0)
+            composeRule.activity.currentFocus?.clearFocus()
+        }
+        composeRule.waitForIdle()
+        Thread.sleep(300L)
+    }
+
+    private fun assertMinTouchTarget48dp(tag: String) {
+        val bounds = composeRule.onNodeWithTag(tag).getUnclippedBoundsInRoot()
+        assertTrue(
+            "Touch target '$tag' width ${bounds.width.value}dp must be >= 48dp",
+            bounds.width.value >= 47.5f,
+        )
+        assertTrue(
+            "Touch target '$tag' height ${bounds.height.value}dp must be >= 48dp",
+            bounds.height.value >= 47.5f,
+        )
+    }
+
+    private fun verifyLiveTrackSwitchingSeekAndSpeed(
+        engine: Media3PlayerEngine,
+        deviceLabel: String,
+    ) {
+        // Wait for multi-track audio (>=2) and subtitle (>=2, including ASS) discovery
+        waitUntil(
+            timeoutMs = 10_000L,
+            diagnostic = {
+                val cat = engine.tracks.value
+                "$deviceLabel audio=${cat.audioTracks.map { "${it.label}:${it.isSelected}" }}, " +
+                    "sub=${cat.subtitleTracks.map { "${it.label}:ass=${it.isAssSubtitle}:${it.isSelected}" }}"
+            },
+        ) {
+            val cat = engine.tracks.value
+            cat.audioTracks.size >= 2 && cat.subtitleTracks.size >= 2
+        }
+
+        // 1. Real Audio track switch (AAC -> EAC3 5.1) + assert target selected
+        val initialAudio = engine.tracks.value.audioTracks
+        val secondAudio = initialAudio[1]
+        composeRule.runOnUiThread { engine.selectAudioTrack(secondAudio.id) }
+        waitUntil(
+            timeoutMs = 6_000L,
+            diagnostic = { "$deviceLabel audio tracks after switch: ${engine.tracks.value.audioTracks}" },
+        ) {
+            engine.tracks.value.audioTracks.any { it.id == secondAudio.id && it.isSelected }
+        }
+
+        // 2. Real Subtitle cycle: SRT -> Off -> Restore ASS, asserting every transition
+        val subs = engine.tracks.value.subtitleTracks
+        val assTrack = subs.firstOrNull { it.isAssSubtitle } ?: subs.first()
+        val srtTrack = subs.firstOrNull { it.id != assTrack.id } ?: subs.last()
+
+        composeRule.runOnUiThread { engine.selectSubtitleTrack(srtTrack.id) }
+        waitUntil(
+            timeoutMs = 6_000L,
+            diagnostic = { "$deviceLabel subs after SRT switch: ${engine.tracks.value.subtitleTracks}" },
+        ) {
+            engine.tracks.value.subtitleTracks.any { it.id == srtTrack.id && it.isSelected }
+        }
+
+        composeRule.runOnUiThread { engine.selectSubtitleTrack(null) }
+        waitUntil(
+            timeoutMs = 6_000L,
+            diagnostic = { "$deviceLabel subs after disabling: ${engine.tracks.value.subtitleTracks}" },
+        ) {
+            engine.tracks.value.subtitleTracks.none { it.isSelected }
+        }
+
+        composeRule.runOnUiThread { engine.selectSubtitleTrack(assTrack.id) }
+        waitUntil(
+            timeoutMs = 6_000L,
+            diagnostic = { "$deviceLabel subs after restoring ASS: ${engine.tracks.value.subtitleTracks}" },
+        ) {
+            engine.tracks.value.subtitleTracks.any { it.id == assTrack.id && it.isSelected }
+        }
+
+        // 3. Real accurate Seek to 12,000ms
+        composeRule.runOnUiThread { engine.seekTo(12_000L) }
+        waitUntil(
+            timeoutMs = 5_000L,
+            diagnostic = { "$deviceLabel pos after seek(12000): ${engine.currentPositionMs()}" },
+        ) {
+            engine.currentPositionMs() in 9_500L..16_500L
+        }
+
+        // 4. Real 1.5x Sonic speed verification (verify playback clock actually advances faster than 1.0x)
+        composeRule.runOnUiThread { engine.setSpeed(1.5f) }
+        Thread.sleep(300L)
+        assertEquals(1.5f, engine.state.value.playbackSpeed, 0.05f)
+        val fastStart = engine.currentPositionMs()
+        Thread.sleep(2_000L)
+        val fastEnd = engine.currentPositionMs()
+        val fastDelta = fastEnd - fastStart
+        assertTrue(
+            "$deviceLabel 1.5x speed must advance >= 2200ms in 2s wall time (actual=${fastDelta}ms)",
+            fastDelta >= 2_200L,
+        )
+
+        // Restore 1.0x and seek to 6,000ms then wait 2.7s so a dense 2.5s ASS cue is guaranteed on screen
+        composeRule.runOnUiThread {
+            engine.setSpeed(1.0f)
+            engine.seekTo(6_000L)
+        }
+        Thread.sleep(2_700L)
+    }
+
+    private fun onboardServerIfNeeded(isTablet: Boolean) {
+        waitUntil(15_000L) {
+            val holder = composeRule.activity.inspectStateHolderForTest()
+            holder != null && !holder.uiState.value.isLoadingBootstrap
+        }
+        val holder = requireNotNull(composeRule.activity.inspectStateHolderForTest())
+        if (holder.uiState.value.activeServer == null) {
+            waitUntil(10_000L) {
+                composeRule.onAllNodesWithTag("input_server_url").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithTag("input_server_name").performTextReplacement("Frama 影院主服")
+            composeRule.onNodeWithTag("input_server_url").performTextReplacement(serverUrl())
+            composeRule.onNodeWithTag("input_server_user").performTextReplacement("cinema_user")
+            composeRule.onNodeWithTag("input_server_pass").performTextReplacement("testpass123")
+            runCatching { composeRule.onNodeWithTag("input_server_pass").performImeAction() }
+            hideKeyboard()
+            composeRule.onNodeWithTag("btn_save_server").performScrollTo()
+            if (!isTablet) {
+                captureStage("phone_02_add_server", settleMs = 700L)
+            }
+            composeRule.onNodeWithTag("btn_save_server").performClick()
+            composeRule.waitForIdle()
+        }
+
+        waitUntil(
+            timeoutMs = 20_000L,
+            diagnostic = {
+                val st = holder.uiState.value
+                val directVerify = runCatching {
+                    runBlocking {
+                        withTimeoutOrNull(4_000L) {
+                            holder.verifyServer(serverUrl(), ServerKind.EMBY).toString()
+                        } ?: "VERIFY_TIMED_OUT_4S"
+                    }
+                }.getOrElse { "VERIFY_EXC:${it.javaClass.simpleName}:${it.message}" }
+                "url=${serverUrl()}, activeServer=${st.activeServer?.id}, sheet=${st.activeSheet}, " +
+                    "homeError=${st.homeError}, toast=${st.toastMessage}, directVerify=$directVerify"
+            },
+        ) {
+            val st = holder.uiState.value
+            st.activeServer != null && st.homeData != null && st.homeData.latestSections.isNotEmpty()
+        }
+    }
+
+    @Test
+    fun verifyPhoneFullProductionFlowAndBrightMkvPlayback() {
+        // Confirm baseline fontScale is cleanly 1.0 before any captures
+        val baselineScale = composeRule.activity.resources.configuration.fontScale
+        assertTrue("Expected baseline fontScale ~1.0, got $baselineScale", baselineScale in 0.95f..1.05f)
+
+        onboardServerIfNeeded(isTablet = false)
+        val holder = requireNotNull(composeRule.activity.inspectStateHolderForTest())
+        val engine = requireNotNull(composeRule.activity.inspectPlayerEngineForTest())
+
+        // 1. Home screen + >=48dp touch target audit on bottom navigation tabs
+        composeRule.onNodeWithTag("screen_home").assertIsDisplayed()
+        assertMinTouchTarget48dp("nav_tab_home")
+        assertMinTouchTarget48dp("nav_tab_library")
+        assertMinTouchTarget48dp("nav_tab_search")
+        assertMinTouchTarget48dp("nav_tab_settings")
+        captureStage("phone_01_home", settleMs = 3_000L)
+
+        // 2. Library tab + filter
+        composeRule.onNodeWithTag("nav_tab_library").performClick()
+        waitUntil(10_000L) { holder.uiState.value.libraryItems.isNotEmpty() }
+        composeRule.onNodeWithTag("screen_library").assertIsDisplayed()
+        captureStage("phone_03_library", settleMs = 1_000L)
+
+        // 3. Search tab + live query
+        composeRule.onNodeWithTag("nav_tab_search").performClick()
+        composeRule.onNodeWithTag("input_search").performTextReplacement("星环")
+        hideKeyboard()
+        waitUntil(10_000L) { holder.uiState.value.searchResults.isNotEmpty() }
+        captureStage("phone_04_search", settleMs = 900L)
+
+        // 4. Open Series detail (雨夜回声) to test seasons, favorite, played/undo, offline cache
+        composeRule.runOnUiThread { holder.openDetail("neon-rain") }
+        waitUntil(10_000L) {
+            val st = holder.uiState.value
+            st.detail?.id == "neon-rain" && st.detailEpisodes.isNotEmpty()
+        }
+        composeRule.onNodeWithTag("screen_detail").assertIsDisplayed()
+        assertMinTouchTarget48dp("btn_detail_favorite")
+        assertMinTouchTarget48dp("btn_detail_played")
+        assertMinTouchTarget48dp("btn_detail_offline")
+        captureStage("phone_05_detail", settleMs = 1_000L)
+
+        // Toggle favorite & played + undo
+        composeRule.onNodeWithTag("btn_detail_favorite").performClick()
+        Thread.sleep(450L)
+        composeRule.onNodeWithTag("btn_detail_favorite").performClick()
+        Thread.sleep(450L)
+        composeRule.onNodeWithTag("btn_detail_played").performClick()
+        Thread.sleep(450L)
+        composeRule.onNodeWithTag("btn_detail_played").performClick()
+        Thread.sleep(450L)
+
+        // 5. Real disk offline download + real offline playback + resume persistence verification
+        composeRule.onNodeWithTag("btn_detail_offline").performClick()
+        waitUntil(25_000L) {
+            val recs = holder.offlineManager.recordsForProfile(holder.uiState.value.activeProfile.id)
+            recs.any { it.status == OfflineDownloadStatus.COMPLETED }
+        }
+        val completedRec = holder.offlineManager
+            .recordsForProfile(holder.uiState.value.activeProfile.id)
+            .first { it.status == OfflineDownloadStatus.COMPLETED }
+        val diskFile = File(completedRec.localFilePath)
+        assertTrue("Offline cached media file must exist on disk", diskFile.isFile)
+        assertTrue("Offline cached media file must be > 100KB", diskFile.length() > 100_000L)
+
+        // Launch offline playback from local whitelisted file, advance, exit, assert resume persisted
+        composeRule.runOnUiThread { holder.playOfflineRecord(completedRec) }
+        waitUntil(18_000L) {
+            val st = engine.state.value
+            (st.transport == TransportState.PLAYING || st.transport == TransportState.READY) &&
+                !st.videoResolution.isNullOrBlank()
+        }
+        Thread.sleep(2_500L)
+        assertTrue("Offline playback position must advance > 1500ms", engine.currentPositionMs() > 1_500L)
+        composeRule.runOnUiThread { holder.exitPlayer() }
+        waitUntil(8_000L) {
+            engine.state.value.transport == TransportState.IDLE && engine.currentExoPlayer() == null
+        }
+        val persistedRec = holder.offlineManager
+            .recordsForProfile(holder.uiState.value.activeProfile.id)
+            .first { it.key == completedRec.key }
+        assertTrue(
+            "Offline lastPositionMs must persist on exit (actual=${persistedRec.lastPositionMs})",
+            persistedRec.lastPositionMs > 1_000L,
+        )
+
+        // Re-open offline playback and confirm it resumes from persisted position
+        composeRule.runOnUiThread { holder.playOfflineRecord(persistedRec) }
+        waitUntil(18_000L) {
+            val st = engine.state.value
+            (st.transport == TransportState.PLAYING || st.transport == TransportState.READY) &&
+                engine.currentPositionMs() > 1_000L
+        }
+        composeRule.runOnUiThread { holder.exitPlayer() }
+        waitUntil(8_000L) {
+            engine.state.value.transport == TransportState.IDLE && engine.currentExoPlayer() == null
+        }
+
+        // 6. Launch real online playback of Series S1E2 in Phone Portrait mode (16:9 top + companion panel)
+        composeRule.runOnUiThread { holder.playItem("neon-s1e2", startFromBeginning = true) }
+        waitUntil(
+            timeoutMs = 20_000L,
+            diagnostic = {
+                val st = engine.state.value
+                val tr = engine.tracks.value
+                val ui = holder.uiState.value
+                "transport=${st.transport}, videoRes=${st.videoResolution}, vDec=${st.activeVideoDecoder}, " +
+                    "aDec=${st.activeAudioDecoder}, err=${st.errorMessage}, uiErr=${ui.playerError}, " +
+                    "pos=${engine.currentPositionMs()}, audio=${tr.audioTracks.size}, sub=${tr.subtitleTracks.size}"
+            },
+        ) {
+            val st = engine.state.value
+            (st.transport == TransportState.PLAYING || st.transport == TransportState.READY) &&
+                !st.videoResolution.isNullOrBlank()
+        }
+        val resText = engine.state.value.videoResolution
+        assertNotNull("Decoded videoSize must be > 0", resText)
+        assertTrue("Expected 1280x720 video resolution, got $resText", resText!!.startsWith("1280"))
+        assertNotNull("Active video decoder name must be populated", engine.state.value.activeVideoDecoder)
+        assertNotNull("Active audio decoder name must be populated", engine.state.value.activeAudioDecoder)
+
+        // Assert real playback frame clock progression + allow dense 2.5s ASS cue to appear cleanly
+        val posBefore = engine.currentPositionMs()
+        Thread.sleep(2_700L)
+        val posAfter = engine.currentPositionMs()
+        assertTrue("Playback position must advance (before=$posBefore, after=$posAfter)", posAfter > posBefore + 1_200L)
+        captureStage("phone_06_player_portrait", settleMs = 600L)
+
+        // 7. Switch to Landscape full-screen cinema & run full track/subtitle/seek/speed/a11y verification
+        composeRule.runOnUiThread {
+            composeRule.activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        }
+        Thread.sleep(1_400L)
+
+        verifyLiveTrackSwitchingSeekAndSpeed(engine, deviceLabel = "Phone")
+
+        // Ensure bright-scene translucent HUD is visible & verify TalkBack ProgressBarRangeInfo on CinemaSeekBar
+        if (composeRule.onAllNodesWithTag("player_landscape_controls").fetchSemanticsNodes().isEmpty()) {
+            composeRule.onNodeWithTag("player_video_stage").performClick()
+            Thread.sleep(350L)
+        }
+        val seekNode = composeRule.onNodeWithTag("slider_player_seek").fetchSemanticsNode()
+        assertTrue(
+            "CinemaSeekBar must expose TalkBack ProgressBarRangeInfo",
+            seekNode.config.contains(SemanticsProperties.ProgressBarRangeInfo),
+        )
+        assertMinTouchTarget48dp("btn_player_play_pause")
+        assertMinTouchTarget48dp("btn_player_episodes")
+        assertMinTouchTarget48dp("btn_player_tracks")
+        assertMinTouchTarget48dp("btn_player_exit_fullscreen")
+        captureStage("phone_07_player_landscape_bright", settleMs = 500L)
+
+        // Open right 300dp translucent floating Episodes card (verifies ASS horizontal avoidance scaling)
+        composeRule.runOnUiThread { holder.openSheet(MobileSheet.PLAYER_EPISODES) }
+        waitUntil(8_000L) {
+            composeRule.onAllNodesWithTag("player_right_floating_card").fetchSemanticsNodes().isNotEmpty()
+        }
+        captureStage("phone_08_player_landscape_episodes_card", settleMs = 900L)
+
+        // Open right 300dp Tracks/Subtitles card
+        composeRule.runOnUiThread { holder.openSheet(MobileSheet.PLAYER_TRACKS) }
+        Thread.sleep(700L)
+        captureStage("phone_09_player_landscape_tracks_card", settleMs = 700L)
+
+        // Verify Screen Lock guard suppresses accidental HUD opening, then unlock cleanly
+        composeRule.runOnUiThread {
+            holder.closeSheet()
+            holder.toggleScreenLock()
+        }
+        waitUntil(4_000L) { holder.uiState.value.screenLocked }
+        composeRule.onNodeWithTag("player_video_stage").performClick()
+        Thread.sleep(300L)
+        assertTrue(
+            "Landscape controls must remain suppressed while screen is locked",
+            composeRule.onAllNodesWithTag("player_landscape_controls").fetchSemanticsNodes().isEmpty(),
+        )
+        composeRule.runOnUiThread { holder.toggleScreenLock() }
+        waitUntil(4_000L) { !holder.uiState.value.screenLocked }
+
+        // Exit player and verify decoder + ExoPlayer instance completely released (zero leaks)
+        composeRule.runOnUiThread {
+            holder.exitPlayer()
+            composeRule.activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        waitUntil(8_000L) {
+            engine.state.value.transport == TransportState.IDLE && engine.currentExoPlayer() == null
+        }
+        assertEquals(TransportState.IDLE, engine.state.value.transport)
+        assertNull("ExoPlayer must be torn down after exitPlayer()", engine.currentExoPlayer())
+
+        // 8. Settings + Push-to-TV + Offline manager
+        composeRule.runOnUiThread { holder.selectTab(MobileTopTab.SETTINGS) }
+        waitUntil(8_000L) {
+            composeRule.onAllNodesWithTag("screen_settings").fetchSemanticsNodes().isNotEmpty()
+        }
+        captureStage("phone_10_settings", settleMs = 800L)
+
+        composeRule.runOnUiThread { holder.openSheet(MobileSheet.OFFLINE_MANAGER) }
+        Thread.sleep(600L)
+        captureStage("phone_11_offline_manager", settleMs = 700L)
+
+        composeRule.runOnUiThread { holder.openSheet(MobileSheet.PUSH_TO_TV) }
+        Thread.sleep(600L)
+        captureStage("phone_12_push_tv", settleMs = 700L)
+
+        // 9. Kids Mode atomic isolation + Parental arithmetic lock verification
+        composeRule.runOnUiThread {
+            holder.closeSheet()
+            holder.switchKidsMode(true)
+        }
+        waitUntil(10_000L) {
+            val st = holder.uiState.value
+            st.kidsModeActive && st.route == MobileRoute.Tab(MobileTopTab.HOME)
+        }
+        assertEquals("Kids Mode must clear previous search query", "", holder.uiState.value.searchQuery)
+        val kidsOffline = holder.offlineManager.recordsForProfile(holder.uiState.value.activeProfile.id)
+        assertEquals("Kids Mode MUST isolate offline downloads from Personal Space", 0, kidsOffline.size)
+        composeRule.runOnUiThread { holder.closeSheet() }
+        captureStage("phone_13_kids_mode", settleMs = 800L)
+
+        // Attempt exiting Kids Mode via Parental Gate: wrong answer rejected, right answer exits
+        composeRule.runOnUiThread { holder.requestProtectedAction(ParentalGateAction.EXIT_KIDS_MODE) }
+        waitUntil(5_000L) { holder.uiState.value.parentalGate != null }
+        val gate = requireNotNull(holder.uiState.value.parentalGate)
+        composeRule.runOnUiThread { holder.submitParentalGateAnswer((gate.expectedAnswer + 1).toString()) }
+        waitUntil(5_000L) { holder.uiState.value.parentalGate?.errorMessage != null }
+        assertTrue("Wrong parental answer must keep Kids Mode active", holder.uiState.value.kidsModeActive)
+
+        composeRule.runOnUiThread { holder.submitParentalGateAnswer(gate.expectedAnswer.toString()) }
+        waitUntil(10_000L) { !holder.uiState.value.kidsModeActive && holder.uiState.value.homeData != null }
+        assertFalse(holder.uiState.value.kidsModeActive)
+
+        // 10. Real 1.3x Accessibility Large Font scaling verification (asserts fontScale >= 1.29 & ZERO Activity recreation!)
+        val activityIdBefore = System.identityHashCode(composeRule.activity)
+        try {
+            runShellCommandFully("settings put system font_scale 1.3")
+            waitUntil(
+                timeoutMs = 8_000L,
+                diagnostic = { "fontScale=${composeRule.activity.resources.configuration.fontScale}" },
+            ) {
+                composeRule.activity.resources.configuration.fontScale >= 1.29f
+            }
+            assertEquals(
+                "Changing fontScale must NOT destroy/recreate MobileMainActivity",
+                activityIdBefore,
+                System.identityHashCode(composeRule.activity),
+            )
+            captureStage("phone_14_font_130_home", settleMs = 900L)
+
+            composeRule.runOnUiThread { holder.selectTab(MobileTopTab.SETTINGS) }
+            waitUntil(6_000L) {
+                composeRule.onAllNodesWithTag("screen_settings").fetchSemanticsNodes().isNotEmpty()
+            }
+            captureStage("phone_15_font_130_settings", settleMs = 800L)
+
+            composeRule.runOnUiThread { holder.openDetail("neon-rain") }
+            waitUntil(8_000L) { holder.uiState.value.detail?.id == "neon-rain" }
+            captureStage("phone_16_font_130_detail", settleMs = 800L)
+        } finally {
+            runShellCommandFully("settings put system font_scale 1.0")
+            waitUntil(6_000L) { composeRule.activity.resources.configuration.fontScale < 1.05f }
+        }
+    }
+
+    @Test
+    fun verifyTabletExpandedLayoutAndPlayback() {
+        onboardServerIfNeeded(isTablet = true)
+        val holder = requireNotNull(composeRule.activity.inspectStateHolderForTest())
+        val engine = requireNotNull(composeRule.activity.inspectPlayerEngineForTest())
+
+        // 1. Tablet NavigationRail + Home (verify dark taskbar / obsidian canvas)
+        composeRule.onNodeWithTag("tablet_nav_rail").assertIsDisplayed()
+        assertMinTouchTarget48dp("rail_tab_home")
+        assertMinTouchTarget48dp("rail_tab_library")
+        assertMinTouchTarget48dp("rail_tab_search")
+        assertMinTouchTarget48dp("rail_tab_settings")
+        captureStage("tablet_01_home", settleMs = 1_400L)
+
+        // 2. Tablet 5-column poster wall Library
+        composeRule.onNodeWithTag("rail_tab_library").performClick()
+        waitUntil(10_000L) { holder.uiState.value.libraryItems.isNotEmpty() }
+        captureStage("tablet_02_library_5col", settleMs = 1_000L)
+
+        // 3. Tablet 2-column Detail
+        composeRule.runOnUiThread { holder.openDetail("neon-rain") }
+        waitUntil(10_000L) {
+            holder.uiState.value.detail?.id == "neon-rain" && holder.uiState.value.detailEpisodes.isNotEmpty()
+        }
+        captureStage("tablet_03_detail_2col", settleMs = 1_000L)
+
+        // 4. Verify switching into Kids Mode directly from Detail atomically resets route to Home (no broken detail!)
+        composeRule.runOnUiThread { holder.switchKidsMode(true) }
+        waitUntil(10_000L) {
+            val st = holder.uiState.value
+            st.kidsModeActive && st.route == MobileRoute.Tab(MobileTopTab.HOME) && st.detail == null
+        }
+        composeRule.runOnUiThread { holder.requestProtectedAction(ParentalGateAction.EXIT_KIDS_MODE) }
+        waitUntil(5_000L) { holder.uiState.value.parentalGate != null }
+        val tabletGate = requireNotNull(holder.uiState.value.parentalGate)
+        composeRule.runOnUiThread { holder.submitParentalGateAnswer(tabletGate.expectedAnswer.toString()) }
+        waitUntil(10_000L) { !holder.uiState.value.kidsModeActive && holder.uiState.value.homeData != null }
+
+        // 5. Tablet Fullscreen Bright MKV Playback + full track/subtitle/seek/speed/floating-card verification
+        composeRule.runOnUiThread { holder.playItem("neon-s1e2", startFromBeginning = true) }
+        waitUntil(
+            timeoutMs = 20_000L,
+            diagnostic = {
+                val st = engine.state.value
+                "tablet transport=${st.transport}, videoRes=${st.videoResolution}, vDec=${st.activeVideoDecoder}, err=${st.errorMessage}"
+            },
+        ) {
+            val st = engine.state.value
+            (st.transport == TransportState.PLAYING || st.transport == TransportState.READY) &&
+                !st.videoResolution.isNullOrBlank()
+        }
+        assertNotNull("Tablet video decoder must be populated", engine.state.value.activeVideoDecoder)
+        assertNotNull("Tablet audio decoder must be populated", engine.state.value.activeAudioDecoder)
+
+        verifyLiveTrackSwitchingSeekAndSpeed(engine, deviceLabel = "Tablet")
+
+        if (composeRule.onAllNodesWithTag("player_landscape_controls").fetchSemanticsNodes().isEmpty()) {
+            composeRule.onNodeWithTag("player_video_stage").performClick()
+            Thread.sleep(350L)
+        }
+        captureStage("tablet_04_player_fullscreen", settleMs = 600L)
+
+        composeRule.runOnUiThread { holder.openSheet(MobileSheet.PLAYER_EPISODES) }
+        waitUntil(8_000L) {
+            composeRule.onAllNodesWithTag("player_right_floating_card").fetchSemanticsNodes().isNotEmpty()
+        }
+        captureStage("tablet_05_player_floating_card", settleMs = 800L)
+
+        // Clean exit & decoder teardown assertion
+        composeRule.runOnUiThread { holder.exitPlayer() }
+        waitUntil(8_000L) {
+            engine.state.value.transport == TransportState.IDLE && engine.currentExoPlayer() == null
+        }
+        assertEquals(TransportState.IDLE, engine.state.value.transport)
+        assertNull("Tablet ExoPlayer must be torn down after exitPlayer()", engine.currentExoPlayer())
+    }
+
+    companion object {
+        private const val CAPTURE_TAG = "FRAMA_E2E_CAPTURE"
+    }
+}

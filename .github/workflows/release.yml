@@ -1,4 +1,4 @@
-name: Frama Multi-Platform Release (Android TV + macOS)
+name: Frama Multi-Platform Release (Android TV + Android Mobile + macOS)
 
 on:
   push:
@@ -23,13 +23,15 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           TAG_VER="${GITHUB_REF_NAME#v}"
-          GRADLE_VER="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' android-tv/build.gradle.kts | head -n 1)"
+          TV_VER="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' android-tv/build.gradle.kts | head -n 1)"
+          MOBILE_VER="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' android-mobile/build.gradle.kts | head -n 1)"
           RUST_VER="$(sed -nE 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' core/Cargo.toml | head -n 1)"
-          echo "Tag=${TAG_VER} Gradle=${GRADLE_VER} Rust=${RUST_VER}"
-          test -n "${GRADLE_VER}"
+          echo "Tag=${TAG_VER} TV=${TV_VER} Mobile=${MOBILE_VER} Rust=${RUST_VER}"
+          test -n "${TV_VER}"
+          test -n "${MOBILE_VER}"
           test -n "${RUST_VER}"
-          if [ "${TAG_VER}" != "${GRADLE_VER}" ] || [ "${TAG_VER}" != "${RUST_VER}" ]; then
-            echo "::error::Version mismatch: tag '${TAG_VER}', android-tv versionName '${GRADLE_VER}', core/Cargo.toml '${RUST_VER}'"
+          if [ "${TAG_VER}" != "${TV_VER}" ] || [ "${TAG_VER}" != "${MOBILE_VER}" ] || [ "${TAG_VER}" != "${RUST_VER}" ]; then
+            echo "::error::Version mismatch: tag '${TAG_VER}', android-tv '${TV_VER}', android-mobile '${MOBILE_VER}', core/Cargo.toml '${RUST_VER}'"
             exit 1
           fi
 
@@ -64,36 +66,38 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run unit tests & build Unsigned R8 Universal + Split-ABI APKs (no signing secrets in build job)
+      - name: Run unit tests & build Unsigned R8 Universal + Split-ABI APKs (TV + Mobile, no signing secrets in build job)
         run: |
-          ./gradlew :shared-domain:jvmTest :shared-state:jvmTest :shared-ui:testDebugUnitTest :android-tv:assembleRelease \
+          ./gradlew :shared-domain:jvmTest :shared-state:jvmTest :shared-ui:testDebugUnitTest :android-mobile:testDebugUnitTest :android-tv:assembleRelease :android-mobile:assembleRelease \
             -Dframa.requireNativeJnaTest=true \
             -Pframa.splitAbis=true \
             -Pframa.unsignedRelease=true \
             --stacktrace
 
-      - name: Verify Universal + Split-ABI unsigned APKs and native libraries
+      - name: Verify Universal + Split-ABI unsigned APKs and native libraries (TV + Mobile)
         run: |
           set -euo pipefail
           mkdir -p unsigned-dist
-          for variant in universal armeabi-v7a arm64-v8a x86_64; do
-            apk="android-tv/build/outputs/apk/release/android-tv-${variant}-release-unsigned.apk"
-            test -f "${apk}"
-            cp "${apk}" unsigned-dist/
-          done
-
-          UNIV="unsigned-dist/android-tv-universal-release-unsigned.apk"
-          for abi in armeabi-v7a arm64-v8a x86_64; do
-            SPLIT="unsigned-dist/android-tv-${abi}-release-unsigned.apk"
-            for so in libemby_core.so libffmpegJNI.so libjnidispatch.so libass.so; do
-              unzip -Z1 "${UNIV}" | grep -Fx "lib/${abi}/${so}" >/dev/null
-              unzip -Z1 "${SPLIT}" | grep -Fx "lib/${abi}/${so}" >/dev/null
+          for module in android-tv android-mobile; do
+            for variant in universal armeabi-v7a arm64-v8a x86_64; do
+              apk="${module}/build/outputs/apk/release/${module}-${variant}-release-unsigned.apk"
+              test -f "${apk}"
+              cp "${apk}" unsigned-dist/
             done
-          done
-          for variant in universal armeabi-v7a arm64-v8a x86_64; do
-            apk="unsigned-dist/android-tv-${variant}-release-unsigned.apk"
-            unzip -Z1 "${apk}" | grep -Fx "assets/licenses/LICENSE" >/dev/null
-            unzip -Z1 "${apk}" | grep -Fx "assets/licenses/THIRD_PARTY_NOTICES.md" >/dev/null
+
+            UNIV="unsigned-dist/${module}-universal-release-unsigned.apk"
+            for abi in armeabi-v7a arm64-v8a x86_64; do
+              SPLIT="unsigned-dist/${module}-${abi}-release-unsigned.apk"
+              for so in libemby_core.so libffmpegJNI.so libjnidispatch.so libass.so; do
+                unzip -Z1 "${UNIV}" | grep -Fx "lib/${abi}/${so}" >/dev/null
+                unzip -Z1 "${SPLIT}" | grep -Fx "lib/${abi}/${so}" >/dev/null
+              done
+            done
+            for variant in universal armeabi-v7a arm64-v8a x86_64; do
+              apk="unsigned-dist/${module}-${variant}-release-unsigned.apk"
+              unzip -Z1 "${apk}" | grep -Fx "assets/licenses/LICENSE" >/dev/null
+              unzip -Z1 "${apk}" | grep -Fx "assets/licenses/THIRD_PARTY_NOTICES.md" >/dev/null
+            done
           done
           ls -lh unsigned-dist
 
@@ -101,7 +105,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: frama-unsigned-release-apks
-          path: unsigned-dist/android-tv-*-release-unsigned.apk
+          path: |
+            unsigned-dist/android-tv-*-release-unsigned.apk
+            unsigned-dist/android-mobile-*-release-unsigned.apk
           retention-days: 1
 
   sign-and-verify:
@@ -147,10 +153,14 @@ jobs:
           mkdir -p release-dist
           TAG="${GITHUB_REF_NAME}"
 
-          for unsigned_apk in unsigned-dist/android-tv-*-release-unsigned.apk; do
+          for unsigned_apk in unsigned-dist/android-tv-*-release-unsigned.apk unsigned-dist/android-mobile-*-release-unsigned.apk; do
             base="$(basename "${unsigned_apk}" -unsigned.apk)"
             aligned="${RUNNER_TEMP}/${base}-aligned.apk"
-            out="release-dist/frama-${TAG}-${base#android-tv-}.apk"
+            if [[ "${base}" == android-mobile-* ]]; then
+              out="release-dist/frama-mobile-${TAG}-${base#android-mobile-}.apk"
+            else
+              out="release-dist/frama-${TAG}-${base#android-tv-}.apk"
+            fi
 
             "${ZIPALIGN}" -P 16 -f 4 "${unsigned_apk}" "${aligned}"
             "${APKSIGNER}" sign \
@@ -194,7 +204,7 @@ jobs:
 
           (cd release-dist && sha256sum frama-*.apk > SHA256SUMS.txt)
           cat release-dist/SHA256SUMS.txt
-          test "$(ls -1 release-dist/frama-*.apk | wc -l)" -eq 4
+          test "$(ls -1 release-dist/frama-*.apk | wc -l)" -eq 8
 
       - name: Upload signed release bundle for publishing (strict allowlist)
         uses: actions/upload-artifact@v4
@@ -313,7 +323,7 @@ jobs:
           cd release-dist
           sha256sum -c SHA256SUMS.txt
           sha256sum -c SHA256SUMS-macOS.txt
-          test "$(ls -1 frama-*.apk | wc -l)" -eq 4
+          test "$(ls -1 frama-*.apk | wc -l)" -eq 8
           test "$(ls -1 frama-*-macos-*.dmg | wc -l)" -eq 3
           ls -lh
 
@@ -327,11 +337,12 @@ jobs:
           body: |
             > **License Notice**: Frama source code is licensed under **[MPL-2.0](https://github.com/Luis-suarez/frama/blob/${{ github.ref_name }}/LICENSE)**.
             > - **macOS DMGs** dynamically link replaceable LGPL-2.1+ / LGPL-3.0 `FramaMpvDynamic.framework` (**ZERO `--enable-gpl`**).
-            > - **Android TV APKs** bundle `org.jellyfin.media3:media3-ffmpeg-decoder` (**GPL-3.0**) and `ass-media` / `libass-android`, and are therefore distributed under **MPL-2.0 §3.3 / GPL-3.0**.
+            > - **Android TV & Android Mobile APKs** bundle `org.jellyfin.media3:media3-ffmpeg-decoder` (**GPL-3.0**) and `ass-media` / `libass-android`, and are therefore distributed under **MPL-2.0 §3.3 / GPL-3.0**.
             > See **[THIRD_PARTY_NOTICES.md](https://github.com/Luis-suarez/frama/blob/${{ github.ref_name }}/THIRD_PARTY_NOTICES.md)** for full upstream attributions and rebuild/relink instructions.
             >
             > **Package Selection Guide**:
             > - **macOS**: Apple Silicon (M1–M4) → `macos-arm64.dmg`; Intel Mac → `macos-x86_64.dmg`; All Macs → `macos-universal.dmg`. Checksums in `SHA256SUMS-macOS.txt`.
+            > - **Android Phone / Tablet**: Modern 64-bit devices → `frama-mobile-${{ github.ref_name }}-arm64-v8a-release.apk` (or `universal`). Checksums in `SHA256SUMS.txt`.
             > - **Android TV**: Most 64-bit TV SoCs run 32-bit userland (`armeabi-v7a`). If unsure, install `universal` or verify your TV ABI first. Checksums in `SHA256SUMS.txt`.
           files: |
             release-dist/frama-*.apk

@@ -19,6 +19,7 @@ import io.github.luissuarez.frama.domain.LibraryQuery
 import io.github.luissuarez.frama.domain.MediaCard
 import io.github.luissuarez.frama.domain.MediaLibraryView
 import io.github.luissuarez.frama.domain.MediaSourceSummary
+import io.github.luissuarez.frama.domain.MobileConfigImportReport
 import io.github.luissuarez.frama.domain.PagedItems
 import io.github.luissuarez.frama.domain.PairingSession
 import io.github.luissuarez.frama.domain.PersonCredit
@@ -31,6 +32,7 @@ import io.github.luissuarez.frama.domain.PlaybackFailureSampleInput
 import io.github.luissuarez.frama.domain.PlaybackFailureSummaryItem
 import io.github.luissuarez.frama.domain.PlaybackReportResult
 import io.github.luissuarez.frama.domain.PlaybackSelectionMemoryInput
+import io.github.luissuarez.frama.domain.PlexDiscoveredServer
 import io.github.luissuarez.frama.domain.PlexPinInfo
 import io.github.luissuarez.frama.domain.RememberedTrackSelection
 import io.github.luissuarez.frama.domain.RemoteSubtitleCandidate
@@ -51,6 +53,7 @@ import io.github.luissuarez.frama.player.SubtitleStylePreset
 import java.io.File
 import uniffi.emby_core.AppPreferences as FfiAppPreferences
 import uniffi.emby_core.AppUpdateInfo as FfiAppUpdateInfo
+import uniffi.emby_core.AppleConfigImportReport as FfiAppleConfigImportReport
 import uniffi.emby_core.BackendCapabilities as FfiBackendCapabilities
 import uniffi.emby_core.ConfigImportReport as FfiConfigImportReport
 import uniffi.emby_core.CoreException
@@ -82,6 +85,7 @@ import uniffi.emby_core.PlaybackFailureSummaryItem as FfiPlaybackFailureSummaryI
 import uniffi.emby_core.PlaybackPlan as FfiPlaybackPlan
 import uniffi.emby_core.PlaybackReportResult as FfiPlaybackReportResult
 import uniffi.emby_core.PlaybackSelectionMemoryInput as FfiPlaybackSelectionMemoryInput
+import uniffi.emby_core.PlexDiscoveredServer as FfiPlexDiscoveredServer
 import uniffi.emby_core.PlexPinInfo as FfiPlexPinInfo
 import uniffi.emby_core.RememberedTrackSelection as FfiRememberedTrackSelection
 import uniffi.emby_core.RemoteSubtitleCandidate as FfiRemoteSubtitleCandidate
@@ -96,31 +100,48 @@ import uniffi.emby_core.StreamTrackMetadata as FfiStreamTrackMetadata
 import uniffi.emby_core.UserProfile as FfiUserProfile
 import uniffi.emby_core.coreVersion as ffiCoreVersion
 import uniffi.emby_core.getBackendCapabilities as ffiGetBackendCapabilities
+import uniffi.emby_core.validateTvProxyUrl as ffiValidateTvProxyUrl
 
 /**
  * Android-only UniFFI JNA adapter implementing commonMain's EmbyRepository.
  * Strictly isolated to androidMain so commonMain stays 100% pure Kotlin.
+ *
+ * When [followSystemProxy] is `true` (Android Mobile / Tablet), Rust Core follows the host OS
+ * network stack & split-tunnel rules without app-level per-account proxy UI.
  */
 class RustEmbyRepository(
     dataDir: String,
     device: DeviceMetadata,
+    followSystemProxy: Boolean = false,
 ) : EmbyRepository {
 
     private val core: EmbyCore = wrapErrorsSync {
         val keyProvider = AndroidCredentialKeyProvider(File(dataDir))
         val managedKey = keyProvider.getOrCreateManagedKey()
-        EmbyCore.newWithManagedCredentialKey(
-            dataDir = dataDir,
-            deviceInfo = FfiDeviceInfo(
-                clientName = device.clientName,
-                deviceName = device.deviceName,
-                deviceId = device.deviceId,
-                appVersion = device.appVersion,
-            ),
-            credentialKeyHex = managedKey.keyHex,
-            keyRotated = managedKey.keyRotated,
-            expectSealed = managedKey.expectSealed,
-        ).also {
+        val deviceInfo = FfiDeviceInfo(
+            clientName = device.clientName,
+            deviceName = device.deviceName,
+            deviceId = device.deviceId,
+            appVersion = device.appVersion,
+        )
+        val instance = if (followSystemProxy) {
+            EmbyCore.newAppleWithManagedCredentialKey(
+                dataDir = dataDir,
+                deviceInfo = deviceInfo,
+                credentialKeyHex = managedKey.keyHex,
+                keyRotated = managedKey.keyRotated,
+                expectSealed = managedKey.expectSealed,
+            )
+        } else {
+            EmbyCore.newWithManagedCredentialKey(
+                dataDir = dataDir,
+                deviceInfo = deviceInfo,
+                credentialKeyHex = managedKey.keyHex,
+                keyRotated = managedKey.keyRotated,
+                expectSealed = managedKey.expectSealed,
+            )
+        }
+        instance.also {
             // Confirm DB open ONLY after Rust commits migration/recovery so an earlier crash
             // keeps rotation pending & idempotent across restarts (P1-A / P1-B).
             keyProvider.confirmDatabaseOpened(managedKey)
@@ -477,6 +498,92 @@ class RustEmbyRepository(
 
     override suspend fun clearPlaybackFailureSamples(): Int = wrapErrors {
         core.clearPlaybackFailureSamples().toInt()
+    }
+
+    override fun validateTvProxyUrl(rawProxyUrl: String): String = wrapErrorsSync {
+        ffiValidateTvProxyUrl(rawProxyUrl)
+    }
+
+    override suspend fun pushServerToLanTv(pairUrl: String, request: ServerLoginRequest) = wrapErrors {
+        core.pushServerToLanTv(
+            pairUrl = pairUrl,
+            input = FfiServerLoginInput(
+                serverKind = request.serverKind.toFfi(),
+                serverUrl = request.serverUrl,
+                username = request.username,
+                password = request.password,
+                displayName = request.displayName,
+                proxyUrl = request.proxyUrl,
+            ),
+        )
+    }
+
+    override suspend fun importEncryptedConfigStripProxies(
+        payload: String,
+        passphrase: String,
+    ): MobileConfigImportReport = wrapErrors {
+        core.importEncryptedConfigForApple(payload, passphrase).toDomain()
+    }
+
+    override suspend fun discoverPlexServers(plexToken: String): List<PlexDiscoveredServer> = wrapErrors {
+        core.discoverPlexServers(plexToken).map { it.toDomain() }
+    }
+
+    override suspend fun resolvePlaybackWithOptions(
+        itemId: String,
+        mediaSourceId: String?,
+        maxBitrateBps: Long?,
+    ): PlaybackPlan = wrapErrors {
+        if (maxBitrateBps == null || maxBitrateBps <= 0L) {
+            core.resolvePlayback(itemId, mediaSourceId).toDomain()
+        } else {
+            core.resolveApplePlayback(
+                itemId = itemId,
+                mediaSourceId = mediaSourceId,
+                maxBitrateBps = maxBitrateBps.toULong(),
+                requireAvplayerCompatible = false,
+            ).toDomain()
+        }
+    }
+
+    override suspend fun resolveOfflineDownload(
+        itemId: String,
+        mediaSourceId: String?,
+        expectedServerId: String?,
+    ): PlaybackPlan = wrapErrors {
+        core.resolveAppleOfflineDownload(
+            itemId = itemId,
+            mediaSourceId = mediaSourceId,
+            requireAvplayerCompatible = false,
+            expectedServerId = expectedServerId,
+        ).toDomain()
+    }
+
+    override suspend fun recordOfflineCachedPlaybackProgress(
+        serverId: String,
+        itemId: String,
+        mediaSourceId: String,
+        positionMs: Long,
+        durationMs: Long?,
+        isStopped: Boolean,
+        clientSeq: Long?,
+    ): Boolean = wrapErrors {
+        core.recordOfflineCachedPlaybackProgress(
+            serverId = serverId,
+            itemId = itemId,
+            mediaSourceId = mediaSourceId,
+            positionMs = positionMs.coerceAtLeast(0L).toULong(),
+            durationMs = durationMs?.takeIf { it > 0L }?.toULong(),
+            isStopped = isStopped,
+            clientSeq = clientSeq?.takeIf { it > 0L }?.toULong(),
+        )
+    }
+
+    override fun allocateClientPlaybackSeq(): Long =
+        core.allocateClientPlaybackSeq().toLong()
+
+    override fun setKidsReadonlyBorrowMode(enabled: Boolean) {
+        core.setKidsReadonlyBorrowMode(enabled)
     }
 
     fun close() {
@@ -861,6 +968,21 @@ private fun FfiConfigImportReport.toDomain() = ConfigImportReport(
     preferencesApplied = preferencesApplied,
     mergedRouteCount = mergedRouteCount.toInt(),
     pendingServers = pendingServers.map { it.toDomain() },
+)
+
+private fun FfiAppleConfigImportReport.toDomain() = MobileConfigImportReport(
+    sourceProfileName = sourceProfileName,
+    preferencesApplied = preferencesApplied,
+    mergedRouteCount = mergedRouteCount.toInt(),
+    strippedTvProxyCount = strippedTvProxyCount.toInt(),
+    pendingServers = pendingServers.map { it.toDomain() },
+)
+
+private fun FfiPlexDiscoveredServer.toDomain() = PlexDiscoveredServer(
+    name = name,
+    machineIdentifier = machineIdentifier,
+    preferredUri = preferredUri,
+    isLocal = isLocal,
 )
 
 private fun PlaybackFailureCategory.toFfi(): FfiPlaybackFailureCategory = when (this) {
