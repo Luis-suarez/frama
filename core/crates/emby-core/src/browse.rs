@@ -10,7 +10,7 @@ use crate::mappers::{
 };
 use crate::types::{
     CoreError, EpisodeItem, HomeData, ItemDetail, LibraryQuery, MediaCard, MediaLibraryView,
-    PagedItems, SeasonInfo, ServerKind, ServerLoginInput, ServerProfile,
+    PagedItems, ProfileLibrariesSnapshot, SeasonInfo, ServerKind, ServerLoginInput, ServerProfile,
 };
 use crate::EmbyCore;
 
@@ -130,6 +130,40 @@ impl EmbyCore {
             .into_iter()
             .map(|dto| map_library_view(server_kind, &base_url, dto))
             .collect())
+    }
+
+    pub(crate) async fn list_profile_home_libraries_impl(
+        &self,
+        profile_id: String,
+    ) -> Result<Option<ProfileLibrariesSnapshot>, CoreError> {
+        let clean = profile_id.trim().to_string();
+        if clean.is_empty() {
+            return Err(CoreError::InvalidInput {
+                detail: "profile_id 不能为空".to_string(),
+            });
+        }
+        let server = self
+            .store
+            .run(move |db| db.get_active_server_for_profile(&clean))
+            .await?;
+        let Some(server) = server else {
+            return Ok(None);
+        };
+        if server.access_token.trim().is_empty() {
+            return Ok(None);
+        }
+        let api = self.api_for_server(&server)?;
+        let server_kind = ServerKind::from_storage_key(&server.server_type);
+        let base_url = normalize_base_url(&server.base_url)?;
+        let items = backends::get_library_views(&api, &server, &base_url).await?;
+        let libraries = items
+            .into_iter()
+            .map(|dto| map_library_view(server_kind, &base_url, dto))
+            .collect();
+        Ok(Some(ProfileLibrariesSnapshot {
+            server_id: server.id,
+            libraries,
+        }))
     }
 
     pub(crate) async fn get_home_data_impl(&self) -> Result<HomeData, CoreError> {
@@ -327,6 +361,94 @@ impl EmbyCore {
             include_item_types.as_deref(),
         )
         .await?;
+        let mut cards: Vec<MediaCard> = items
+            .into_iter()
+            .map(|dto| map_media_card(server_kind, &base_url, dto))
+            .collect();
+        self.cache_and_fill_card_ratings(&active.id, &mut cards, &HashMap::new())
+            .await;
+        Ok(cards)
+    }
+
+    pub(crate) async fn search_items_in_library_impl(
+        &self,
+        keyword: String,
+        parent_id: String,
+        limit: u32,
+        include_item_types: Option<String>,
+    ) -> Result<Vec<MediaCard>, CoreError> {
+        let trimmed = keyword.trim();
+        let clean_parent = parent_id.trim();
+        if trimmed.is_empty() || clean_parent.is_empty() {
+            return Ok(Vec::new());
+        }
+        let active = self.require_active_server().await?;
+        let api = self.api_for_server(&active)?;
+        let server_kind = ServerKind::from_storage_key(&active.server_type);
+        let base_url = normalize_base_url(&active.base_url)?;
+        let clamped_limit = limit.clamp(1, 40);
+
+        let items = match server_kind {
+            ServerKind::Emby | ServerKind::Jellyfin => {
+                // Native server-side ParentId scoping: works on arbitrarily large libraries in 1
+                // request and never leaks items outside the authorized library.
+                api.search_items_in_parent(
+                    &base_url,
+                    &active.user_id,
+                    &active.access_token,
+                    trimmed,
+                    clamped_limit,
+                    include_item_types.as_deref(),
+                    Some(clean_parent),
+                )
+                .await?
+            }
+            ServerKind::Plex | ServerKind::FnOs => {
+                // Scoped fallback for backends without native ParentId search query parameter:
+                // inspect bounded pages strictly inside `clean_parent` without touching other libraries.
+                let lower_kw = trimmed.to_lowercase();
+                let mut matched = Vec::new();
+                let mut offset: u32 = 0;
+                for _ in 0..4 {
+                    let query = LibraryQuery {
+                        parent_id: clean_parent.to_string(),
+                        start_index: offset,
+                        limit: 60,
+                        sort_by: None,
+                        sort_order: None,
+                        include_item_types: include_item_types.clone(),
+                        filters: None,
+                        min_year: None,
+                        max_year: None,
+                        genre: None,
+                    };
+                    let resp = backends::get_library_items(&api, &active, &base_url, &query).await?;
+                    let page_len = resp.items.len() as u32;
+                    for dto in resp.items {
+                        let name_hit = dto.name.to_lowercase().contains(&lower_kw);
+                        let series_hit = dto
+                            .series_name
+                            .as_deref()
+                            .is_some_and(|n| n.to_lowercase().contains(&lower_kw));
+                        if name_hit || series_hit {
+                            matched.push(dto);
+                            if matched.len() >= clamped_limit as usize {
+                                break;
+                            }
+                        }
+                    }
+                    offset = offset.saturating_add(page_len);
+                    if page_len < 60
+                        || offset >= resp.total_record_count
+                        || matched.len() >= clamped_limit as usize
+                    {
+                        break;
+                    }
+                }
+                matched
+            }
+        };
+
         let mut cards: Vec<MediaCard> = items
             .into_iter()
             .map(|dto| map_media_card(server_kind, &base_url, dto))

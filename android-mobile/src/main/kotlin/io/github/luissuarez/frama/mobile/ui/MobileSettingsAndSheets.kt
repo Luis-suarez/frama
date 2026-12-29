@@ -1345,6 +1345,7 @@ private fun AddServerSheetContent(
     val focusManager = LocalFocusManager.current
     val discovered by lanDiscovery.servers.collectAsState()
     val scanning by lanDiscovery.isScanning.collectAsState()
+    val uiState by stateHolder.uiState.collectAsState()
 
     var selectedKind by remember { mutableStateOf(ServerKind.EMBY) }
     var displayName by remember { mutableStateOf("") }
@@ -1426,6 +1427,10 @@ private fun AddServerSheetContent(
                 .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
                 .clickable {
                     val clip = MobileNetworkHelper.readClipboardText(context)
+                    if (clip?.trim()?.startsWith("FRAMA-CFG-V1:", ignoreCase = true) == true) {
+                        stateHolder.openConfigTransferWithPayload(clip)
+                        return@clickable
+                    }
                     val parsed = parseClipboardServerText(clip)
                     if (parsed != null) {
                         selectedKind = parsed.serverKind
@@ -1449,7 +1454,45 @@ private fun AddServerSheetContent(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             MobileVectorIcon(MobileIcon.CLIPBOARD, MobileTokens.AccentGold, size = 15.dp)
-            Text("剪贴板智能粘贴", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.AccentGold)
+            Text("剪贴板粘贴", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.AccentGold)
+        }
+    }
+
+    // One-tap shortcut for encrypted config migration directly from first-run Add Server sheet
+    if (!uiState.kidsModeActive) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                .clip(RoundedCornerShape(12.dp))
+                .background(MobileTokens.SurfaceElevated)
+                .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(12.dp))
+                .clickable { stateHolder.openSheet(MobileSheet.CONFIG_TRANSFER) }
+                .testTag("btn_add_server_import_config")
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                MobileVectorIcon(MobileIcon.SHARE, MobileTokens.AccentGold, size = 15.dp)
+                Text(
+                    text = if (uiState.importedPendingServers.isNotEmpty()) {
+                        "继续导入加密配置包（尚有 ${uiState.importedPendingServers.size} 台待登录）"
+                    } else {
+                        "从旧机或电视导入加密配置包"
+                    },
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MobileTokens.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            MobileVectorIcon(MobileIcon.CHEVRON_RIGHT, MobileTokens.TextMuted, size = 15.dp)
         }
     }
 
@@ -1574,6 +1617,8 @@ private fun AddServerSheetContent(
                                             busy = false
                                             feedback = false to msg
                                         },
+                                        extraEndpointUrls = activeImportDraft?.endpointUrls.orEmpty(),
+                                        matchedImportHint = activeImportDraft,
                                     )
                                 }
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -1625,6 +1670,8 @@ private fun AddServerSheetContent(
                                     plexPinCode = null
                                     feedback = false to msg
                                 },
+                                extraEndpointUrls = activeImportDraft?.endpointUrls.orEmpty(),
+                                matchedImportHint = activeImportDraft,
                             )
                         }.onFailure { err ->
                             busy = false
@@ -2509,6 +2556,13 @@ private fun ConfigTransferSheetContent(stateHolder: MobileAppStateHolder) {
     var feedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     val importedPendingServers = uiState.importedPendingServers
 
+    LaunchedEffect(Unit) {
+        stateHolder.consumePendingImportPayload()?.let { prefilled ->
+            importPayload = prefilled
+            feedback = true to "已从剪贴板识别加密配置包，请输入解包口令完成导入"
+        }
+    }
+
     Text(
         text = "可导出或导入加密配置包（不含账号密码）。若包含电视专用代理，导入手机时将自动移除并沿用系统网络。",
         fontSize = 12.sp,
@@ -3029,9 +3083,12 @@ private fun KidsLibraryAuthSheetContent(
             MobileTonalButton(
                 text = "清除 PIN",
                 onClick = {
-                    stateHolder.updateParentalPin(null)
-                    pinDraft = ""
-                    pinFeedback = true to "已清除家长 PIN，已切换回算术防误触锁"
+                    if (stateHolder.updateParentalPin(null)) {
+                        pinDraft = ""
+                        pinFeedback = true to "已清除家长 PIN，已切换回算术防误触锁"
+                    } else {
+                        pinFeedback = false to "当前状态下无法清除家长 PIN"
+                    }
                 },
                 modifier = Modifier.weight(1f),
             )

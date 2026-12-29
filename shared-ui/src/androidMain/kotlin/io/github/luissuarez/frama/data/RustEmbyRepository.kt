@@ -598,6 +598,32 @@ class RustEmbyRepository(
         ).map { it.toDomain() }
     }
 
+    override suspend fun exitKidsReadonlyBorrow(targetProfileId: String): UserProfile = wrapErrors {
+        core.exitKidsReadonlyBorrow(targetProfileId).toDomain()
+    }
+
+    override suspend fun listProfileHomeLibraries(
+        profileId: String,
+    ): Pair<String, List<MediaLibraryView>>? = wrapErrors {
+        core.listProfileHomeLibraries(profileId)?.let { snap ->
+            snap.serverId to snap.libraries.map { it.toDomain() }
+        }
+    }
+
+    override suspend fun searchItemsInLibrary(
+        keyword: String,
+        parentId: String,
+        limit: Int,
+        includeItemTypes: String?,
+    ): List<MediaCard> = wrapErrors {
+        core.searchItemsInLibrary(
+            keyword = keyword,
+            parentId = parentId,
+            limit = limit.coerceIn(1, 40).toUInt(),
+            includeItemTypes = includeItemTypes,
+        ).map { it.toDomain() }
+    }
+
     fun close() {
         core.close()
     }

@@ -879,4 +879,60 @@ class MobileUnitTests {
         )
         assertEquals(listOf(h2), remaining)
     }
+
+    @Test
+    fun offlineDownloadStaleCanceledWorkerNeverMarksNewQueuedAttemptAsFailed() {
+        // Stale worker (attempt 1) wakes up with IOException("Canceled") AFTER attempt 2 queued
+        assertFalse(
+            io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager.shouldRecordOfflineDownloadFailure(
+                jobActive = false,
+                currentAttemptId = 2L,
+                myAttemptId = 1L,
+                isCurrentActiveJob = false,
+                currentStatus = io.github.luissuarez.frama.domain.OfflineDownloadStatus.QUEUED,
+            ),
+        )
+        // Even if coroutineContext.isActive hasn't flipped yet, attemptId mismatch blocks FAILED overwrite
+        assertFalse(
+            io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager.shouldRecordOfflineDownloadFailure(
+                jobActive = true,
+                currentAttemptId = 2L,
+                myAttemptId = 1L,
+                isCurrentActiveJob = false,
+                currentStatus = io.github.luissuarez.frama.domain.OfflineDownloadStatus.QUEUED,
+            ),
+        )
+        // Genuine active worker failure on the current attempt IS recorded
+        assertTrue(
+            io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager.shouldRecordOfflineDownloadFailure(
+                jobActive = true,
+                currentAttemptId = 2L,
+                myAttemptId = 2L,
+                isCurrentActiveJob = true,
+                currentStatus = io.github.luissuarez.frama.domain.OfflineDownloadStatus.DOWNLOADING,
+            ),
+        )
+    }
+
+    @Test
+    fun trailingNetworkRecoveryGuardSkipsSpuriousFireWhenOfflineAgain() {
+        assertFalse(
+            io.github.luissuarez.frama.platform.shouldFireTrailingRecovery(
+                registered = true,
+                hasInternetNow = false,
+            ),
+        )
+        assertFalse(
+            io.github.luissuarez.frama.platform.shouldFireTrailingRecovery(
+                registered = false,
+                hasInternetNow = true,
+            ),
+        )
+        assertTrue(
+            io.github.luissuarez.frama.platform.shouldFireTrailingRecovery(
+                registered = true,
+                hasInternetNow = true,
+            ),
+        )
+    }
 }

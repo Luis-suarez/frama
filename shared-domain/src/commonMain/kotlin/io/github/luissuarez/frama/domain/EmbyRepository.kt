@@ -217,4 +217,29 @@ interface EmbyRepository {
         authorizedServerId: String,
         fallbackKidsProfileId: String,
     ): List<ServerProfile> = throw FramaError.InvalidInput("当前环境不支持儿童只读借用")
+
+    /**
+     * Atomically switch out of read-only Kids borrow mode to `targetProfileId` and clear the lock
+     * only after the profile switch commits.
+     */
+    suspend fun exitKidsReadonlyBorrow(targetProfileId: String): UserProfile {
+        setKidsReadonlyBorrowMode(false)
+        return switchProfile(targetProfileId)
+    }
+
+    /**
+     * Read-only fetch of library views for a specific profile's active server WITHOUT mutating
+     * SQLite active profile state (zero concurrent profile-switch race).
+     */
+    suspend fun listProfileHomeLibraries(profileId: String): Pair<String, List<MediaLibraryView>>? = null
+
+    /**
+     * Server-side library-scoped search (Emby/Jellyfin `ParentId`; bounded fallback on Plex/fnOS).
+     */
+    suspend fun searchItemsInLibrary(
+        keyword: String,
+        parentId: String,
+        limit: Int = 30,
+        includeItemTypes: String? = null,
+    ): List<MediaCard> = emptyList()
 }

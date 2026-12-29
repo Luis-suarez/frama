@@ -314,6 +314,72 @@ class MobilePreferencesStore(context: Context) {
         }.getOrDefault(emptyList<io.github.luissuarez.frama.domain.MediaLibraryView>() to null)
     }
 
+    fun saveImportedPendingServers(
+        profileId: String,
+        servers: List<io.github.luissuarez.frama.domain.ImportedServerHint>,
+    ) {
+        val key = importedPendingKey(profileId)
+        if (servers.isEmpty()) {
+            prefs.edit().remove(key).apply()
+            return
+        }
+        val arr = JSONArray()
+        servers.forEach { hint ->
+            val routes = JSONArray()
+            hint.endpointUrls.forEach { url ->
+                if (url.isNotBlank()) routes.put(url.trim())
+            }
+            arr.put(
+                JSONObject().apply {
+                    put("kind", hint.serverKind.name)
+                    put("name", hint.name)
+                    put("baseUrl", hint.baseUrl)
+                    put("username", hint.username)
+                    put("endpointUrls", routes)
+                },
+            )
+        }
+        prefs.edit().putString(key, arr.toString()).apply()
+    }
+
+    fun getImportedPendingServers(profileId: String): List<io.github.luissuarez.frama.domain.ImportedServerHint> {
+        val raw = prefs.getString(importedPendingKey(profileId), null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val kind = runCatching {
+                        io.github.luissuarez.frama.domain.ServerKind.valueOf(obj.optString("kind"))
+                    }.getOrDefault(io.github.luissuarez.frama.domain.ServerKind.EMBY)
+                    val baseUrl = obj.optString("baseUrl").trim()
+                    if (baseUrl.isEmpty()) continue
+                    val routesArr = obj.optJSONArray("endpointUrls")
+                    val routes = buildList {
+                        if (routesArr != null) {
+                            for (j in 0 until routesArr.length()) {
+                                routesArr.optString(j).trim().takeIf { it.isNotEmpty() }?.let(::add)
+                            }
+                        }
+                    }
+                    add(
+                        io.github.luissuarez.frama.domain.ImportedServerHint(
+                            serverKind = kind,
+                            name = obj.optString("name").ifBlank { baseUrl },
+                            baseUrl = baseUrl,
+                            username = obj.optString("username"),
+                            proxyUrl = null, // Mobile strictly strips TV proxies
+                            endpointUrls = routes,
+                        ),
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun importedPendingKey(profileId: String): String =
+        "imported_pending_servers_${profileId.trim()}"
+
     private fun offlineTrackSelectionKey(recordKey: String): String =
         "offline_track_sel_${recordKey.trim()}"
 

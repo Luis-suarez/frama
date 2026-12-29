@@ -2362,6 +2362,29 @@ impl EmbyClient {
         limit: u32,
         include_item_types: Option<&str>,
     ) -> Result<Vec<MediaItemDto>, ApiError> {
+        self.search_items_in_parent(
+            base_url,
+            user_id,
+            access_token,
+            keyword,
+            limit,
+            include_item_types,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_items_in_parent(
+        &self,
+        base_url: &Url,
+        user_id: &str,
+        access_token: &str,
+        keyword: &str,
+        limit: u32,
+        include_item_types: Option<&str>,
+        parent_id: Option<&str>,
+    ) -> Result<Vec<MediaItemDto>, ApiError> {
         let trimmed = keyword.trim();
         if trimmed.is_empty() {
             return Ok(Vec::new());
@@ -2378,6 +2401,9 @@ impl EmbyClient {
                 .append_pair("EnableUserData", "true")
                 .append_pair("EnableImages", "true")
                 .append_pair("Fields", CARD_ITEM_FIELDS);
+            if let Some(pid) = parent_id.map(str::trim).filter(|s| !s.is_empty()) {
+                q.append_pair("ParentId", pid);
+            }
             if let Some(types) = include_item_types.filter(|s| !s.trim().is_empty()) {
                 q.append_pair("IncludeItemTypes", types);
             } else {

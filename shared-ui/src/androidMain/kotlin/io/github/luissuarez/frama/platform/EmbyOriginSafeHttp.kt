@@ -643,7 +643,7 @@ object EmbyOriginSafeHttp {
                 }
                 return builder.build()
             }
-            SENSITIVE_HEADERS.filterNot { it == "Cookie" }.forEach { builder.removeHeader(it) }
+            SENSITIVE_HEADERS.forEach { builder.removeHeader(it) }
             return builder.build()
         }
 

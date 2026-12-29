@@ -33,6 +33,15 @@ fun evaluateNetworkTransition(
 )
 
 /**
+ * Guard for delayed trailing recovery callbacks so a second outage occurring inside the 2s
+ * debounce window NEVER fires a spurious recovery while offline and NEVER consumes `hadLostNetwork`.
+ */
+fun shouldFireTrailingRecovery(
+    registered: Boolean,
+    hasInternetNow: Boolean,
+): Boolean = registered && hasInternetNow
+
+/**
  * Lightweight Android ConnectivityManager monitor that triggers offline playback queue flushing
  * when network connectivity recovers after an outage AND notifies listeners when transitioning
  * seamlessly from metered cellular (5G/4G) to unmetered Wi-Fi without an intermediate `onLost`.
@@ -58,7 +67,16 @@ class AndroidNetworkMonitor(
     private val lastObservedMetered = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val trailingRecoveryRunnable = Runnable {
-        if (registered.get() && hadLostNetwork.compareAndSet(true, false)) {
+        if (!registered.get()) return@Runnable
+        val activeCaps = connectivityManager?.let { cm ->
+            runCatching { cm.getNetworkCapabilities(cm.activeNetwork) }.getOrNull()
+        }
+        val hasInternetNow = activeCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        if (!shouldFireTrailingRecovery(registered = true, hasInternetNow = hasInternetNow)) {
+            // Preserve `hadLostNetwork = true` if offline again so real reconnect later is NOT swallowed.
+            return@Runnable
+        }
+        if (hadLostNetwork.compareAndSet(true, false)) {
             notifyRecoveredIfDebounced(force = true)
         }
     }
@@ -131,6 +149,7 @@ class AndroidNetworkMonitor(
         }
 
         override fun onLost(network: Network) {
+            mainHandler.removeCallbacks(trailingRecoveryRunnable)
             hadLostNetwork.set(true)
         }
     }

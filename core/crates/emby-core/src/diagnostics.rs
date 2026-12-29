@@ -205,6 +205,9 @@ fn map_diagnostics_snapshot(snap: PlaybackDiagnosticsSnapshot) -> PlaybackDiagno
 }
 
 impl EmbyCore {
+    /// Device-level codec/error telemetry (strictly bounded enum codes & hardware capabilities;
+    /// contains ZERO server URLs, credentials, or media titles). Intentionally exempt from
+    /// `kids_readonly_borrow` so playback crashes during borrowed Kids playback are still diagnosable.
     pub(crate) async fn record_playback_failure_sample_impl(
         &self,
         input: PlaybackFailureSampleInput,

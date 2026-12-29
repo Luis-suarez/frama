@@ -131,6 +131,12 @@ pub struct PlexPinInfo {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct ProfileLibrariesSnapshot {
+    pub server_id: String,
+    pub libraries: Vec<MediaLibraryView>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct DeviceInfo {
     pub client_name: String,
     pub device_name: String,

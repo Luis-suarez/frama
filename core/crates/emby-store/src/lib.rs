@@ -908,6 +908,85 @@ impl StoreInner {
         }
     }
 
+    /// Read the active server for a specific profile WITHOUT mutating `local_profiles.is_active`.
+    /// Falls back to the most recently updated server in that profile if none is flagged active.
+    pub fn get_active_server_for_profile(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<ServerRecord>, StoreError> {
+        let conn = &self.conn;
+        let row = conn
+            .query_row(
+                "SELECT id, server_type, name, base_url, user_id, username, access_token, auth_extra, is_active, created_at, updated_at, proxy_url
+                 FROM servers
+                 WHERE profile_id = ?1
+                 ORDER BY is_active DESC, updated_at DESC
+                 LIMIT 1",
+                params![profile_id],
+                map_server_row,
+            )
+            .optional()?;
+        row.map(|srv| self.decrypt_server_record(srv)).transpose()
+    }
+
+    /// Atomically switch the active profile AND active server inside a single SQLite transaction.
+    /// If either `profile_id` or `server_id` (belonging to `profile_id`) does not exist, SQLite
+    /// automatically rolls back the entire transaction with zero partial state.
+    pub fn switch_active_profile_and_server(
+        &mut self,
+        profile_id: &str,
+        server_id: &str,
+        now: i64,
+    ) -> Result<Vec<ServerRecord>, StoreError> {
+        let conn = &mut self.conn;
+        let tx = conn.transaction()?;
+        let profile_exists: i64 = tx.query_row(
+            "SELECT COUNT(1) FROM local_profiles WHERE id = ?1",
+            params![profile_id],
+            |r| r.get(0),
+        )?;
+        if profile_exists == 0 {
+            return Err(StoreError::NotFound(format!("profile:{profile_id}")));
+        }
+        let server_exists: i64 = tx.query_row(
+            "SELECT COUNT(1) FROM servers WHERE id = ?1 AND profile_id = ?2",
+            params![server_id, profile_id],
+            |r| r.get(0),
+        )?;
+        if server_exists == 0 {
+            return Err(StoreError::NotFound(server_id.to_string()));
+        }
+        tx.execute("UPDATE local_profiles SET is_active = 0", [])?;
+        tx.execute(
+            "UPDATE local_profiles SET is_active = 1, updated_at = ?2 WHERE id = ?1",
+            params![profile_id, now],
+        )?;
+        tx.execute(
+            "UPDATE servers SET is_active = 0 WHERE profile_id = ?1",
+            params![profile_id],
+        )?;
+        tx.execute(
+            "UPDATE servers SET is_active = 1 WHERE id = ?1 AND profile_id = ?2",
+            params![server_id, profile_id],
+        )?;
+        let out = {
+            let mut stmt = tx.prepare(
+                "SELECT id, server_type, name, base_url, user_id, username, '', '', is_active, created_at, updated_at, proxy_url
+                 FROM servers
+                 WHERE profile_id = ?1
+                 ORDER BY is_active DESC, updated_at DESC",
+            )?;
+            let rows = stmt.query_map(params![profile_id], map_server_row)?;
+            let mut summaries = Vec::new();
+            for row in rows {
+                summaries.push(row?);
+            }
+            summaries
+        };
+        tx.commit()?;
+        Ok(out)
+    }
+
     pub fn get_server_by_id(&self, server_id: &str) -> Result<Option<ServerRecord>, StoreError> {
         let conn = &self.conn;
         let row = conn

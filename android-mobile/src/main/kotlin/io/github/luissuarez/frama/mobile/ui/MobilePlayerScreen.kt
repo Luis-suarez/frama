@@ -722,14 +722,7 @@ fun MobilePlayerScreen(
                                         offset.x < w * 0.35f -> seekByDelta(-10_000L)
                                         offset.x > w * 0.65f -> seekByDelta(10_000L)
                                         else -> {
-                                            if (latestPlayWhenReady) {
-                                                stateHolder.playerEngine.pause()
-                                                stateHolder.sessionController.reportPaused(true)
-                                            } else {
-                                                stateHolder.playerEngine.play()
-                                                stateHolder.sessionController.reportPaused(false)
-                                            }
-                                            stateHolder.checkpointOfflineInteraction()
+                                            stateHolder.toggleOrResumeActivePlayback()
                                             bumpControls()
                                         }
                                     }
@@ -788,7 +781,7 @@ fun MobilePlayerScreen(
                         .clip(RoundedCornerShape(999.dp))
                         .background(Color(0xEB101016))
                         .border(1.dp, Color(0xA6F5C542), RoundedCornerShape(999.dp))
-                        .clickable {
+                        .clickable(role = Role.Button) {
                             holdFast2x = false
                             stateHolder.playerEngine.setSpeed(speedBeforeHold)
                         }
@@ -893,7 +886,7 @@ fun MobilePlayerScreen(
                         .clip(RoundedCornerShape(999.dp))
                         .background(Color(0xEB111118))
                         .border(1.dp, MobileTokens.AccentGold, RoundedCornerShape(999.dp))
-                        .clickable {
+                        .clickable(role = Role.Button) {
                             stateHolder.toggleScreenLock()
                             bumpControls()
                         }
@@ -951,7 +944,7 @@ fun MobilePlayerScreen(
                         .clip(RoundedCornerShape(999.dp))
                         .background(Color(0xFF14141C))
                         .border(1.dp, Color(0x99F5C542), RoundedCornerShape(999.dp))
-                        .clickable(onClick = stateHolder::undoIntroSkip)
+                        .clickable(role = Role.Button, onClick = stateHolder::undoIntroSkip)
                         .padding(horizontal = 15.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1167,14 +1160,7 @@ fun MobilePlayerScreen(
                             label = null,
                             contentDesc = if (playerState.playWhenReady) "暂停" else "播放",
                             onClick = {
-                                if (playerState.playWhenReady) {
-                                    stateHolder.playerEngine.pause()
-                                    stateHolder.sessionController.reportPaused(true)
-                                } else {
-                                    stateHolder.playerEngine.play()
-                                    stateHolder.sessionController.reportPaused(false)
-                                }
-                                stateHolder.checkpointOfflineInteraction()
+                                stateHolder.toggleOrResumeActivePlayback()
                                 bumpControls()
                             },
                             testTagName = "btn_player_play_pause",
@@ -1235,14 +1221,7 @@ fun MobilePlayerScreen(
                                 label = null,
                                 contentDesc = if (playerState.playWhenReady) "暂停" else "播放",
                                 onClick = {
-                                    if (playerState.playWhenReady) {
-                                        stateHolder.playerEngine.pause()
-                                        stateHolder.sessionController.reportPaused(true)
-                                    } else {
-                                        stateHolder.playerEngine.play()
-                                        stateHolder.sessionController.reportPaused(false)
-                                    }
-                                    stateHolder.checkpointOfflineInteraction()
+                                    stateHolder.toggleOrResumeActivePlayback()
                                     bumpControls()
                                 },
                                 testTagName = "btn_player_play_pause",
@@ -2094,8 +2073,15 @@ private fun PortraitPlayerCompanionPanel(
             }
             .associateBy { it.episodeId ?: it.itemId }
     }
-    val currentAlreadyCached = uiState.playingOfflineRecord != null ||
-        (plan != null && plan.itemId in offlineByEpisodeId)
+    val currentOfflineRec = uiState.playingOfflineRecord ?: plan?.let { p ->
+        val recKey = io.github.luissuarez.frama.domain.offlineIsolationKey(
+            profileId = isolationProfileId,
+            serverId = activeServerId,
+            itemId = p.seriesId?.takeIf { it.isNotBlank() } ?: p.itemId,
+            episodeId = if (!p.seriesId.isNullOrBlank()) p.itemId else null,
+        )
+        allOffline[recKey]
+    }
     LaunchedEffect(plan?.seriesId) {
         if (!plan?.seriesId.isNullOrBlank() &&
             uiState.playerSeasons.isEmpty() &&
@@ -2139,7 +2125,7 @@ private fun PortraitPlayerCompanionPanel(
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(Color(0xFF14141C))
                                 .border(1.dp, Color(0x99F5C542), RoundedCornerShape(999.dp))
-                                .clickable(onClick = stateHolder::undoIntroSkip)
+                                .clickable(role = Role.Button, onClick = stateHolder::undoIntroSkip)
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2238,20 +2224,38 @@ private fun PortraitPlayerCompanionPanel(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (uiState.playingOfflineRecord == null && plan != null) {
+                    if (plan != null) {
+                        val isPlayingOfflineNow = uiState.playingOfflineRecord != null
+                        val offlineLabel = when {
+                            isPlayingOfflineNow -> "本地播"
+                            currentOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED -> "已缓存"
+                            currentOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.DOWNLOADING ->
+                                "${(currentOfflineRec.progressFraction * 100f).toInt().coerceIn(0, 99)}%"
+                            currentOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.QUEUED -> "排队中"
+                            currentOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.PAUSED -> "已暂停"
+                            else -> "离线缓存"
+                        }
+                        val offlineHighlight = when {
+                            isPlayingOfflineNow ||
+                                currentOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED ->
+                                MobileTokens.Success
+                            currentOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.DOWNLOADING ||
+                                currentOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.QUEUED ||
+                                currentOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.PAUSED ->
+                                MobileTokens.AccentGold
+                            else -> null
+                        }
+                        val offlineBg = if (offlineHighlight == MobileTokens.Success) Color(0x244ADE80) else null
+                        val offlineBorder = if (offlineHighlight == MobileTokens.Success) Color(0x6B4ADE80) else null
                         PortraitActionGridTile(
-                            text = if (currentAlreadyCached) "已缓存" else "离线缓存",
-                            icon = if (currentAlreadyCached) MobileIcon.CHECK else MobileIcon.DOWNLOAD,
-                            activeColor = if (currentAlreadyCached) MobileTokens.Success else null,
-                            activeBg = if (currentAlreadyCached) Color(0x244ADE80) else null,
-                            activeBorder = if (currentAlreadyCached) Color(0x6B4ADE80) else null,
-                            onClick = {
-                                if (currentAlreadyCached) {
-                                    stateHolder.openSheet(MobileSheet.OFFLINE_MANAGER)
-                                } else {
-                                    stateHolder.downloadActivePlayingItem()
-                                }
-                            },
+                            text = offlineLabel,
+                            icon = if (isPlayingOfflineNow ||
+                                currentOfflineRec?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED
+                            ) MobileIcon.CHECK else MobileIcon.DOWNLOAD,
+                            activeColor = offlineHighlight,
+                            activeBg = offlineBg,
+                            activeBorder = offlineBorder,
+                            onClick = { stateHolder.openSheet(MobileSheet.PLAYER_OFFLINE) },
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -2960,12 +2964,31 @@ private fun PlayerSideFloatingCard(
                                 },
                             )
                             tracks.subtitleTracks.forEach { t ->
+                                val cleanTitle = localizeTrackDisplayLabel(t.label)
+                                val lowerTitle = cleanTitle.lowercase(Locale.ROOT)
+                                val codecSub = (if (t.isAssSubtitle) "ASS 特效字幕" else t.codec)
+                                    ?.takeUnless { meta ->
+                                        val low = meta.lowercase(Locale.ROOT)
+                                        (t.isAssSubtitle && ("ass" in lowerTitle || "特效字幕" in lowerTitle)) ||
+                                            low in lowerTitle
+                                    }
+                                val langSub = t.language?.trim()?.takeIf { it.isNotEmpty() && !it.equals("und", ignoreCase = true) }
+                                    ?.takeUnless { lang ->
+                                        val low = lang.lowercase(Locale.ROOT)
+                                        low in lowerTitle ||
+                                            (low in setOf("zh", "zho", "chi") && ("中" in lowerTitle || "简" in lowerTitle || "繁" in lowerTitle || "双语" in lowerTitle)) ||
+                                            (low in setOf("en", "eng") && ("英" in lowerTitle || "english" in lowerTitle)) ||
+                                            (low in setOf("ja", "jpn") && ("日" in lowerTitle || "japanese" in lowerTitle))
+                                    }
+                                val subtitleLine = listOfNotNull(
+                                    codecSub,
+                                    langSub,
+                                ).joinToString(" · ").ifBlank {
+                                    if (t.isAssSubtitle) "原样特效渲染" else "标准文本字幕"
+                                }
                                 SideOptionTile(
-                                    title = localizeTrackDisplayLabel(t.label),
-                                    subtitle = listOfNotNull(
-                                        if (t.isAssSubtitle) "ASS 特效字幕" else t.codec,
-                                        t.language,
-                                    ).joinToString(" · "),
+                                    title = cleanTitle,
+                                    subtitle = subtitleLine,
                                     selected = t.isSelected,
                                     onClick = {
                                         stateHolder.playerEngine.selectSubtitleTrack(t.id)
@@ -3232,8 +3255,13 @@ private fun PlayerSideFloatingCard(
                     Text("画面比例", fontSize = 11.sp, color = MobileTokens.TextMuted)
                     Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
                         VideoAspectMode.entries.forEach { mode ->
+                            val compactLabel = when (mode) {
+                                VideoAspectMode.FIT -> "原始"
+                                VideoAspectMode.FILL -> "铺满"
+                                VideoAspectMode.RATIO_16_9 -> "16:9"
+                            }
                             SideGridTile(
-                                label = mode.label,
+                                label = compactLabel,
                                 selected = uiState.aspectMode == mode,
                                 onClick = { stateHolder.setAspectMode(mode) },
                                 modifier = Modifier.weight(1f),
@@ -3670,7 +3698,8 @@ private fun PlayerEpisodeCompactRow(
                 if (isCurrent) Color(0x88F5C542) else MobileTokens.HairlineSubtle,
                 RoundedCornerShape(11.dp),
             )
-            .clickable(onClick = onClick)
+            .clickable(enabled = !isCurrent, role = Role.Button, onClick = onClick)
+            .semantics { selected = isCurrent }
             .padding(6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -3863,6 +3892,8 @@ private fun SideGridTile(
             fontWeight = FontWeight.SemiBold,
             color = if (selected) MobileTokens.AccentGold else MobileTokens.TextPrimary,
             maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

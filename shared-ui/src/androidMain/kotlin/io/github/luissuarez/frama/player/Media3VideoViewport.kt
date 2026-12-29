@@ -139,7 +139,12 @@ fun Media3VideoViewport(
                 viewportHost.refreshSubtitleBounds()
             }
         }
+        val insetsListener = android.view.View.OnApplyWindowInsetsListener { view, insets ->
+            viewportHost.refreshSubtitleBounds()
+            view.onApplyWindowInsets(insets)
+        }
         holder.aspectFrame.addOnLayoutChangeListener(layoutListener)
+        holder.root.setOnApplyWindowInsetsListener(insetsListener)
         viewportHost.attachViews(
             surfaceView = holder.surfaceView,
             subtitleView = holder.subtitleView,
@@ -156,6 +161,7 @@ fun Media3VideoViewport(
             },
         )
         onDispose {
+            holder.root.setOnApplyWindowInsetsListener(null)
             holder.aspectFrame.removeOnLayoutChangeListener(layoutListener)
             viewportHost.detachViews(holder.surfaceView)
         }

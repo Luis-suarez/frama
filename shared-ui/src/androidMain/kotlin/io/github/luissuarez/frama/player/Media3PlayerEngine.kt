@@ -2060,11 +2060,22 @@ class Media3PlayerEngine(
                             codecsLower.contains("vtt") -> "VTT"
                             else -> null
                         }
-                        val parts = listOfNotNull(
-                            fmt.label?.takeIf { it.isNotBlank() },
-                            fmt.language?.uppercase(Locale.ROOT)?.takeIf { it.isNotBlank() && it != "UND" },
-                            displayCodec,
-                        ).distinct()
+                        val rawLabel = fmt.label?.trim()?.takeIf { it.isNotEmpty() }
+                        val lowerLabel = rawLabel?.lowercase(Locale.ROOT).orEmpty()
+                        val langToken = fmt.language?.trim()?.uppercase(Locale.ROOT)
+                            ?.takeIf { it.isNotEmpty() && it != "UND" }
+                            ?.takeUnless { token ->
+                                val low = token.lowercase(Locale.ROOT)
+                                low in lowerLabel ||
+                                    (low in setOf("zh", "zho", "chi") && ("中" in lowerLabel || "简" in lowerLabel || "繁" in lowerLabel || "双语" in lowerLabel)) ||
+                                    (low in setOf("en", "eng") && ("英" in lowerLabel || "english" in lowerLabel)) ||
+                                    (low in setOf("ja", "jpn") && ("日" in lowerLabel || "japanese" in lowerLabel))
+                            }
+                        val codecToken = displayCodec?.takeUnless { token ->
+                            val low = token.lowercase(Locale.ROOT)
+                            low in lowerLabel || (low == "ass" && "ssa" in lowerLabel)
+                        }
+                        val parts = listOfNotNull(rawLabel, langToken, codecToken).distinct()
                         val idx = subs.size
                         subs += TrackInfo(
                             id = "$gIdx:$tIdx",
@@ -2225,6 +2236,25 @@ class Media3PlayerEngine(
     }
 }
 
+private val ALLOWED_LOCAL_MEDIA_EXTENSIONS: Set<String> = setOf(
+    "media",
+    "mkv",
+    "mp4",
+    "m4v",
+    "mov",
+    "ts",
+    "m2ts",
+    "webm",
+    "avi",
+    "flv",
+    "ass",
+    "ssa",
+    "srt",
+    "vtt",
+    "sub",
+    "sup",
+)
+
 internal fun isAllowedWhitelistedLocalFilePath(
     scheme: String?,
     rawPath: String?,
@@ -2234,8 +2264,8 @@ internal fun isAllowedWhitelistedLocalFilePath(
     val path = rawPath?.takeIf { it.isNotBlank() } ?: return false
     val targetCanonical = runCatching { File(path).canonicalPath }.getOrNull() ?: return false
     val targetFile = File(targetCanonical)
-    val canonicalName = targetFile.name.lowercase(Locale.ROOT)
-    if (canonicalName.endsWith(".json") || canonicalName.endsWith(".tmp") || canonicalName.endsWith(".part")) {
+    val ext = targetFile.extension.lowercase(Locale.ROOT)
+    if (ext !in ALLOWED_LOCAL_MEDIA_EXTENSIONS) {
         return false
     }
     val insideAllowed = allowedRoots.any { root ->

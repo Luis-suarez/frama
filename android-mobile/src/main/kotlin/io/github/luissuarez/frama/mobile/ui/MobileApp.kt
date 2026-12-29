@@ -452,6 +452,7 @@ private fun MobileRouteContent(
                 onOpenServerSwitcher = { stateHolder.openSheet(MobileSheet.SERVER_SWITCHER) },
                 onOpenOfflineManager = { stateHolder.openSheet(MobileSheet.OFFLINE_MANAGER) },
                 onOpenAddServer = { stateHolder.openSheet(MobileSheet.ADD_SERVER) },
+                onOpenConfigTransfer = { stateHolder.openSheet(MobileSheet.CONFIG_TRANSFER) },
                 onConfigureKidsLibraries = { stateHolder.requestProtectedAction(ParentalGateAction.CONFIGURE_KIDS_LIBRARIES) },
                 onExitKidsMode = { stateHolder.requestProtectedAction(ParentalGateAction.EXIT_KIDS_MODE) },
                 onOpenDetail = stateHolder::openDetail,

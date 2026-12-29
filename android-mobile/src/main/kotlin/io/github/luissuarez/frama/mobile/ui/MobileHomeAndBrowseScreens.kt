@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -96,6 +97,7 @@ fun MobileHomeScreen(
     onOpenServerSwitcher: () -> Unit,
     onOpenOfflineManager: () -> Unit,
     onOpenAddServer: () -> Unit,
+    onOpenConfigTransfer: () -> Unit,
     onConfigureKidsLibraries: () -> Unit,
     onExitKidsMode: () -> Unit,
     onOpenDetail: (String) -> Unit,
@@ -184,9 +186,9 @@ fun MobileHomeScreen(
                 },
                 actionText = if (uiState.kidsModeActive) "授权主空间儿童片库" else "添加媒体服务器",
                 onAction = if (uiState.kidsModeActive) onConfigureKidsLibraries else onOpenAddServer,
-                secondaryActionText = if (uiState.kidsModeActive) "添加独立儿童服务器" else null,
-                secondaryActionIcon = MobileIcon.PLUS,
-                onSecondaryAction = if (uiState.kidsModeActive) onOpenAddServer else null,
+                secondaryActionText = if (uiState.kidsModeActive) "添加独立儿童服务器" else "导入加密配置包",
+                secondaryActionIcon = if (uiState.kidsModeActive) MobileIcon.PLUS else MobileIcon.SHARE,
+                onSecondaryAction = if (uiState.kidsModeActive) onOpenAddServer else onOpenConfigTransfer,
                 modifier = Modifier.align(Alignment.Center),
             )
         }
@@ -796,6 +798,7 @@ private fun HomeHeroStage(
 
                 if (heroes.size > 1) {
                     Row(
+                        modifier = Modifier.offset(x = (-8).dp),
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -1434,7 +1437,11 @@ fun MobileSearchScreen(
             Box(modifier = Modifier.weight(1f)) {
                 if (uiState.searchQuery.isEmpty()) {
                     Text(
-                        text = "输入片名、剧集名或演员关键词",
+                        text = if (uiState.kidsModeActive && uiState.kidsBorrowingPersonalServer) {
+                            "在已授权儿童片库中搜索片名"
+                        } else {
+                            "输入片名、剧集名或演员关键词"
+                        },
                         color = MobileTokens.TextMuted,
                         fontSize = 14.sp,
                         maxLines = 1,

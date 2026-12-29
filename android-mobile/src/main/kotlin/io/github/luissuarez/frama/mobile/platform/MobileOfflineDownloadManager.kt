@@ -71,6 +71,8 @@ class MobileOfflineDownloadManager(
     private val drainingJobs = ConcurrentHashMap<String, Job>()
     private val keyFileMutexes = ConcurrentHashMap<String, Mutex>()
     private val activeCalls = ConcurrentHashMap<String, Call>()
+    private val attemptCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    private val activeAttemptIds = ConcurrentHashMap<String, Long>()
     // Cap concurrent offline media downloads to 2 streams so batch "Cache Season" stays friendly
     // to Emby/Jellyfin/Plex/fnOS server rate limits and avoids bandwidth thrashing.
     private val downloadSemaphore = Semaphore(permits = 2)
@@ -202,6 +204,7 @@ class MobileOfflineDownloadManager(
             .map { it.key }
         targets.forEach { key ->
             val cur = _records.value[key] ?: return@forEach
+            activeAttemptIds.remove(key)
             val partLen = File("${cur.localFilePath}.part").takeIf { it.isFile }?.length() ?: 0L
             val nextBytes = maxOf(cur.downloadedBytes, partLen).let { b ->
                 cur.totalBytes?.takeIf { it > 0L }?.let { total -> b.coerceAtMost(total) } ?: b
@@ -239,6 +242,7 @@ class MobileOfflineDownloadManager(
             .map { it.key }
         targets.forEach { key ->
             val cur = _records.value[key] ?: return@forEach
+            activeAttemptIds.remove(key)
             val partLen = File("${cur.localFilePath}.part").takeIf { it.isFile }?.length() ?: 0L
             val nextBytes = maxOf(cur.downloadedBytes, partLen).let { b ->
                 cur.totalBytes?.takeIf { it > 0L }?.let { total -> b.coerceAtMost(total) } ?: b
@@ -374,6 +378,8 @@ class MobileOfflineDownloadManager(
 
         val priorDrainingJob = drainingJobs[key]
         val keyMutex = keyFileMutexes.computeIfAbsent(key) { Mutex() }
+        val myAttemptId = attemptCounter.incrementAndGet()
+        activeAttemptIds[key] = myAttemptId
         lateinit var selfJob: Job
         val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             var relayClientSessionId: String? = null
@@ -674,10 +680,21 @@ class MobileOfflineDownloadManager(
                 throw ce
             } catch (err: Throwable) {
                 val cur = _records.value[key]
+                val currentAttempt = activeAttemptIds[key]
                 if (cur == null) {
-                    runCatching { partFile.delete() }
-                    runCatching { finalFile.delete() }
-                } else if (cur.status != OfflineDownloadStatus.PAUSED) {
+                    // Only purge disk artifacts if no newer download attempt replaced this key.
+                    if (currentAttempt == null || currentAttempt == myAttemptId) {
+                        runCatching { partFile.delete() }
+                        runCatching { finalFile.delete() }
+                    }
+                } else if (shouldRecordOfflineDownloadFailure(
+                        jobActive = selfJob.isActive,
+                        currentAttemptId = currentAttempt,
+                        myAttemptId = myAttemptId,
+                        isCurrentActiveJob = activeJobs[key] === selfJob,
+                        currentStatus = cur.status,
+                    )
+                ) {
                     updateIfPresent(key) { latest ->
                         latest.copy(
                             downloadedBytes = partFile.takeIf { it.isFile }?.length() ?: latest.downloadedBytes,
@@ -691,6 +708,7 @@ class MobileOfflineDownloadManager(
                 currentCall?.let { activeCalls.remove(key, it) }
                 activeJobs.remove(key, selfJob)
                 drainingJobs.remove(key, selfJob)
+                activeAttemptIds.remove(key, myAttemptId)
                 httpHandle?.close()
                 notifyActiveDownloads()
                 relayClientSessionId?.let { cid ->
@@ -714,6 +732,7 @@ class MobileOfflineDownloadManager(
         if (current.status != OfflineDownloadStatus.DOWNLOADING && current.status != OfflineDownloadStatus.QUEUED) {
             return
         }
+        activeAttemptIds.remove(key)
         upsertRecord(
             current.copy(
                 status = OfflineDownloadStatus.PAUSED,
@@ -730,12 +749,16 @@ class MobileOfflineDownloadManager(
     }
 
     fun cancelAndDelete(key: String) {
+        activeAttemptIds.remove(key)
+        val existing = _records.value[key]
+        // Remove record BEFORE cancelling socket/job so a concurrently waking IO thread observes
+        // `cur == null` and never resurrects or mutates the deleted entry.
+        _records.update { it - key }
         activeCalls.remove(key)?.cancel()
-        activeJobs.remove(key)?.let { oldJob ->
+        val cancelledJob = activeJobs.remove(key)?.also { oldJob ->
             drainingJobs[key] = oldJob
             oldJob.cancel()
         }
-        val existing = _records.value[key]
         if (existing != null) {
             val mediaFile = File(existing.localFilePath)
             if (isWithinBaseDirForDelete(mediaFile)) runCatching { mediaFile.delete() }
@@ -746,8 +769,25 @@ class MobileOfflineDownloadManager(
                 val subFile = File(path)
                 if (isWithinBaseDirForDelete(subFile)) runCatching { subFile.delete() }
             }
+            // Wait for any draining IO worker under `keyMutex` and re-sweep only if the key was
+            // NOT re-created by a rapid "Delete -> Redownload" action.
+            if (cancelledJob != null) {
+                val keyMutex = keyFileMutexes.computeIfAbsent(key) { Mutex() }
+                scope.launch(Dispatchers.IO) {
+                    runCatching { cancelledJob.cancelAndJoin() }
+                    keyMutex.withLock {
+                        if (_records.value[key] == null && activeAttemptIds[key] == null) {
+                            if (isWithinBaseDirForDelete(mediaFile)) runCatching { mediaFile.delete() }
+                            if (isWithinBaseDirForDelete(partFile)) runCatching { partFile.delete() }
+                            allSubPaths.forEach { path ->
+                                val subFile = File(path)
+                                if (isWithinBaseDirForDelete(subFile)) runCatching { subFile.delete() }
+                            }
+                        }
+                    }
+                }
+            }
         }
-        _records.update { it - key }
         prefsStore.clearOfflineTrackSelection(key)
         persistIndex()
         notifyActiveDownloads()
@@ -1215,6 +1255,19 @@ class MobileOfflineDownloadManager(
                 else -> error("服务器返回的断点偏移（${contentRangeStart ?: "缺失"}）与本地进度不一致，已保留断点")
             }
         }
+
+        internal fun shouldRecordOfflineDownloadFailure(
+            jobActive: Boolean,
+            currentAttemptId: Long?,
+            myAttemptId: Long,
+            isCurrentActiveJob: Boolean,
+            currentStatus: OfflineDownloadStatus,
+        ): Boolean =
+            jobActive &&
+                isCurrentActiveJob &&
+                currentAttemptId == myAttemptId &&
+                currentStatus != OfflineDownloadStatus.PAUSED &&
+                currentStatus != OfflineDownloadStatus.COMPLETED
 
         internal fun classifyHttp416ResumeAction(
             resumeOffset: Long,

@@ -178,6 +178,10 @@ class AndroidAppUpdaterTest {
             val okMovie = java.io.File(offlineDir, "clip.mkv").apply { writeText("ok") }
             val okSub = java.io.File(subDir, "sub.ass").apply { writeText("ok") }
             val indexJson = java.io.File(offlineDir, "index.json").apply { writeText("{}") }
+            val indexBackup = java.io.File(offlineDir, "index.json.bak").apply { writeText("{}") }
+            val sneakyDb = java.io.File(offlineDir, "shadow.db").apply { writeText("sqlite") }
+            val sneakyKey = java.io.File(subDir, "secret.key").apply { writeText("key") }
+            val noExtFile = java.io.File(offlineDir, "README").apply { writeText("plain") }
             val tempPart = java.io.File(subDir, "index.json.tmp").apply { writeText("{}") }
             val incompletePart = java.io.File(offlineDir, "downloading.media.part").apply { writeText("partial") }
             val secretDb = java.io.File(dbDir, "emby.db").apply { writeText("secret") }
@@ -202,6 +206,34 @@ class AndroidAppUpdaterTest {
                 io.github.luissuarez.frama.player.isAllowedWhitelistedLocalFilePath(
                     scheme = "file",
                     rawPath = indexJson.absolutePath,
+                    allowedRoots = allowedRoots,
+                ),
+            )
+            kotlin.test.assertFalse(
+                io.github.luissuarez.frama.player.isAllowedWhitelistedLocalFilePath(
+                    scheme = "file",
+                    rawPath = indexBackup.absolutePath,
+                    allowedRoots = allowedRoots,
+                ),
+            )
+            kotlin.test.assertFalse(
+                io.github.luissuarez.frama.player.isAllowedWhitelistedLocalFilePath(
+                    scheme = "file",
+                    rawPath = sneakyDb.absolutePath,
+                    allowedRoots = allowedRoots,
+                ),
+            )
+            kotlin.test.assertFalse(
+                io.github.luissuarez.frama.player.isAllowedWhitelistedLocalFilePath(
+                    scheme = "file",
+                    rawPath = sneakyKey.absolutePath,
+                    allowedRoots = allowedRoots,
+                ),
+            )
+            kotlin.test.assertFalse(
+                io.github.luissuarez.frama.player.isAllowedWhitelistedLocalFilePath(
+                    scheme = "file",
+                    rawPath = noExtFile.absolutePath,
                     allowedRoots = allowedRoots,
                 ),
             )

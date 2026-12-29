@@ -604,10 +604,8 @@ pub(crate) fn normalize_subtitle_style(raw: Option<&str>) -> &'static str {
 }
 
 pub(crate) fn top_level_apk_matches_flavor(raw_apk_url: &str, preferred_abi: &str) -> bool {
-    let prefers_mobile = preferred_abi
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("mobile:");
+    let pref_lower = preferred_abi.trim().to_ascii_lowercase();
+    let flavor_prefix = pref_lower.split_once(':').map(|(f, _)| f);
     let basename = Url::parse(raw_apk_url)
         .ok()
         .and_then(|u| {
@@ -628,10 +626,14 @@ pub(crate) fn top_level_apk_matches_flavor(raw_apk_url: &str, preferred_abi: &st
     let is_mobile_asset = basename.starts_with("frama-mobile-")
         || basename.starts_with("android-mobile-")
         || basename.contains("-mobile-");
-    if prefers_mobile {
-        is_mobile_asset
-    } else {
-        !is_mobile_asset
+    let is_tv_asset = basename.starts_with("frama-tv-")
+        || basename.starts_with("android-tv-")
+        || basename.contains("-tv-")
+        || (!is_mobile_asset && basename.ends_with(".apk"));
+    match flavor_prefix {
+        Some("mobile") => is_mobile_asset,
+        Some("tv") | None => !is_mobile_asset && is_tv_asset,
+        Some(other) => basename.contains(&format!("-{other}-")),
     }
 }
 

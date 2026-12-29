@@ -72,10 +72,23 @@ fun MobilePosterCard(
         else -> 0f
     }
 
+    val cardStateDesc = when {
+        isWatched -> "已看完"
+        inProgress && progressFrac > 0f -> "已观看 ${(progressFrac * 100f).toInt().coerceIn(1, 99)}%"
+        else -> null
+    }
+
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick),
+            .clickable(role = Role.Button, onClick = onClick)
+            .then(
+                if (cardStateDesc != null) {
+                    Modifier.semantics { stateDescription = cardStateDesc }
+                } else {
+                    Modifier
+                },
+            ),
     ) {
         Box(
             modifier = Modifier
