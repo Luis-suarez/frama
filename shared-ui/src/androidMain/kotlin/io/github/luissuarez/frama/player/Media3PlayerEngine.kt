@@ -965,7 +965,7 @@ class Media3PlayerEngine(
 
     override fun setSubtitleOverlayLift(liftFraction: Float) {
         runOnMain {
-            val clamped = liftFraction.coerceIn(0f, 0.36f)
+            val clamped = liftFraction.coerceIn(0f, 0.45f)
             if (kotlin.math.abs(currentOverlayLift - clamped) < 0.005f) return@runOnMain
             currentOverlayLift = clamped
             boundSubtitleView?.let { view ->
@@ -1172,9 +1172,9 @@ class Media3PlayerEngine(
     private fun applyAssVerticalLiftInternal(container: FrameLayout, liftFraction: Float) {
         val h = container.height
         // When controls are hidden (lift <= 0.06f), keep native ASS coordinates untouched;
-        // when bottom controls are visible, lift cleanly above the bottom action dock.
+        // when bottom controls are visible, lift cleanly above both the dock buttons and seekbar.
         container.translationY = if (liftFraction > 0.06f && h > 0) {
-            -(h * liftFraction * 0.72f)
+            -(h * liftFraction * 0.78f)
         } else {
             0f
         }
@@ -1426,6 +1426,15 @@ class Media3PlayerEngine(
         }
         container.addView(view)
         activeAssSubtitleView = view
+        player?.let { exo ->
+            val renderTimeUs = applySubtitleRenderOffsetUs(
+                exo.currentPosition.coerceAtLeast(0L) * 1_000L,
+                subtitleOffsetMs.get(),
+            )
+            handler.videoTime = renderTimeUs
+            handler.videoTimeCallback?.invoke(renderTimeUs)
+            view.postInvalidate()
+        }
     }
 
     private fun detachAssOverlayViewInternal() {

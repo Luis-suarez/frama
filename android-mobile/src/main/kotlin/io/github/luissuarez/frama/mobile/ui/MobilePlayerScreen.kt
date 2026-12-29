@@ -218,8 +218,8 @@ fun MobilePlayerScreen(
     // Dynamic subtitle vertical lift when bottom controls are visible (both portrait 16:9 & full cinema)
     LaunchedEffect(controlsVisible, activeSideSheet, isFullCinemaStage) {
         val lift = when {
-            controlsVisible && activeSideSheet == null && isFullCinemaStage -> 0.22f
-            controlsVisible && activeSideSheet == null && !isFullCinemaStage -> 0.36f
+            controlsVisible && activeSideSheet == null && isFullCinemaStage -> 0.24f
+            controlsVisible && activeSideSheet == null && !isFullCinemaStage -> 0.42f
             else -> 0.05f
         }
         stateHolder.playerEngine.setSubtitleOverlayLift(lift)
@@ -1124,14 +1124,18 @@ fun MobilePlayerScreen(
             }
 
             // Landscape / Tablet Right Floating Glass Card (`300dp` width, `10dp` air gap, `18dp` radius, <=0.18 backdrop)
+            // Uses a SIBLING scrim layer so clickable scrim never merges card descendants or TalkBack semantics.
             if (activeSideSheet != null && isFullCinemaStage && !uiState.isInPipMode) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(MobileTokens.PlayerCardBackdropScrim)
-                        .clickable(onClick = stateHolder::closeSheet),
-                    contentAlignment = Alignment.CenterEnd,
-                ) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(MobileTokens.PlayerCardBackdropScrim)
+                            .clickable(
+                                onClickLabel = "关闭侧边面板",
+                                onClick = stateHolder::closeSheet,
+                            ),
+                    )
                     PlayerSideFloatingCard(
                         sheet = activeSideSheet,
                         uiState = uiState,
@@ -1143,6 +1147,7 @@ fun MobilePlayerScreen(
                         },
                         onClose = stateHolder::closeSheet,
                         modifier = Modifier
+                            .align(Alignment.CenterEnd)
                             .displayCutoutPadding()
                             .padding(MobileTokens.LandscapeSideCardMargin)
                             .width(MobileTokens.LandscapeSideCardWidth)
@@ -1154,48 +1159,58 @@ fun MobilePlayerScreen(
         }
     }
 
-    if (isFullCinemaStage) {
-        videoStageComposable(Modifier.fillMaxSize())
-    } else {
-        // Phone Portrait Playback Mode: Top 16:9 video + Bottom companion episodes / detail / actions panel
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(MobileTokens.Bg)
-                .testTag("screen_player_portrait"),
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(statusTop)
-                    .background(Color.Black),
-            )
+    // Single unified composition tree so portrait <-> landscape rotation NEVER destroys or
+    // recreates Media3VideoViewport / SurfaceView / AssSubtitleView (zero flicker, zero dropped cues).
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(if (isFullCinemaStage) Color.Black else MobileTokens.Bg)
+            .then(if (!isFullCinemaStage) Modifier.testTag("screen_player_portrait") else Modifier),
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            if (!isFullCinemaStage) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(statusTop)
+                        .background(Color.Black),
+                )
+            }
             videoStageComposable(
-                Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(16f / 9f),
+                if (isFullCinemaStage) {
+                    Modifier.fillMaxSize()
+                } else {
+                    Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f)
+                },
             )
-            PortraitPlayerCompanionPanel(
-                uiState = uiState,
-                playerState = playerState,
-                tracks = tracks,
-                stateHolder = stateHolder,
-                onPickLocalSubtitle = { subtitlePickerLauncher.launch(arrayOf("*/*")) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-            )
+            if (!isFullCinemaStage) {
+                PortraitPlayerCompanionPanel(
+                    uiState = uiState,
+                    playerState = playerState,
+                    tracks = tracks,
+                    stateHolder = stateHolder,
+                    onPickLocalSubtitle = { subtitlePickerLauncher.launch(arrayOf("*/*")) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                )
+            }
         }
 
-        // Portrait player bottom sheet for tracks / speed / diag
-        if (activeSideSheet != null) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0x99000000))
-                    .clickable(onClick = stateHolder::closeSheet),
-                contentAlignment = Alignment.BottomCenter,
-            ) {
+        // Portrait player bottom sheet for tracks / speed / diag (sibling scrim preserves card semantics)
+        if (!isFullCinemaStage && activeSideSheet != null) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0x99000000))
+                        .clickable(
+                            onClickLabel = "关闭面板",
+                            onClick = stateHolder::closeSheet,
+                        ),
+                )
                 PlayerSideFloatingCard(
                     sheet = activeSideSheet,
                     uiState = uiState,
@@ -1205,6 +1220,7 @@ fun MobilePlayerScreen(
                     onPickLocalSubtitle = { subtitlePickerLauncher.launch(arrayOf("*/*")) },
                     onClose = stateHolder::closeSheet,
                     modifier = Modifier
+                        .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .heightIn(max = 460.dp)
                         .navigationBarsPadding()

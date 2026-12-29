@@ -200,11 +200,18 @@ private fun ParentalGateDialog(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xB8000000))
-            .clickable(onClick = onDismiss)
             .testTag("parental_gate_dialog"),
         contentAlignment = Alignment.Center,
     ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xB8000000))
+                .clickable(
+                    onClickLabel = "取消家长验证",
+                    onClick = onDismiss,
+                ),
+        )
         Column(
             modifier = Modifier
                 .widthIn(max = 360.dp)
@@ -212,7 +219,6 @@ private fun ParentalGateDialog(
                 .clip(RoundedCornerShape(22.dp))
                 .background(MobileTokens.SurfaceOverlay)
                 .border(1.dp, MobileTokens.Hairline, RoundedCornerShape(22.dp))
-                .clickable(enabled = false) {}
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {

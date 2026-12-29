@@ -796,12 +796,20 @@ fun MobileSheetHost(
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xC8000000))
-            .clickable(onClick = stateHolder::closeSheet)
             .imePadding(),
         contentAlignment = Alignment.BottomCenter,
     ) {
         val sheetMaxContentHeight = (maxHeight * 0.78f).coerceIn(220.dp, 580.dp)
+        // Sibling scrim layer dismisses the sheet when tapped outside without merging sheet semantics.
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xC8000000))
+                .clickable(
+                    onClickLabel = "关闭底部面板",
+                    onClick = stateHolder::closeSheet,
+                ),
+        )
         Column(
             modifier = Modifier
                 .fillMaxWidth()
