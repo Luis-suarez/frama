@@ -136,6 +136,16 @@ android {
         resources {
             pickFirsts += listOf("/META-INF/AL2.0", "/META-INF/LGPL2.1")
         }
+        jniLibs {
+            // Strip legacy/unsupported ABIs bundled by JNA/FFmpeg AARs that lack libemby_core.so
+            // so the universal APK stays lean and never crashes with UnsatisfiedLinkError.
+            excludes += setOf(
+                "lib/armeabi/**",
+                "lib/mips/**",
+                "lib/mips64/**",
+                "lib/x86/**",
+            )
+        }
     }
 }
 

@@ -10,10 +10,14 @@ import io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager
 import io.github.luissuarez.frama.mobile.ui.MobileTokens
 import io.github.luissuarez.frama.mobile.ui.ParentalGateAction
 import io.github.luissuarez.frama.mobile.ui.ParentalGateState
+import io.github.luissuarez.frama.mobile.ui.computeGestureBrightnessFraction
+import io.github.luissuarez.frama.mobile.ui.computeGestureVolumeIndex
 import io.github.luissuarez.frama.mobile.ui.formatDurationBadge
 import io.github.luissuarez.frama.mobile.ui.formatMobileTimeMs
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -135,5 +139,54 @@ class MobileUnitTests {
         assertNull(MobileOfflineDownloadManager.parseContentRangeStart("bytes */4096"))
         assertNull(MobileOfflineDownloadManager.parseContentRangeStart("invalid-header"))
         assertNull(MobileOfflineDownloadManager.parseContentRangeStart(null))
+    }
+
+    @Test
+    fun httpResumeRejectsMismatched206OffsetAndTruncatedStreams() {
+        // Exact offset match appends cleanly
+        assertTrue(MobileOfflineDownloadManager.resolveHttpResumeAppendMode(206, 4096L, 4096L))
+        // Server returning byte 0 restarts cleanly from start
+        assertFalse(MobileOfflineDownloadManager.resolveHttpResumeAppendMode(206, 4096L, 0L))
+        // HTTP 200 always restarts cleanly from start
+        assertFalse(MobileOfflineDownloadManager.resolveHttpResumeAppendMode(200, 4096L, null))
+        // Missing or mismatched Content-Range on HTTP 206 MUST fail closed instead of corrupting .part
+        assertFailsWith<IllegalStateException> {
+            MobileOfflineDownloadManager.resolveHttpResumeAppendMode(206, 4096L, null)
+        }
+        assertFailsWith<IllegalStateException> {
+            MobileOfflineDownloadManager.resolveHttpResumeAppendMode(206, 4096L, 2048L)
+        }
+        // Truncated stream MUST NOT promote to COMPLETED
+        assertFalse(MobileOfflineDownloadManager.isDownloadComplete(writtenBytes = 500_000L, expectedTotalBytes = 1_000_000L))
+        assertFalse(MobileOfflineDownloadManager.isDownloadComplete(writtenBytes = 0L, expectedTotalBytes = null))
+        assertTrue(MobileOfflineDownloadManager.isDownloadComplete(writtenBytes = 1_000_000L, expectedTotalBytes = 1_000_000L))
+        assertTrue(MobileOfflineDownloadManager.isDownloadComplete(writtenBytes = 512_000L, expectedTotalBytes = null))
+    }
+
+    @Test
+    fun volumeAndBrightnessGesturesAdvanceSmoothlyWithoutTruncationDeadlock() {
+        // Simulate continuous slow upward swipe on a standard 15-step Android volume device
+        val stageHeightPx = 1080f
+        val maxVol = 15
+        var maxReached = 0
+        for (dy in 0..720 step 20) {
+            val idx = computeGestureVolumeIndex(
+                startFraction = 0f,
+                deltaUpPx = dy.toFloat(),
+                stageHeightPx = stageHeightPx,
+                maxVolume = maxVol,
+            )
+            assertTrue(idx >= maxReached, "Volume must be monotonically non-decreasing on upward swipe")
+            maxReached = idx
+        }
+        assertEquals(15, maxReached, "Upward swipe across 65% stage height MUST reach full 15/15 volume")
+
+        // Low-light brightness adjustment starts smoothly from system 8% instead of jumping to 55%
+        val slightUp = computeGestureBrightnessFraction(
+            startFraction = 0.08f,
+            deltaUpPx = 40f,
+            stageHeightPx = stageHeightPx,
+        )
+        assertTrue(slightUp in 0.10f..0.18f, "Expected gentle brightness rise from 0.08f, got $slightUp")
     }
 }

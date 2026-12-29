@@ -219,6 +219,11 @@ object EmbyOriginSafeHttp {
         fun clearRedirectCache() {
             redirectCache?.clear()
         }
+
+        fun close() {
+            redirectCache?.clear()
+            runCatching { client.connectionPool.evictAll() }
+        }
     }
 
     /**

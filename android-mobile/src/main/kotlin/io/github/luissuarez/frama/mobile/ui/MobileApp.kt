@@ -46,9 +46,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -216,12 +219,12 @@ fun FramaMobileApp(
                     uiState.toastActionLabel?.takeIf { it.isNotBlank() }?.let { actionLabel ->
                         Box(
                             modifier = Modifier
-                                .defaultMinSize(minWidth = 48.dp, minHeight = 40.dp)
+                                .defaultMinSize(minWidth = 48.dp, minHeight = MobileTokens.MinTouchTarget)
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(Color(0x26F5C542))
                                 .clickable { stateHolder.invokeToastAction() }
                                 .testTag("btn_toast_action")
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -251,6 +254,7 @@ private fun ParentalGateDialog(
         ParentalGateAction.OPEN_SETTINGS -> "家长验证 · 进入应用设置"
         ParentalGateAction.OPEN_ADD_SERVER -> "家长验证 · 添加服务器"
         ParentalGateAction.MANAGE_SERVERS -> "家长验证 · 管理服务器"
+        ParentalGateAction.DELETE_OFFLINE_RECORD -> "家长验证 · 删除离线缓存"
     }
     Box(
         modifier = Modifier
@@ -406,7 +410,7 @@ private fun MobileRouteContent(
             onPlay = { itemId, sourceId -> stateHolder.playItem(itemId, sourceId) },
             onToggleFavorite = stateHolder::toggleDetailFavorite,
             onTogglePlayed = stateHolder::toggleDetailPlayed,
-            onDownloadItem = stateHolder::startOfflineDownloadForDetail,
+            onDownloadItem = { ep, sourceId -> stateHolder.startOfflineDownloadForDetail(ep, sourceId) },
             onOpenOfflineManager = { stateHolder.openSheet(MobileSheet.OFFLINE_MANAGER) },
             onSelectSeason = stateHolder::selectDetailSeason,
             onRetryDetail = { stateHolder.loadDetail(route.itemId) },
@@ -461,7 +465,11 @@ private fun PhoneBottomNavigationBar(
                         .defaultMinSize(minHeight = 52.dp)
                         .clickable { onSelectTab(tab) }
                         .testTag("nav_tab_${tab.name.lowercase()}")
-                        .semantics { contentDescription = tab.label },
+                        .semantics {
+                            contentDescription = tab.label
+                            role = Role.Tab
+                            this.selected = selected
+                        },
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
@@ -563,7 +571,11 @@ private fun TabletNavigationRail(
                         .clip(RoundedCornerShape(14.dp))
                         .clickable { onSelectTab(tab) }
                         .testTag("rail_tab_${tab.name.lowercase()}")
-                        .semantics { contentDescription = tab.label },
+                        .semantics {
+                            contentDescription = tab.label
+                            role = Role.Tab
+                            this.selected = selected
+                        },
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {

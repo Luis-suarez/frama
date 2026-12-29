@@ -50,7 +50,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -77,7 +80,7 @@ fun MobileDetailScreen(
     onPlay: (itemId: String, mediaSourceId: String?) -> Unit,
     onToggleFavorite: () -> Unit,
     onTogglePlayed: () -> Unit,
-    onDownloadItem: (EpisodeItem?) -> Unit,
+    onDownloadItem: (EpisodeItem?, String?) -> Unit,
     onOpenOfflineManager: () -> Unit,
     onSelectSeason: (seriesId: String, seasonId: String) -> Unit,
     onRetryDetail: () -> Unit,
@@ -242,7 +245,7 @@ fun MobileDetailScreen(
                             if (itemOfflineRec?.status == OfflineDownloadStatus.COMPLETED) {
                                 onOpenOfflineManager()
                             } else {
-                                onDownloadItem(primaryEpisode)
+                                onDownloadItem(primaryEpisode, if (primaryEpisode == null) selectedSourceId else null)
                             }
                         },
                     )
@@ -333,11 +336,11 @@ fun MobileDetailScreen(
                                 onSelectSeason = onSelectSeason,
                                 onPlayEpisode = { ep -> onPlay(ep.id, null) },
                                 onDownloadEpisode = { ep ->
-                                    val epKey = offlineIsolationKey(profileId, serverId, detail.id, ep.id)
+                                    val epKey = offlineIsolationKey(profileId, serverId, seriesId, ep.id)
                                     if (offlineRecords[epKey]?.status == OfflineDownloadStatus.COMPLETED) {
                                         onOpenOfflineManager()
                                     } else {
-                                        onDownloadItem(ep)
+                                        onDownloadItem(ep, null)
                                     }
                                 },
                             )
@@ -432,7 +435,7 @@ fun MobileDetailScreen(
                                 if (itemOfflineRec?.status == OfflineDownloadStatus.COMPLETED) {
                                     onOpenOfflineManager()
                                 } else {
-                                    onDownloadItem(primaryEpisode)
+                                    onDownloadItem(primaryEpisode, if (primaryEpisode == null) selectedSourceId else null)
                                 }
                             },
                         )
@@ -467,11 +470,11 @@ fun MobileDetailScreen(
                                 onSelectSeason = onSelectSeason,
                                 onPlayEpisode = { ep -> onPlay(ep.id, null) },
                                 onDownloadEpisode = { ep ->
-                                    val epKey = offlineIsolationKey(profileId, serverId, detail.id, ep.id)
+                                    val epKey = offlineIsolationKey(profileId, serverId, seriesId, ep.id)
                                     if (offlineRecords[epKey]?.status == OfflineDownloadStatus.COMPLETED) {
                                         onOpenOfflineManager()
                                     } else {
-                                        onDownloadItem(ep)
+                                        onDownloadItem(ep, null)
                                     }
                                 },
                             )
@@ -791,7 +794,11 @@ private fun DetailSeasonsSection(
                     Box(
                         modifier = Modifier
                             .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
-                            .clickable { onSelectSeason(seriesId, s.id) },
+                            .clickable { onSelectSeason(seriesId, s.id) }
+                            .semantics {
+                                role = Role.Tab
+                                this.selected = selected
+                            },
                         contentAlignment = Alignment.Center,
                     ) {
                         Box(
@@ -1083,13 +1090,14 @@ private fun DetailTechSpecBand(detail: ItemDetail, source: MediaSourceSummary) {
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text("媒体规格", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextSecondary)
-        TechSpecLine("封装格式", source.container?.uppercase(Locale.ROOT)?.let { "$it · 原画直出" } ?: "原画直出")
+        source.container?.takeIf { it.isNotBlank() }?.let { c ->
+            TechSpecLine("封装格式", c.uppercase(Locale.ROOT))
+        }
         source.videoBadge?.takeIf { it.isNotBlank() }?.let { TechSpecLine("视频规格", it) }
         source.bitrate?.takeIf { it > 0L }?.let {
             TechSpecLine("平均码率", String.format(Locale.US, "%.1f Mbps", it / 1_000_000.0))
         }
         source.sizeBytes?.takeIf { it > 0L }?.let { TechSpecLine("文件体积", formatByteSize(it)) }
-        TechSpecLine("播放特性", "原画硬解 · 多轨音频 · 特效字幕")
         if (detail.mediaSources.size > 1) {
             TechSpecLine("可选版本", "共 ${detail.mediaSources.size} 个版本源")
         }

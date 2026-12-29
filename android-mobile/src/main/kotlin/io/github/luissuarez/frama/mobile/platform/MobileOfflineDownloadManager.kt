@@ -4,6 +4,7 @@ import android.content.Context
 import io.github.luissuarez.frama.domain.EmbyRepository
 import io.github.luissuarez.frama.domain.OfflineDownloadRecord
 import io.github.luissuarez.frama.domain.OfflineDownloadStatus
+import io.github.luissuarez.frama.domain.OfflineSubtitleEntry
 import io.github.luissuarez.frama.domain.offlineIsolationKey
 import io.github.luissuarez.frama.domain.redactSensitiveText
 import io.github.luissuarez.frama.platform.EmbyOriginSafeHttp
@@ -87,6 +88,77 @@ class MobileOfflineDownloadManager(
         return rec
     }
 
+    /**
+     * Locate a completed, verified local cache matching a playback request (either a standalone
+     * movie `itemId` or a specific episode `episodeId == targetItemId`) within the active profile
+     * and server so tapping Play from Detail or Episode lists plays locally with zero data usage.
+     */
+    fun findCompletedRecordForPlayback(
+        profileId: String,
+        serverId: String,
+        targetItemId: String,
+        requestedMediaSourceId: String? = null,
+    ): OfflineDownloadRecord? {
+        val cleanSource = requestedMediaSourceId?.trim()?.takeIf { it.isNotEmpty() }
+        return _records.value.values.firstOrNull { rec ->
+            if (rec.profileId != profileId || rec.serverId != serverId) return@firstOrNull false
+            if (rec.status != OfflineDownloadStatus.COMPLETED) return@firstOrNull false
+            val matchesTarget = (rec.episodeId != null && rec.episodeId == targetItemId) ||
+                (rec.episodeId == null && rec.itemId == targetItemId)
+            if (!matchesTarget) return@firstOrNull false
+            if (cleanSource != null && rec.mediaSourceId.isNotBlank() && rec.mediaSourceId != cleanSource) {
+                return@firstOrNull false
+            }
+            val file = File(rec.localFilePath)
+            isWithinBaseDir(file) && file.isFile && file.length() > 0L
+        }
+    }
+
+    fun resumeWifiPausedDownloads(): Int {
+        if (prefsStore.settings.value.wifiOnlyDownload &&
+            MobileNetworkHelper.isOnMeteredCellular(appContext)
+        ) {
+            return 0
+        }
+        var resumed = 0
+        _records.value.values
+            .filter { it.status == OfflineDownloadStatus.PAUSED && it.pausedByWifiPolicy }
+            .forEach { rec ->
+                val blocked = startOrResumeDownload(
+                    profileId = rec.profileId,
+                    serverId = rec.serverId,
+                    itemId = rec.itemId,
+                    episodeId = rec.episodeId,
+                    mediaSourceId = rec.mediaSourceId.takeIf { it.isNotBlank() },
+                    title = rec.title,
+                    subtitle = rec.subtitle,
+                    posterUrl = rec.posterUrl,
+                    durationMs = rec.durationMs,
+                )
+                if (blocked == null) resumed += 1
+            }
+        return resumed
+    }
+
+    fun pauseAllActiveDownloads(reason: String = "已暂停（保留断点）") {
+        val activeKeys = _records.value.values
+            .filter { it.status == OfflineDownloadStatus.DOWNLOADING || it.status == OfflineDownloadStatus.QUEUED }
+            .map { it.key }
+        activeKeys.forEach { key ->
+            val cur = _records.value[key] ?: return@forEach
+            upsertRecord(
+                cur.copy(
+                    status = OfflineDownloadStatus.PAUSED,
+                    pausedByWifiPolicy = false,
+                    errorMessage = reason,
+                ),
+            )
+            activeCalls.remove(key)?.cancel()
+            activeJobs.remove(key)?.cancel()
+        }
+        notifyActiveDownloads()
+    }
+
     fun startOrResumeDownload(
         profileId: String,
         serverId: String,
@@ -123,6 +195,7 @@ class MobileOfflineDownloadManager(
         val initialRecord = existing?.copy(
             status = OfflineDownloadStatus.DOWNLOADING,
             downloadedBytes = existingPartBytes,
+            pausedByWifiPolicy = false,
             errorMessage = null,
         ) ?: OfflineDownloadRecord(
             key = key,
@@ -145,6 +218,7 @@ class MobileOfflineDownloadManager(
 
         val job = scope.launch(Dispatchers.IO) {
             var relayClientSessionId: String? = null
+            var httpHandle: EmbyOriginSafeHttp.MediaHttpClientHandle? = null
             try {
                 val targetItemId = episodeId?.takeIf { it.isNotBlank() } ?: itemId
                 val plan = repository.resolveOfflineDownload(
@@ -155,17 +229,17 @@ class MobileOfflineDownloadManager(
                 relayClientSessionId = plan.clientSessionId.takeIf { it.isNotBlank() }
                 val downloadUrl = selectEffectivePlaybackUrl(plan)
                 val boundAuth = if (planUsesLoopbackRelayOnly(plan)) null else plan.authContext
-                val httpHandle = EmbyOriginSafeHttp.createSessionMediaClientHandle(
+                val sessionHandle = EmbyOriginSafeHttp.createSessionMediaClientHandle(
                     boundAuth = boundAuth,
                     followSystemProxy = true,
-                )
+                ).also { httpHandle = it }
 
                 val resumeOffset = partFile.takeIf { it.isFile }?.length()?.coerceAtLeast(0L) ?: 0L
                 val reqBuilder = Request.Builder().url(downloadUrl)
                 if (resumeOffset > 0L) {
                     reqBuilder.header("Range", "bytes=$resumeOffset-")
                 }
-                val call = httpHandle.client.newCall(reqBuilder.build())
+                val call = sessionHandle.client.newCall(reqBuilder.build())
                 activeCalls[key] = call
 
                 call.execute().use { resp ->
@@ -174,9 +248,13 @@ class MobileOfflineDownloadManager(
                     }
                     val body = resp.body ?: error("媒体服务器返回空数据流")
                     val rangeStart = parseContentRangeStart(resp.header("Content-Range"))
-                    // Strictly verify HTTP 206 Content-Range starts at exact resumeOffset so a broken
-                    // reverse proxy returning an offset mismatch can never corrupt the cached video file.
-                    val appendMode = resp.code == 206 && resumeOffset > 0L && rangeStart == resumeOffset
+                    // Fail closed on HTTP 206 offset mismatch so we NEVER truncate and overwrite
+                    // the existing checkpoint with a headerless partial slice.
+                    val appendMode = resolveHttpResumeAppendMode(
+                        httpCode = resp.code,
+                        resumeOffset = resumeOffset,
+                        contentRangeStart = rangeStart,
+                    )
                     val baseOffset = if (appendMode) resumeOffset else 0L
                     val contentLength = body.contentLength().takeIf { it > 0L }
                     val totalBytes = contentLength?.let { baseOffset + it }
@@ -199,6 +277,7 @@ class MobileOfflineDownloadManager(
                                     durationMs = plan.durationMs ?: durationMs,
                                     downloadedBytes = baseOffset,
                                     totalBytes = totalBytes,
+                                    pausedByWifiPolicy = false,
                                     errorMessage = null,
                                 )
                             )
@@ -227,6 +306,7 @@ class MobileOfflineDownloadManager(
                                             downloadedBytes = written,
                                             totalBytes = totalBytes,
                                             status = OfflineDownloadStatus.PAUSED,
+                                            pausedByWifiPolicy = true,
                                             errorMessage = "已切至移动网络，等待 Wi-Fi 自动续传",
                                         ),
                                     )
@@ -265,8 +345,8 @@ class MobileOfflineDownloadManager(
                     if (_records.value[key]?.status != OfflineDownloadStatus.DOWNLOADING) {
                         return@launch
                     }
-                    if (written <= 0L) {
-                        error("缓存文件为空")
+                    if (!isDownloadComplete(written, totalBytes)) {
+                        error("离线缓存传输未完成（已接收 $written / ${totalBytes ?: 0L} 字节），请重试续传")
                     }
                     if (finalFile.exists()) finalFile.delete()
                     if (!partFile.renameTo(finalFile)) {
@@ -274,10 +354,10 @@ class MobileOfflineDownloadManager(
                         partFile.delete()
                     }
 
-                    // Best-effort download of external subtitles alongside cached media.
-                    val savedSubs = downloadExternalSubtitles(
+                    // Best-effort download of external subtitles preserving original language & title metadata.
+                    val savedSubEntries = downloadExternalSubtitles(
                         plan = plan,
-                        httpHandle = httpHandle,
+                        httpHandle = sessionHandle,
                         fileSlug = fileSlug,
                     )
 
@@ -285,11 +365,13 @@ class MobileOfflineDownloadManager(
                         (_records.value[key] ?: initialRecord).copy(
                             mediaSourceId = plan.mediaSourceId,
                             localFilePath = finalFile.absolutePath,
-                            localSubtitlePaths = savedSubs,
+                            localSubtitlePaths = savedSubEntries.map { it.localFilePath },
+                            localSubtitleEntries = savedSubEntries,
                             downloadedBytes = written,
                             totalBytes = totalBytes ?: written,
                             durationMs = plan.durationMs ?: durationMs,
                             status = OfflineDownloadStatus.COMPLETED,
+                            pausedByWifiPolicy = false,
                             errorMessage = null,
                             completedAtMs = System.currentTimeMillis(),
                         ),
@@ -304,6 +386,7 @@ class MobileOfflineDownloadManager(
                         cur.copy(
                             downloadedBytes = partFile.takeIf { it.isFile }?.length() ?: cur.downloadedBytes,
                             status = OfflineDownloadStatus.FAILED,
+                            pausedByWifiPolicy = false,
                             errorMessage = redactSensitiveText(err.message ?: "离线缓存失败"),
                         ),
                     )
@@ -311,6 +394,7 @@ class MobileOfflineDownloadManager(
             } finally {
                 activeCalls.remove(key)
                 activeJobs.remove(key)
+                httpHandle?.close()
                 notifyActiveDownloads()
                 relayClientSessionId?.let { cid ->
                     try {
@@ -331,7 +415,13 @@ class MobileOfflineDownloadManager(
         if (current.status != OfflineDownloadStatus.DOWNLOADING && current.status != OfflineDownloadStatus.QUEUED) {
             return
         }
-        upsertRecord(current.copy(status = OfflineDownloadStatus.PAUSED, errorMessage = "已暂停（保留断点）"))
+        upsertRecord(
+            current.copy(
+                status = OfflineDownloadStatus.PAUSED,
+                pausedByWifiPolicy = false,
+                errorMessage = "已暂停（保留断点）",
+            ),
+        )
         activeCalls.remove(key)?.cancel()
         activeJobs.remove(key)?.cancel()
         notifyActiveDownloads()
@@ -366,10 +456,12 @@ class MobileOfflineDownloadManager(
     fun buildOfflinePlaybackPlan(record: OfflineDownloadRecord): PlaybackPlan? {
         val mediaFile = File(record.localFilePath)
         if (!isWithinBaseDir(mediaFile) || !mediaFile.isFile || mediaFile.length() <= 0L) return null
+        val subMetaByPath = record.localSubtitleEntries.associateBy { it.localFilePath }
         val externalSubs = record.localSubtitlePaths.mapIndexedNotNull { idx, path ->
             val subFile = File(path)
             if (!isWithinBaseDir(subFile) || !subFile.isFile) return@mapIndexedNotNull null
-            val ext = subFile.extension.lowercase(Locale.ROOT)
+            val meta = subMetaByPath[path]
+            val ext = (meta?.format ?: subFile.extension).lowercase(Locale.ROOT)
             val mime = when (ext) {
                 "ass", "ssa" -> "text/x-ssa"
                 "vtt" -> "text/vtt"
@@ -377,8 +469,8 @@ class MobileOfflineDownloadManager(
             }
             ExternalSubtitle(
                 id = "offline-sub-$idx",
-                label = "离线字幕 ${idx + 1} (${ext.uppercase(Locale.ROOT)})",
-                language = "und",
+                label = meta?.label?.takeIf { it.isNotBlank() } ?: "离线字幕 ${idx + 1} (${ext.uppercase(Locale.ROOT)})",
+                language = meta?.language?.takeIf { it.isNotBlank() } ?: "und",
                 format = ext.uppercase(Locale.ROOT),
                 mimeType = mime,
                 url = subFile.toURI().toString(),
@@ -408,8 +500,8 @@ class MobileOfflineDownloadManager(
         plan: PlaybackPlan,
         httpHandle: EmbyOriginSafeHttp.MediaHttpClientHandle,
         fileSlug: String,
-    ): List<String> {
-        val out = mutableListOf<String>()
+    ): List<OfflineSubtitleEntry> {
+        val out = mutableListOf<OfflineSubtitleEntry>()
         plan.externalSubtitles.take(4).forEachIndexed { idx, sub ->
             if (baseDir.usableSpace < MIN_FREE_STORAGE_BYTES + MAX_EXTERNAL_SUBTITLE_BYTES) return@forEachIndexed
             val url = selectEffectiveSubtitleUrl(sub)
@@ -447,7 +539,13 @@ class MobileOfflineDownloadManager(
                 false
             }
             if (succeeded && dest.isFile && dest.length() > 0L) {
-                out += dest.absolutePath
+                out += OfflineSubtitleEntry(
+                    localFilePath = dest.absolutePath,
+                    label = sub.label.takeIf { it.isNotBlank() } ?: "离线字幕 ${idx + 1}",
+                    language = sub.language?.takeIf { it.isNotBlank() }
+                        ?: LocalSubtitleStore.inferSubtitleLanguage(sub.label),
+                    format = ext.uppercase(Locale.ROOT),
+                )
             } else {
                 runCatching { dest.delete() }
             }
@@ -478,11 +576,27 @@ class MobileOfflineDownloadManager(
                         rec.posterUrl?.let { put("posterUrl", it) }
                         put("localFilePath", rec.localFilePath)
                         put("localSubtitlePaths", JSONArray(rec.localSubtitlePaths))
+                        put(
+                            "localSubtitleEntries",
+                            JSONArray().apply {
+                                rec.localSubtitleEntries.forEach { entry ->
+                                    put(
+                                        JSONObject().apply {
+                                            put("localFilePath", entry.localFilePath)
+                                            put("label", entry.label)
+                                            put("language", entry.language)
+                                            put("format", entry.format)
+                                        },
+                                    )
+                                }
+                            },
+                        )
                         put("downloadedBytes", rec.downloadedBytes)
                         rec.totalBytes?.let { put("totalBytes", it) }
                         rec.durationMs?.let { put("durationMs", it) }
                         put("lastPositionMs", rec.lastPositionMs)
                         put("status", rec.status.name)
+                        put("pausedByWifiPolicy", rec.pausedByWifiPolicy)
                         rec.errorMessage?.let { put("errorMessage", it) }
                         put("createdAtMs", rec.createdAtMs)
                         rec.completedAtMs?.let { put("completedAtMs", it) }
@@ -529,6 +643,24 @@ class MobileOfflineDownloadManager(
                             }
                         }
                     }
+                    val entriesArr = obj.optJSONArray("localSubtitleEntries")
+                    val subEntries = buildList {
+                        if (entriesArr != null) {
+                            for (eIdx in 0 until entriesArr.length()) {
+                                val eObj = entriesArr.optJSONObject(eIdx) ?: continue
+                                val p = eObj.optString("localFilePath")
+                                if (p.isBlank() || !isWithinBaseDir(File(p))) continue
+                                add(
+                                    OfflineSubtitleEntry(
+                                        localFilePath = p,
+                                        label = eObj.optString("label", "离线字幕"),
+                                        language = eObj.optString("language", "und"),
+                                        format = eObj.optString("format", "SRT"),
+                                    ),
+                                )
+                            }
+                        }
+                    }
                     put(
                         key,
                         OfflineDownloadRecord(
@@ -543,11 +675,13 @@ class MobileOfflineDownloadManager(
                             posterUrl = obj.optString("posterUrl").takeIf { it.isNotBlank() },
                             localFilePath = localPath,
                             localSubtitlePaths = subPaths,
+                            localSubtitleEntries = subEntries,
                             downloadedBytes = obj.optLong("downloadedBytes", 0L),
                             totalBytes = if (obj.has("totalBytes")) obj.optLong("totalBytes") else null,
                             durationMs = if (obj.has("durationMs")) obj.optLong("durationMs") else null,
                             lastPositionMs = obj.optLong("lastPositionMs", 0L).coerceAtLeast(0L),
                             status = restoredStatus,
+                            pausedByWifiPolicy = obj.optBoolean("pausedByWifiPolicy", false),
                             errorMessage = obj.optString("errorMessage").takeIf { it.isNotBlank() },
                             createdAtMs = obj.optLong("createdAtMs", 0L),
                             completedAtMs = if (obj.has("completedAtMs")) obj.optLong("completedAtMs") else null,
@@ -582,6 +716,43 @@ class MobileOfflineDownloadManager(
             val dash = rangePart.indexOf('-')
             if (dash <= 0) return null
             return rangePart.substring(0, dash).trim().toLongOrNull()?.takeIf { it >= 0L }
+        }
+
+        /**
+         * Pure verifier for HTTP Range resume responses:
+         * - HTTP 206 with `resumeOffset > 0`: ONLY append if `contentRangeStart == resumeOffset`,
+         *   or restart from offset 0 if `contentRangeStart == 0L`. Any other missing/mismatched
+         *   offset throws so the existing `.part` checkpoint is preserved intact.
+         * - HTTP 200: full restart from byte 0 (`appendMode = false`).
+         */
+        internal fun resolveHttpResumeAppendMode(
+            httpCode: Int,
+            resumeOffset: Long,
+            contentRangeStart: Long?,
+        ): Boolean {
+            if (httpCode != 206) return false
+            if (resumeOffset <= 0L) {
+                if (contentRangeStart != null && contentRangeStart != 0L) {
+                    error("服务器返回了非零分片偏移（$contentRangeStart），已中止缓存防文件损坏")
+                }
+                return false
+            }
+            return when (contentRangeStart) {
+                resumeOffset -> true
+                0L -> false
+                else -> error("服务器返回的断点偏移（${contentRangeStart ?: "缺失"}）与本地进度不一致，已保留断点")
+            }
+        }
+
+        /**
+         * Reject truncated/premature EOF streams before promoting a `.part` file to COMPLETED.
+         */
+        internal fun isDownloadComplete(writtenBytes: Long, expectedTotalBytes: Long?): Boolean {
+            if (writtenBytes <= 0L) return false
+            if (expectedTotalBytes != null && expectedTotalBytes > 0L) {
+                return writtenBytes == expectedTotalBytes
+            }
+            return true
         }
     }
 }

@@ -62,6 +62,14 @@ class FramaOfflineDownloadService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15 (targetSdk 35) enforces a 6-hour rolling window on dataSync foreground services.
+        // Pause active downloads cleanly to preserve resume checkpoints before tearing down.
+        onTimeoutPauseHandler?.invoke()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf(startId)
+    }
+
     override fun onDestroy() {
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         super.onDestroy()
@@ -114,6 +122,9 @@ class FramaOfflineDownloadService : Service() {
         private const val NOTIFICATION_ID = 2042
         private const val EXTRA_ACTIVE_COUNT = "active_count"
         private const val EXTRA_SUMMARY_TITLE = "summary_title"
+
+        @Volatile
+        var onTimeoutPauseHandler: (() -> Unit)? = null
 
         fun syncState(context: Context, activeCount: Int, summaryTitle: String) {
             val appCtx = context.applicationContext

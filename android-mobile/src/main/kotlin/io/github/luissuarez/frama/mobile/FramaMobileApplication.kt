@@ -84,6 +84,9 @@ class FramaMobileApplication : Application() {
                     )
                 },
             )
+            FramaOfflineDownloadService.onTimeoutPauseHandler = {
+                offline.pauseAllActiveDownloads("已达系统后台缓存时限，已暂停并保留断点")
+            }
             repositoryInstance = repo
             offlineManagerInstance = offline
             repo to offline

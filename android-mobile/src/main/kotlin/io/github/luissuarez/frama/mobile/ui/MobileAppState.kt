@@ -34,12 +34,14 @@ import io.github.luissuarez.frama.domain.redactSensitiveText
 import io.github.luissuarez.frama.mobile.platform.LocalSubtitleStore
 import io.github.luissuarez.frama.mobile.platform.MobileNetworkHelper
 import io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager
+import io.github.luissuarez.frama.mobile.platform.MobilePlaybackServiceBridge
 import io.github.luissuarez.frama.mobile.platform.MobilePreferencesStore
 import io.github.luissuarez.frama.mobile.platform.MobileUserSettings
 import io.github.luissuarez.frama.platform.AppUpdater
 import io.github.luissuarez.frama.player.PlaybackPlan
 import io.github.luissuarez.frama.player.PlaybackSessionController
 import io.github.luissuarez.frama.player.PlayerEngine
+import io.github.luissuarez.frama.domain.RememberedTrackSelection
 import io.github.luissuarez.frama.player.TransportState
 import io.github.luissuarez.frama.state.ProfileSessionCoordinator
 import kotlinx.coroutines.CancellationException
@@ -97,12 +99,14 @@ enum class ParentalGateAction {
     OPEN_SETTINGS,
     OPEN_ADD_SERVER,
     MANAGE_SERVERS,
+    DELETE_OFFLINE_RECORD,
 }
 
 data class ParentalGateState(
     val leftOperand: Int,
     val rightOperand: Int,
     val action: ParentalGateAction,
+    val targetId: String? = null,
     val errorMessage: String? = null,
 ) {
     val expectedAnswer: Int get() = leftOperand * rightOperand
@@ -170,6 +174,7 @@ data class MobileUiState(
     // Player session UI state
     val playerLoading: Boolean = false,
     val playerError: String? = null,
+    val playerErrorCanBypassCellularCap: Boolean = false,
     val activePlan: PlaybackPlan? = null,
     val playingOfflineRecord: OfflineDownloadRecord? = null,
     val episodeContext: EpisodePlaybackContext = EpisodePlaybackContext(),
@@ -253,6 +258,16 @@ class MobileAppStateHolder(
     private var homeNeedsSilentRefresh: Boolean = false
     private var parentalChallengeCounter: Int = 0
 
+    private data class EpisodePlayedSnapshot(
+        val episodeId: String,
+        val played: Boolean,
+        val resumePositionMs: Long,
+        val playedPercentage: Double?,
+    )
+
+    private var lastSeriesPlayedSnapshots: Map<String, List<EpisodePlayedSnapshot>> = emptyMap()
+    private var lastHandledEndedSessionId: String? = null
+
     private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> = try {
         Result.success(block())
     } catch (ce: CancellationException) {
@@ -261,8 +276,8 @@ class MobileAppStateHolder(
         Result.failure(t)
     }
 
-    private fun resolveCellularMaxBitrateBps(): Long? =
-        if (MobileNetworkHelper.isOnMeteredCellular(appContext)) {
+    private fun resolveCellularMaxBitrateBps(bypassCellularCap: Boolean = false): Long? =
+        if (!bypassCellularCap && MobileNetworkHelper.isOnMeteredCellular(appContext)) {
             _uiState.value.mobileSettings.cellularQuality.maxBitrateBps
         } else {
             null
@@ -286,6 +301,21 @@ class MobileAppStateHolder(
                 }
             }
         }
+        // Observe playback ENDED on appScope (completely decoupled from Compose WindowRecomposer)
+        // so background audio-only listening auto-advances episodes / honors sleep timer even while locked.
+        scope.launch {
+            playerEngine.state.collect { st ->
+                val activePlan = _uiState.value.activePlan
+                if (st.transport == TransportState.ENDED &&
+                    _uiState.value.route is MobileRoute.Player &&
+                    activePlan != null &&
+                    lastHandledEndedSessionId != activePlan.playSessionId
+                ) {
+                    lastHandledEndedSessionId = activePlan.playSessionId
+                    handlePlaybackEnded()
+                }
+            }
+        }
     }
 
     fun bootstrap() {
@@ -301,7 +331,10 @@ class MobileAppStateHolder(
                 if (kidsActive) {
                     prefsStore.setKidsProfileId(activeProfile.id)
                 }
-                repository.setKidsReadonlyBorrowMode(kidsActive)
+                // Mobile Kids Space uses an isolated UserProfile + Parental Arithmetic Gate rather
+                // than TV's read-only borrow lock, so parents can configure dedicated Kids servers
+                // and Kids watch history/favorites persist cleanly inside the isolated Kids profile.
+                repository.setKidsReadonlyBorrowMode(false)
                 val servers = repository.listServers()
                 val activeServer = servers.firstOrNull { it.isActive } ?: servers.firstOrNull()
                 val caps = activeServer?.let { repository.getBackendCapabilities(it.serverKind) }
@@ -393,6 +426,10 @@ class MobileAppStateHolder(
     }
 
     fun onNetworkRestored() {
+        val resumed = offlineManager.resumeWifiPausedDownloads()
+        if (resumed > 0) {
+            showToast("已恢复 Wi-Fi，自动续传 $resumed 项离线缓存")
+        }
         val st = _uiState.value
         if (st.activeServer == null) return
         when (val r = st.route) {
@@ -406,9 +443,9 @@ class MobileAppStateHolder(
         }
     }
 
-    fun requestProtectedAction(action: ParentalGateAction) {
+    fun requestProtectedAction(action: ParentalGateAction, targetId: String? = null) {
         if (!_uiState.value.kidsModeActive) {
-            executeProtectedAction(action)
+            executeProtectedAction(action, targetId)
             return
         }
         parentalChallengeCounter += 1
@@ -417,8 +454,21 @@ class MobileAppStateHolder(
         _uiState.update {
             it.copy(
                 activeSheet = null,
-                parentalGate = ParentalGateState(leftOperand = a, rightOperand = b, action = action),
+                parentalGate = ParentalGateState(
+                    leftOperand = a,
+                    rightOperand = b,
+                    action = action,
+                    targetId = targetId,
+                ),
             )
+        }
+    }
+
+    fun requestDeleteOfflineRecord(recordKey: String) {
+        if (_uiState.value.kidsModeActive) {
+            requestProtectedAction(ParentalGateAction.DELETE_OFFLINE_RECORD, targetId = recordKey)
+        } else {
+            offlineManager.cancelAndDelete(recordKey)
         }
     }
 
@@ -430,7 +480,7 @@ class MobileAppStateHolder(
             return false
         }
         _uiState.update { it.copy(parentalGate = null) }
-        executeProtectedAction(gate.action)
+        executeProtectedAction(gate.action, gate.targetId)
         return true
     }
 
@@ -438,12 +488,18 @@ class MobileAppStateHolder(
         _uiState.update { it.copy(parentalGate = null) }
     }
 
-    private fun executeProtectedAction(action: ParentalGateAction) {
+    private fun executeProtectedAction(action: ParentalGateAction, targetId: String? = null) {
         when (action) {
             ParentalGateAction.EXIT_KIDS_MODE -> switchKidsMode(false)
             ParentalGateAction.OPEN_SETTINGS -> selectTabInternal(MobileTopTab.SETTINGS)
             ParentalGateAction.OPEN_ADD_SERVER -> openSheetInternal(MobileSheet.ADD_SERVER)
             ParentalGateAction.MANAGE_SERVERS -> openSheetInternal(MobileSheet.SERVER_SWITCHER)
+            ParentalGateAction.DELETE_OFFLINE_RECORD -> {
+                if (!targetId.isNullOrBlank()) {
+                    offlineManager.cancelAndDelete(targetId)
+                    showToast("已删除离线缓存")
+                }
+            }
         }
     }
 
@@ -866,6 +922,8 @@ class MobileAppStateHolder(
 
     fun toggleDetailFavorite() {
         val det = _uiState.value.detail ?: return
+        val startProfileGen = profileGen.get()
+        val startDetailGen = detailGen.get()
         val targetId = if (det.itemType.equals("Episode", ignoreCase = true) && !det.seriesId.isNullOrBlank()) {
             det.seriesId!!
         } else {
@@ -907,24 +965,33 @@ class MobileAppStateHolder(
             runCatchingCancellable {
                 repository.setItemFavorite(targetId, next)
             }.onSuccess {
+                if (profileGen.get() != startProfileGen) return@launch
                 homeNeedsSilentRefresh = true
                 showToast(if (next) "已加入收藏" else "已取消收藏")
             }.onFailure { err ->
-                _uiState.update { it.copy(detail = det) }
-                showToast(err.message ?: "收藏操作失败", isError = true)
+                if (profileGen.get() == startProfileGen && detailGen.get() == startDetailGen) {
+                    _uiState.update { it.copy(detail = det) }
+                    showToast(err.message ?: "收藏操作失败", isError = true)
+                }
             }
         }
     }
 
     /**
-     * Toggle played status while preserving original playback progress so undoing "Mark Watched"
-     * cleanly restores the user's exact previous timestamp.
+     * Toggle played status while preserving original playback progress (and per-episode snapshots
+     * for Series) so undoing "Mark Watched" cleanly restores exact prior timestamps and watched flags.
      */
     fun toggleDetailPlayed() {
         val det = _uiState.value.detail ?: return
         val serverId = _uiState.value.activeServer?.id ?: return
         val profileId = _uiState.value.activeProfile.id
+        val startProfileGen = profileGen.get()
+        val startDetailGen = detailGen.get()
         val nextPlayed = !det.isPlayed
+        val isSeries = det.itemType.equals("Series", ignoreCase = true)
+        val snapshotKey = "$profileId::$serverId::${det.id}"
+        val priorEpisodes = _uiState.value.detailEpisodes
+        var seriesSnapshotsToRestore: List<EpisodePlayedSnapshot>? = null
 
         if (nextPlayed) {
             prefsStore.saveWatchedRestoreSnapshot(
@@ -936,6 +1003,18 @@ class MobileAppStateHolder(
                     previousPlayedPercentage = det.playedPercentage,
                 ),
             )
+            if (isSeries && priorEpisodes.isNotEmpty()) {
+                lastSeriesPlayedSnapshots = lastSeriesPlayedSnapshots + (
+                    snapshotKey to priorEpisodes.map { ep ->
+                        EpisodePlayedSnapshot(
+                            episodeId = ep.id,
+                            played = (ep.playedPercentage ?: 0.0) >= 95.0,
+                            resumePositionMs = ep.resumePositionMs,
+                            playedPercentage = ep.playedPercentage,
+                        )
+                    }
+                )
+            }
             _uiState.update {
                 it.copy(
                     detail = det.copy(
@@ -947,6 +1026,8 @@ class MobileAppStateHolder(
             }
         } else {
             val restored = prefsStore.takeWatchedRestoreSnapshot(profileId, serverId, det.id)
+            seriesSnapshotsToRestore = lastSeriesPlayedSnapshots[snapshotKey]
+            lastSeriesPlayedSnapshots = lastSeriesPlayedSnapshots - snapshotKey
             _uiState.update {
                 it.copy(
                     detail = det.copy(
@@ -962,41 +1043,75 @@ class MobileAppStateHolder(
             runCatchingCancellable {
                 repository.setItemPlayed(det.id, nextPlayed)
                 if (!nextPlayed) {
-                    val restoredPos = _uiState.value.detail?.resumePositionMs ?: 0L
-                    if (restoredPos > 0L) {
-                        val srcId = det.preferredMediaSourceId ?: det.mediaSources.firstOrNull()?.id ?: det.id
-                        repository.recordOfflineCachedPlaybackProgress(
-                            serverId = serverId,
-                            itemId = det.id,
-                            mediaSourceId = srcId,
-                            positionMs = restoredPos,
-                            durationMs = det.durationMs,
-                            isStopped = true,
-                            clientSeq = repository.allocateClientPlaybackSeq(),
-                        )
+                    var queuedProgressRestore = false
+                    if (isSeries && !seriesSnapshotsToRestore.isNullOrEmpty()) {
+                        seriesSnapshotsToRestore.forEach { snap ->
+                            if (snap.played) {
+                                runCatchingCancellable { repository.setItemPlayed(snap.episodeId, true) }
+                            } else if (snap.resumePositionMs > 0L) {
+                                repository.recordOfflineCachedPlaybackProgress(
+                                    serverId = serverId,
+                                    itemId = snap.episodeId,
+                                    mediaSourceId = snap.episodeId,
+                                    positionMs = snap.resumePositionMs,
+                                    durationMs = priorEpisodes.firstOrNull { it.id == snap.episodeId }?.durationMs,
+                                    isStopped = true,
+                                    clientSeq = repository.allocateClientPlaybackSeq(),
+                                )
+                                queuedProgressRestore = true
+                            }
+                        }
+                    } else {
+                        val restoredPos = _uiState.value.detail?.resumePositionMs ?: 0L
+                        if (restoredPos > 0L) {
+                            val srcId = det.preferredMediaSourceId ?: det.mediaSources.firstOrNull()?.id ?: det.id
+                            repository.recordOfflineCachedPlaybackProgress(
+                                serverId = serverId,
+                                itemId = det.id,
+                                mediaSourceId = srcId,
+                                positionMs = restoredPos,
+                                durationMs = det.durationMs,
+                                isStopped = true,
+                                clientSeq = repository.allocateClientPlaybackSeq(),
+                            )
+                            queuedProgressRestore = true
+                        }
+                    }
+                    if (queuedProgressRestore && MobileNetworkHelper.isNetworkConnected(appContext)) {
+                        runCatchingCancellable { repository.flushOfflinePlaybackEvents() }
                     }
                 }
             }.onSuccess {
+                if (profileGen.get() != startProfileGen) return@launch
                 val restoredPos = _uiState.value.detail?.resumePositionMs ?: 0L
-                val msg = if (nextPlayed) {
-                    "已标记为观看完成"
-                } else if (restoredPos > 0L) {
-                    "已撤销已看，恢复进度至 ${formatMobileTimeMs(restoredPos)}"
-                } else {
-                    "已取消已看标记"
+                val restoredEpResume = seriesSnapshotsToRestore?.firstOrNull { it.resumePositionMs > 0L }?.resumePositionMs ?: 0L
+                val msg = when {
+                    nextPlayed -> "已标记为观看完成"
+                    restoredPos > 0L -> "已撤销已看，恢复进度至 ${formatMobileTimeMs(restoredPos)}"
+                    restoredEpResume > 0L -> "已撤销已看，恢复分集进度至 ${formatMobileTimeMs(restoredEpResume)}"
+                    else -> "已取消已看标记"
                 }
-                // Update in-memory home cards & series episodes immediately without firing a reload storm.
+                val snapById = seriesSnapshotsToRestore?.associateBy { it.episodeId }.orEmpty()
                 _uiState.update { st ->
                     val updatedPct = if (nextPlayed) 100.0 else (st.detail?.playedPercentage ?: 0.0)
                     val updatedResume = if (nextPlayed) 0L else restoredPos
                     fun patchCard(c: MediaCard): MediaCard =
                         if (c.id == det.id) c.copy(playedPercentage = updatedPct, resumePositionMs = updatedResume) else c
-                    val patchedEpisodes = if (det.itemType.equals("Series", ignoreCase = true)) {
+                    val patchedEpisodes = if (isSeries) {
                         st.detailEpisodes.map { ep ->
-                            ep.copy(
-                                playedPercentage = if (nextPlayed) 100.0 else 0.0,
-                                resumePositionMs = if (nextPlayed) 0L else ep.resumePositionMs,
-                            )
+                            if (nextPlayed) {
+                                ep.copy(playedPercentage = 100.0, resumePositionMs = 0L)
+                            } else {
+                                val snap = snapById[ep.id]
+                                if (snap != null) {
+                                    ep.copy(
+                                        playedPercentage = snap.playedPercentage,
+                                        resumePositionMs = snap.resumePositionMs,
+                                    )
+                                } else {
+                                    ep.copy(playedPercentage = 0.0)
+                                }
+                            }
                         }
                     } else {
                         st.detailEpisodes
@@ -1026,23 +1141,28 @@ class MobileAppStateHolder(
                     showToast(msg)
                 }
             }.onFailure { err ->
-                _uiState.update { it.copy(detail = det) }
-                showToast(err.message ?: "更新观看状态失败", isError = true)
+                if (profileGen.get() == startProfileGen && detailGen.get() == startDetailGen) {
+                    _uiState.update { it.copy(detail = det, detailEpisodes = priorEpisodes) }
+                    showToast(err.message ?: "更新观看状态失败", isError = true)
+                }
             }
         }
     }
 
-    fun startOfflineDownloadForDetail(episode: EpisodeItem? = null) {
+    fun startOfflineDownloadForDetail(
+        episode: EpisodeItem? = null,
+        selectedMediaSourceId: String? = null,
+    ) {
         val det = _uiState.value.detail ?: return
         val server = _uiState.value.activeServer ?: return
         val profile = _uiState.value.activeProfile
-        // Normalize single-Episode detail pages so their 4/5-tuple isolation key ALWAYS matches
-        // downloads & local subtitles created from the parent Series detail page.
-        val isEpisodeDetail = episode == null &&
-            det.itemType.equals("Episode", ignoreCase = true) &&
-            !det.seriesId.isNullOrBlank()
-        val normalizedItemId = if (isEpisodeDetail) det.seriesId!! else det.id
-        val normalizedEpisodeId = if (isEpisodeDetail) det.id else episode?.id
+        onRequestNotificationPermission()
+        // Normalize ALL Episode-context downloads (whether downloading the Episode detail itself OR
+        // another episode from the season list below it) so the 4-tuple isolation key ALWAYS anchors
+        // on the parent Series id (`seriesId::episodeId`).
+        val isDetailAnEpisode = det.itemType.equals("Episode", ignoreCase = true) && !det.seriesId.isNullOrBlank()
+        val normalizedItemId = if (isDetailAnEpisode) det.seriesId!! else det.id
+        val normalizedEpisodeId = episode?.id ?: if (isDetailAnEpisode) det.id else null
         val normalizedTitle = det.title
         val normalizedSubtitle = when {
             episode != null -> {
@@ -1052,12 +1172,19 @@ class MobileAppStateHolder(
             }
             else -> null
         }
+        val effectiveMediaSourceId = if (episode == null) {
+            selectedMediaSourceId?.takeIf { it.isNotBlank() }
+                ?: det.preferredMediaSourceId
+                ?: det.mediaSources.firstOrNull()?.id
+        } else {
+            null
+        }
         val blockedMsg = offlineManager.startOrResumeDownload(
             profileId = profile.id,
             serverId = server.id,
             itemId = normalizedItemId,
             episodeId = normalizedEpisodeId,
-            mediaSourceId = det.preferredMediaSourceId ?: det.mediaSources.firstOrNull()?.id,
+            mediaSourceId = effectiveMediaSourceId,
             title = normalizedTitle,
             subtitle = normalizedSubtitle,
             posterUrl = episode?.posterUrl ?: det.posterUrl,
@@ -1076,7 +1203,26 @@ class MobileAppStateHolder(
         itemId: String,
         mediaSourceId: String? = null,
         startFromBeginning: Boolean = false,
+        bypassCellularCap: Boolean = false,
+        preferOfflineCache: Boolean = true,
     ) {
+        // When a verified completed offline cache exists for this exact item/episode (and user did
+        // not pick a different media source), automatically play locally with zero cellular/Wi-Fi usage.
+        val activeSrvId = _uiState.value.activeServer?.id
+        if (preferOfflineCache && !bypassCellularCap && !activeSrvId.isNullOrBlank()) {
+            val cached = offlineManager.findCompletedRecordForPlayback(
+                profileId = _uiState.value.activeProfile.id,
+                serverId = activeSrvId,
+                targetItemId = itemId,
+                requestedMediaSourceId = mediaSourceId,
+            )
+            if (cached != null) {
+                playOfflineRecord(cached, startFromBeginning = startFromBeginning)
+                showToast("已从本地离线缓存直读（免流量）")
+                return
+            }
+        }
+
         val current = _uiState.value.route
         val nextStack = if (current is MobileRoute.Player) {
             _uiState.value.backStack
@@ -1095,6 +1241,7 @@ class MobileAppStateHolder(
         }
         val gen = playbackGen.incrementAndGet()
         playerSeasonGen.incrementAndGet()
+        lastHandledEndedSessionId = null
         subtitleOpJob?.cancel()
         subtitleOpJob = null
         introUndoClearJob?.cancel()
@@ -1106,6 +1253,7 @@ class MobileAppStateHolder(
                 activeSheet = null,
                 playerLoading = true,
                 playerError = null,
+                playerErrorCanBypassCellularCap = false,
                 playingOfflineRecord = null,
                 remoteSubtitleCandidates = emptyList(),
                 remoteSubtitleSearching = false,
@@ -1115,7 +1263,7 @@ class MobileAppStateHolder(
 
         scope.launch {
             runCatchingCancellable {
-                val maxBitrate = resolveCellularMaxBitrateBps()
+                val maxBitrate = resolveCellularMaxBitrateBps(bypassCellularCap)
                 val resolvedPlan = sessionController.resolvePlaybackManaged(
                     itemId = itemId,
                     mediaSourceId = mediaSourceId,
@@ -1130,12 +1278,14 @@ class MobileAppStateHolder(
                     sessionController.revokeDiscardedPlan(plan)
                     return@launch
                 }
+                MobilePlaybackServiceBridge.setKeepAliveForAudioTransition(false)
                 val startPos = if (startFromBeginning) 0L else plan.resumePositionMs
                 val localSubs = queryLocalSubtitlesForPlan(plan)
                 _uiState.update {
                     it.copy(
                         playerLoading = false,
                         playerError = null,
+                        playerErrorCanBypassCellularCap = false,
                         activePlan = plan,
                         episodeContext = epCtx,
                         playerLocalSubtitles = localSubs,
@@ -1153,19 +1303,32 @@ class MobileAppStateHolder(
                 startPeriodicProgressReporter()
             }.onFailure { err ->
                 if (playbackGen.get() != gen) return@launch
+                MobilePlaybackServiceBridge.setKeepAliveForAudioTransition(false)
                 // Release any lingering prior decoder so nothing continues playing under the error dialog.
                 sessionController.finishSession(releaseEngine = true)
+                val canBypass = !bypassCellularCap && resolveCellularMaxBitrateBps(false) != null
                 _uiState.update {
                     it.copy(
                         playerLoading = false,
                         playerError = redactSensitiveText(err.message ?: "无法解析播放地址"),
+                        playerErrorCanBypassCellularCap = canBypass,
                     )
                 }
             }
         }
     }
 
-    fun playOfflineRecord(record: OfflineDownloadRecord) {
+    fun retryActivePlaybackOriginalQuality() {
+        val route = _uiState.value.route as? MobileRoute.Player ?: return
+        playItem(
+            itemId = route.itemId,
+            mediaSourceId = route.mediaSourceId,
+            bypassCellularCap = true,
+            preferOfflineCache = false,
+        )
+    }
+
+    fun playOfflineRecord(record: OfflineDownloadRecord, startFromBeginning: Boolean = false) {
         val latestRecord = offlineManager.findRecord(
             profileId = record.profileId,
             serverId = record.serverId,
@@ -1189,6 +1352,7 @@ class MobileAppStateHolder(
         }
         playbackGen.incrementAndGet()
         playerSeasonGen.incrementAndGet()
+        lastHandledEndedSessionId = null
         subtitleOpJob?.cancel()
         subtitleOpJob = null
         val enriched = attachIsolatedLocalSubtitles(plan)
@@ -1200,6 +1364,7 @@ class MobileAppStateHolder(
                 activeSheet = null,
                 playerLoading = false,
                 playerError = null,
+                playerErrorCanBypassCellularCap = false,
                 activePlan = enriched,
                 playingOfflineRecord = latestRecord,
                 episodeContext = EpisodePlaybackContext(),
@@ -1212,7 +1377,8 @@ class MobileAppStateHolder(
         playerEngine.setPreferChineseSubtitle(_uiState.value.mobileSettings.preferChineseSubtitle)
         playerEngine.setVideoAspectMode(_uiState.value.aspectMode)
         playerEngine.setVideoTrackDisabled(_uiState.value.audioOnlyMode)
-        playerEngine.load(enriched, startPositionMs = enriched.resumePositionMs, autoPlay = true)
+        val startPos = if (startFromBeginning) 0L else enriched.resumePositionMs
+        playerEngine.load(enriched, startPositionMs = startPos, autoPlay = true)
         startPeriodicProgressReporter()
     }
 
@@ -1280,7 +1446,13 @@ class MobileAppStateHolder(
             res.onSuccess { added ->
                 val resumeMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
                 val wasPlaying = playerEngine.state.value.playWhenReady
-                val updatedPlan = attachIsolatedLocalSubtitles(plan)
+                val updatedPlan = attachIsolatedLocalSubtitles(plan).copy(
+                    rememberedSelection = RememberedTrackSelection(
+                        subtitleMode = "track",
+                        subtitleLabel = added.label,
+                        subtitleExternalId = "local-${added.id}",
+                    ),
+                )
                 val localSubs = queryLocalSubtitlesForPlan(updatedPlan)
                 _uiState.update { it.copy(activePlan = updatedPlan, playerLocalSubtitles = localSubs) }
                 if (_uiState.value.playingOfflineRecord != null) {
@@ -1288,7 +1460,7 @@ class MobileAppStateHolder(
                 } else {
                     sessionController.startSession(updatedPlan, resumeMs, autoPlay = wasPlaying)
                 }
-                showToast("已导入并挂载本地字幕：${added.label}")
+                showToast("已导入并切换至本地字幕：${added.label}")
             }.onFailure { err ->
                 showToast(err.message ?: "导入字幕失败", isError = true)
             }
@@ -1342,7 +1514,25 @@ class MobileAppStateHolder(
                     mediaSourceId = plan.mediaSourceId,
                     maxBitrateBps = resolveCellularMaxBitrateBps(),
                 )
-                attachIsolatedLocalSubtitles(reloaded)
+                val enriched = attachIsolatedLocalSubtitles(reloaded)
+                val priorIds = plan.externalSubtitles.map { it.id }.toSet()
+                val newlyAdded = enriched.externalSubtitles.firstOrNull { it.id !in priorIds }
+                    ?: enriched.externalSubtitles.firstOrNull {
+                        it.label.contains(candidate.name, ignoreCase = true)
+                    }
+                    ?: enriched.externalSubtitles.lastOrNull()
+                if (newlyAdded != null) {
+                    enriched.copy(
+                        rememberedSelection = RememberedTrackSelection(
+                            subtitleMode = "track",
+                            subtitleLabel = newlyAdded.label,
+                            subtitleLanguage = newlyAdded.language,
+                            subtitleExternalId = newlyAdded.id,
+                        ),
+                    )
+                } else {
+                    enriched
+                }
             }.onSuccess { reloaded ->
                 if (reloaded == null) return@launch
                 if (playbackGen.get() != expectedGen ||
@@ -1354,7 +1544,7 @@ class MobileAppStateHolder(
                 }
                 _uiState.update { it.copy(activePlan = reloaded) }
                 sessionController.startSession(reloaded, resumeMs, autoPlay = wasPlaying)
-                showToast("已下载并挂载字幕：${candidate.name}")
+                showToast("已下载并切换至字幕：${candidate.name}")
             }.onFailure { err ->
                 if (playbackGen.get() == expectedGen) {
                     showToast(err.message ?: "下载字幕失败", isError = true)
@@ -1464,8 +1654,36 @@ class MobileAppStateHolder(
             showToast("本集已播完，按定时设置自动停止")
             return
         }
+        if (!st.corePrefs.autoPlayNextEpisode) return
+        val offlineRec = st.playingOfflineRecord
+        if (offlineRec != null) {
+            // Auto-advance to the next completed cached episode of the same series if present.
+            if (!offlineRec.episodeId.isNullOrBlank()) {
+                val siblings = offlineManager.recordsForProfile(st.activeProfile.id)
+                    .filter {
+                        it.serverId == offlineRec.serverId &&
+                            it.itemId == offlineRec.itemId &&
+                            it.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED &&
+                            !it.episodeId.isNullOrBlank()
+                    }
+                    .sortedBy { it.subtitle ?: it.episodeId.orEmpty() }
+                val idx = siblings.indexOfFirst { it.key == offlineRec.key }
+                val nextOffline = if (idx >= 0 && idx + 1 < siblings.size) siblings[idx + 1] else null
+                if (nextOffline != null) {
+                    if (st.audioOnlyMode) {
+                        MobilePlaybackServiceBridge.setKeepAliveForAudioTransition(true)
+                    }
+                    playOfflineRecord(nextOffline, startFromBeginning = true)
+                    showToast("正在连播已缓存下一集：${nextOffline.subtitle ?: nextOffline.title}")
+                }
+            }
+            return
+        }
         val nextEp = st.episodeContext.nextEpisode
-        if (st.corePrefs.autoPlayNextEpisode && nextEp != null && st.playingOfflineRecord == null) {
+        if (nextEp != null) {
+            if (st.audioOnlyMode) {
+                MobilePlaybackServiceBridge.setKeepAliveForAudioTransition(true)
+            }
             playItem(nextEp.id)
             showToast("正在连播下一集：${nextEp.title}")
         }
@@ -1831,7 +2049,7 @@ class MobileAppStateHolder(
                 } else {
                     all.firstOrNull { !isKidsProfile(it) } ?: all.first()
                 }
-                repository.setKidsReadonlyBorrowMode(enableKids)
+                repository.setKidsReadonlyBorrowMode(false)
                 profileCoordinator.switchAndLoadProfile(targetProfile.id)
             }.onSuccess { outcome ->
                 if (profileGen.get() != gen) return@launch

@@ -94,6 +94,13 @@ enum class OfflineDownloadStatus {
     FAILED,
 }
 
+data class OfflineSubtitleEntry(
+    val localFilePath: String,
+    val label: String,
+    val language: String = "und",
+    val format: String = "SRT",
+)
+
 data class OfflineDownloadRecord(
     val key: String,
     val profileId: String,
@@ -106,11 +113,13 @@ data class OfflineDownloadRecord(
     val posterUrl: String?,
     val localFilePath: String,
     val localSubtitlePaths: List<String> = emptyList(),
+    val localSubtitleEntries: List<OfflineSubtitleEntry> = emptyList(),
     val downloadedBytes: Long = 0L,
     val totalBytes: Long? = null,
     val durationMs: Long? = null,
     val lastPositionMs: Long = 0L,
     val status: OfflineDownloadStatus = OfflineDownloadStatus.QUEUED,
+    val pausedByWifiPolicy: Boolean = false,
     val errorMessage: String? = null,
     val createdAtMs: Long = 0L,
     val completedAtMs: Long? = null,

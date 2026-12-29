@@ -3,6 +3,8 @@ package io.github.luissuarez.frama.mobile.ui
 import android.app.Activity
 import android.content.Context
 import android.media.AudioManager
+import android.os.SystemClock
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -101,6 +103,7 @@ import io.github.luissuarez.frama.player.formatNetworkSpeed
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private enum class TrackSideTab(val label: String) {
     AUDIO("音轨"),
@@ -147,7 +150,9 @@ fun MobilePlayerScreen(
     var lastInteractionNonce by remember { mutableIntStateOf(0) }
     var unlockHintVisible by remember { mutableStateOf(false) }
     var holdFast2x by remember { mutableStateOf(false) }
+    var holdTargetSpeed by remember { mutableFloatStateOf(2.0f) }
     var speedBeforeHold by remember { mutableFloatStateOf(1.0f) }
+    var suppressTapUntilUptimeMs by remember { mutableLongStateOf(0L) }
 
     // Transient HUD (brightness / volume / double-tap seek / horizontal swipe seek)
     var hudLabel by remember { mutableStateOf<String?>(null) }
@@ -171,12 +176,8 @@ fun MobilePlayerScreen(
         }
     }
 
-    // Trigger auto-next or sleep-end when Media3 reaches ENDED
-    LaunchedEffect(playerState.transport) {
-        if (playerState.transport == TransportState.ENDED) {
-            stateHolder.handlePlaybackEnded()
-        }
-    }
+    // Playback ENDED auto-advance / sleep-timer is observed directly on MobileAppStateHolder.init
+    // (appScope) so background audio-only listening continues cleanly even when the screen is locked.
 
     // Auto-hide controls after 4.5s while playing
     LaunchedEffect(controlsVisible, lastInteractionNonce, playerState.transport, activeSideSheet) {
@@ -296,29 +297,26 @@ fun MobilePlayerScreen(
         doubleTapSeq += 1
     }
 
-    fun adjustBrightness(deltaFraction: Float) {
+    fun applyAbsoluteBrightness(targetFraction: Float) {
         val window = activity?.window ?: return
         val lp = window.attributes
-        val current = if (lp.screenBrightness < 0f) 0.5f else lp.screenBrightness
-        val next = (current + deltaFraction).coerceIn(0.05f, 1.0f)
+        val next = targetFraction.coerceIn(0.05f, 1.0f)
         lp.screenBrightness = next
         window.attributes = lp
         hudIcon = MobileIcon.SUN
         hudFraction = next
-        hudLabel = "亮度 ${(next * 100).toInt()}%"
+        hudLabel = "亮度 ${(next * 100).roundToInt()}%"
     }
 
-    fun adjustVolume(deltaFraction: Float) {
+    fun applyAbsoluteVolume(targetIndex: Int, maxVol: Int) {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-        val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-        val curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-        val curFrac = curVol.toFloat() / maxVol.toFloat()
-        val nextFrac = (curFrac + deltaFraction).coerceIn(0f, 1f)
-        val nextIndex = (nextFrac * maxVol).toInt().coerceIn(0, maxVol)
-        am.setStreamVolume(AudioManager.STREAM_MUSIC, nextIndex, 0)
+        val clamped = targetIndex.coerceIn(0, maxVol)
+        if (am.getStreamVolume(AudioManager.STREAM_MUSIC) != clamped) {
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, clamped, 0)
+        }
         hudIcon = MobileIcon.AUDIO
-        hudFraction = nextIndex.toFloat() / maxVol.toFloat()
-        hudLabel = "音量 ${(hudFraction * 100).toInt()}%"
+        hudFraction = clamped.toFloat() / maxVol.toFloat()
+        hudLabel = "音量 ${(hudFraction * 100).roundToInt()}%"
     }
 
     // Core Video + Gesture + Overlay stage (reused for both Portrait top 16:9 and Landscape/Tablet full screen)
@@ -381,7 +379,7 @@ fun MobilePlayerScreen(
                             MobileVectorIcon(MobileIcon.HEADPHONES, MobileTokens.AccentGold, size = 22.dp)
                         }
                         Column(modifier = Modifier.weight(1f, fill = false)) {
-                            Text("后台仅音频听剧 · 视频解码已暂停省电", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.AccentGold)
+                            Text("后台仅音频听剧 · 已暂停画面渲染省电", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.AccentGold)
                             Text(
                                 text = plan?.title ?: "正在播放",
                                 fontSize = 14.sp,
@@ -400,7 +398,7 @@ fun MobilePlayerScreen(
             }
 
             // Gesture surface: respects real WindowInsets.systemGestures + mutually exclusive
-            // horizontal swipe seek / left brightness / right volume / double-tap ±10s / hold 2x.
+            // horizontal swipe seek / left brightness / right volume / double-tap ±10s / hold 2x-3x.
             if (!uiState.isInPipMode) {
                 Box(
                     modifier = Modifier
@@ -408,6 +406,7 @@ fun MobilePlayerScreen(
                         .pointerInput(uiState.screenLocked, activeSideSheet, stageSize) {
                             detectTapGestures(
                                 onTap = {
+                                    if (SystemClock.uptimeMillis() < suppressTapUntilUptimeMs) return@detectTapGestures
                                     if (uiState.screenLocked) {
                                         unlockHintVisible = true
                                     } else if (activeSideSheet != null) {
@@ -418,6 +417,7 @@ fun MobilePlayerScreen(
                                     }
                                 },
                                 onDoubleTap = { offset ->
+                                    if (SystemClock.uptimeMillis() < suppressTapUntilUptimeMs) return@detectTapGestures
                                     if (uiState.screenLocked || activeSideSheet != null) return@detectTapGestures
                                     val w = stageSize.width.toFloat().coerceAtLeast(1f)
                                     when {
@@ -435,27 +435,34 @@ fun MobilePlayerScreen(
                                         }
                                     }
                                 },
+                                onLongPress = {
+                                    // Non-null onLongPress prevents Compose TapGestureDetector from ever
+                                    // converting a long hold-speed release into an accidental onTap/onDoubleTap.
+                                },
                                 onPress = { offset ->
                                     if (uiState.screenLocked || activeSideSheet != null) return@detectTapGestures
                                     val w = stageSize.width.toFloat().coerceAtLeast(1f)
                                     val inCenter = offset.x in (w * 0.22f)..(w * 0.78f)
                                     if (!inCenter) return@detectTapGestures
-                                    var engaged2x = false
+                                    var engagedHold = false
                                     val holdJob = gestureScope.launch {
                                         delay(380L)
                                         if (!holdFast2x && !activeGestureDragging && !uiState.screenLocked) {
                                             speedBeforeHold = latestPlaybackSpeed
+                                            val boostSpeed = if (latestPlaybackSpeed >= 2.0f) 3.0f else 2.0f
+                                            holdTargetSpeed = boostSpeed
                                             holdFast2x = true
-                                            engaged2x = true
-                                            stateHolder.playerEngine.setSpeed(2.0f)
+                                            engagedHold = true
+                                            stateHolder.playerEngine.setSpeed(boostSpeed)
                                         }
                                     }
                                     try {
                                         tryAwaitRelease()
                                     } finally {
                                         holdJob.cancel()
-                                        if (engaged2x) {
+                                        if (engagedHold) {
                                             holdFast2x = false
+                                            suppressTapUntilUptimeMs = SystemClock.uptimeMillis() + 500L
                                             stateHolder.playerEngine.setSpeed(speedBeforeHold)
                                         }
                                     }
@@ -486,9 +493,11 @@ fun MobilePlayerScreen(
 
                                 val touchSlop = viewConfiguration.touchSlop
                                 var axis = PlayerDragAxis.NONE
-                                var verticalAccum = 0f
                                 var baseSeekPosMs = stateHolder.playerEngine.currentPositionMs().coerceAtLeast(0L)
                                 var pendingSeekMs: Long? = null
+                                var dragStartBrightness = 0.5f
+                                var dragStartVolumeFrac = 0.5f
+                                var dragMaxVolume = 15
 
                                 try {
                                     while (true) {
@@ -505,8 +514,8 @@ fun MobilePlayerScreen(
                                             }
                                             break
                                         }
-                                        // Once long-press 2.0x engages, yield pointer exclusively to 2.0x hold
-                                        // so subtle finger jitter never cancels 2.0x or triggers brightness/seek.
+                                        // Once long-press speed boost engages, yield pointer exclusively to it
+                                        // so subtle finger jitter never cancels speed boost or triggers brightness/seek.
                                         if (axis == PlayerDragAxis.NONE && holdFast2x) {
                                             break
                                         }
@@ -519,8 +528,13 @@ fun MobilePlayerScreen(
                                                     baseSeekPosMs = stateHolder.playerEngine.currentPositionMs().coerceAtLeast(0L)
                                                     PlayerDragAxis.HORIZONTAL_SEEK
                                                 } else if (startX < stageSize.width * 0.5f) {
+                                                    dragStartBrightness = readCurrentBrightnessFraction(context, activity?.window)
                                                     PlayerDragAxis.VERTICAL_BRIGHTNESS
                                                 } else {
+                                                    val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                                                    dragMaxVolume = am?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
+                                                    val curVol = am?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0
+                                                    dragStartVolumeFrac = curVol.toFloat() / dragMaxVolume.toFloat()
                                                     PlayerDragAxis.VERTICAL_VOLUME
                                                 }
                                             }
@@ -540,22 +554,27 @@ fun MobilePlayerScreen(
                                                 }
                                             }
 
-                                            PlayerDragAxis.VERTICAL_BRIGHTNESS,
-                                            PlayerDragAxis.VERTICAL_VOLUME,
-                                            -> {
-                                                val stepY = change.previousPosition.y - change.position.y
+                                            PlayerDragAxis.VERTICAL_BRIGHTNESS -> {
                                                 change.consume()
-                                                verticalAccum += stepY
-                                                val stepThreshold = (stageSize.height * 0.04f).coerceAtLeast(14f)
-                                                if (kotlin.math.abs(verticalAccum) >= stepThreshold) {
-                                                    val delta = (verticalAccum / (stageSize.height * 0.65f)).coerceIn(-0.15f, 0.15f)
-                                                    verticalAccum = 0f
-                                                    if (axis == PlayerDragAxis.VERTICAL_BRIGHTNESS) {
-                                                        adjustBrightness(delta)
-                                                    } else {
-                                                        adjustVolume(delta)
-                                                    }
-                                                }
+                                                val totalUpDy = startY - change.position.y
+                                                val nextBrightness = computeGestureBrightnessFraction(
+                                                    startFraction = dragStartBrightness,
+                                                    deltaUpPx = totalUpDy,
+                                                    stageHeightPx = stageSize.height.toFloat(),
+                                                )
+                                                applyAbsoluteBrightness(nextBrightness)
+                                            }
+
+                                            PlayerDragAxis.VERTICAL_VOLUME -> {
+                                                change.consume()
+                                                val totalUpDy = startY - change.position.y
+                                                val nextVolIdx = computeGestureVolumeIndex(
+                                                    startFraction = dragStartVolumeFrac,
+                                                    deltaUpPx = totalUpDy,
+                                                    stageHeightPx = stageSize.height.toFloat(),
+                                                    maxVolume = dragMaxVolume,
+                                                )
+                                                applyAbsoluteVolume(nextVolIdx, dragMaxVolume)
                                             }
 
                                             PlayerDragAxis.NONE -> Unit
@@ -621,7 +640,12 @@ fun MobilePlayerScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     MobileVectorIcon(MobileIcon.SKIP_FORWARD, MobileTokens.AccentGold, size = 14.dp)
-                    Text("2.0x 倍速播放中", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.AccentGold)
+                    Text(
+                        text = "${String.format(Locale.US, "%.1fx", holdTargetSpeed)} 倍速播放中",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MobileTokens.AccentGold,
+                    )
                 }
             }
 
@@ -657,30 +681,32 @@ fun MobilePlayerScreen(
                 }
             }
 
-            // Double-tap ±10s ripple
-            doubleTapSide?.let { side ->
-                Column(
-                    modifier = Modifier
-                        .align(if (side < 0) Alignment.CenterStart else Alignment.CenterEnd)
-                        .padding(horizontal = 36.dp)
-                        .size(88.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xCC101018))
-                        .border(1.dp, MobileTokens.Hairline, CircleShape),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                ) {
-                    MobileVectorIcon(
-                        if (side < 0) MobileIcon.REWIND_10 else MobileIcon.FORWARD_10,
-                        MobileTokens.AccentGold,
-                        size = 22.dp,
-                    )
-                    Text(
-                        text = if (side < 0) "-10s" else "+10s",
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MobileTokens.TextPrimary,
-                    )
+            // Double-tap ±10s ripple (strictly hidden whenever a side floating card is open)
+            if (activeSideSheet == null) {
+                doubleTapSide?.let { side ->
+                    Column(
+                        modifier = Modifier
+                            .align(if (side < 0) Alignment.CenterStart else Alignment.CenterEnd)
+                            .padding(horizontal = 36.dp)
+                            .size(88.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xCC101018))
+                            .border(1.dp, MobileTokens.Hairline, CircleShape),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        MobileVectorIcon(
+                            if (side < 0) MobileIcon.REWIND_10 else MobileIcon.FORWARD_10,
+                            MobileTokens.AccentGold,
+                            size = 22.dp,
+                        )
+                        Text(
+                            text = if (side < 0) "-10s" else "+10s",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MobileTokens.TextPrimary,
+                        )
+                    }
                 }
             }
 
@@ -708,17 +734,24 @@ fun MobilePlayerScreen(
                 }
             }
 
-            // Skip Intro / Outro Next Episode cue button (strictly `[introStart, introEnd)`)
+            // Skip Intro / Outro Next Episode cue button (strictly `[introStart, introEnd)`).
+            // In compact 16:9 portrait stage, anchor top-right with a compact visual pill inside a
+            // 48dp hit target so it NEVER crowds bottom bilingual captions.
             if (skipCue != null && !uiState.screenLocked && !uiState.isInPipMode && activeSideSheet == null) {
-                Row(
+                Box(
                     modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .displayCutoutPadding()
-                        .padding(end = 18.dp, bottom = if (controlsVisible) 104.dp else 28.dp)
+                        .align(if (isFullCinemaStage) Alignment.BottomEnd else Alignment.TopEnd)
+                        .then(if (isFullCinemaStage) Modifier.displayCutoutPadding() else Modifier)
+                        .padding(
+                            end = if (isFullCinemaStage) 18.dp else 10.dp,
+                            top = if (isFullCinemaStage) 0.dp else if (controlsVisible) 52.dp else 8.dp,
+                            bottom = if (isFullCinemaStage) {
+                                if (controlsVisible) 104.dp else 28.dp
+                            } else {
+                                0.dp
+                            },
+                        )
                         .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0xE6101016))
-                        .border(1.dp, Color(0x94F5C542), RoundedCornerShape(999.dp))
                         .clickable {
                             if (skipCue.kind == io.github.luissuarez.frama.domain.SkipCueKind.INTRO) {
                                 stateHolder.triggerIntroSkip(skipCue.targetPositionMs, isAutomatic = false)
@@ -727,13 +760,29 @@ fun MobilePlayerScreen(
                                     stateHolder.playItem(nextEp.id)
                                 }
                             }
-                        }
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        },
+                    contentAlignment = Alignment.Center,
                 ) {
-                    MobileVectorIcon(MobileIcon.SKIP_FORWARD, MobileTokens.AccentGold, size = 15.dp)
-                    Text(skipCue.label, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextPrimary)
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color(0xE6101016))
+                            .border(1.dp, Color(0x94F5C542), RoundedCornerShape(999.dp))
+                            .padding(
+                                horizontal = if (isFullCinemaStage) 16.dp else 12.dp,
+                                vertical = if (isFullCinemaStage) 10.dp else 6.dp,
+                            ),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        MobileVectorIcon(MobileIcon.SKIP_FORWARD, MobileTokens.AccentGold, size = 14.dp)
+                        Text(
+                            text = skipCue.label,
+                            fontSize = if (isFullCinemaStage) 13.sp else 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MobileTokens.TextPrimary,
+                        )
+                    }
                 }
             }
 
@@ -786,7 +835,14 @@ fun MobilePlayerScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color(0xD907070A))
+                        .background(Color(0xE607070A))
+                        .pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    awaitPointerEvent().changes.forEach { it.consume() }
+                                }
+                            }
+                        }
                         .padding(20.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -807,25 +863,44 @@ fun MobilePlayerScreen(
                             Text("播放遇到问题", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = MobileTokens.TextPrimary)
                         }
                         Text(errText, fontSize = 12.5.sp, color = MobileTokens.TextSecondary)
+                        if (uiState.playerErrorCanBypassCellularCap) {
+                            MobilePrimaryCtaButton(
+                                text = "本次原画直出播放",
+                                icon = MobileIcon.PLAY,
+                                onClick = stateHolder::retryActivePlaybackOriginalQuality,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("btn_player_bypass_cellular"),
+                            )
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             MobileTonalButton(text = "返回", onClick = stateHolder::exitPlayer, modifier = Modifier.weight(1f))
-                            MobilePrimaryCtaButton(
-                                text = "重试起播",
-                                onClick = {
-                                    val route = uiState.route as? MobileRoute.Player
-                                    if (route != null) {
-                                        val offlineRec = route.offlineRecordKey?.let {
-                                            stateHolder.offlineManager.records.value[it]
-                                        }
-                                        if (offlineRec != null) {
-                                            stateHolder.playOfflineRecord(offlineRec)
-                                        } else {
-                                            stateHolder.playItem(route.itemId, route.mediaSourceId)
-                                        }
+                            val retryOnClick: () -> Unit = {
+                                val route = uiState.route as? MobileRoute.Player
+                                if (route != null) {
+                                    val offlineRec = route.offlineRecordKey?.let {
+                                        stateHolder.offlineManager.records.value[it]
                                     }
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
+                                    if (offlineRec != null) {
+                                        stateHolder.playOfflineRecord(offlineRec)
+                                    } else {
+                                        stateHolder.playItem(route.itemId, route.mediaSourceId)
+                                    }
+                                }
+                            }
+                            if (uiState.playerErrorCanBypassCellularCap) {
+                                MobileTonalButton(
+                                    text = "重试起播",
+                                    onClick = retryOnClick,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            } else {
+                                MobilePrimaryCtaButton(
+                                    text = "重试起播",
+                                    onClick = retryOnClick,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
                         }
                     }
                 }
@@ -1227,6 +1302,8 @@ fun MobilePlayerScreen(
                 },
             )
             if (!isFullCinemaStage) {
+                val hideCompanionA11y = activeSideSheet != null ||
+                    (uiState.playerError ?: playerState.errorMessage) != null
                 PortraitPlayerCompanionPanel(
                     uiState = uiState,
                     playerState = playerState,
@@ -1237,7 +1314,7 @@ fun MobilePlayerScreen(
                         .fillMaxWidth()
                         .weight(1f)
                         .then(
-                            if (activeSideSheet != null) {
+                            if (hideCompanionA11y) {
                                 Modifier.clearAndSetSemantics { hideFromAccessibility() }
                             } else {
                                 Modifier
@@ -1459,47 +1536,73 @@ private fun PortraitPlayerCompanionPanel(
         }
 
         item(key = "portrait_quick_actions") {
-            LazyRow(
-                modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                item(key = "act_tracks") {
-                    MobileTonalButton(
-                        text = "音轨(${tracks.audioTracks.size})·字幕(${tracks.subtitleTracks.size})",
-                        icon = MobileIcon.SUBTITLE,
-                        onClick = { stateHolder.openSheet(MobileSheet.PLAYER_TRACKS) },
-                    )
+            Box(modifier = Modifier.fillMaxWidth()) {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 32.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    item(key = "act_tracks") {
+                        MobileTonalButton(
+                            text = "音轨(${tracks.audioTracks.size})·字幕(${tracks.subtitleTracks.size})",
+                            icon = MobileIcon.SUBTITLE,
+                            onClick = { stateHolder.openSheet(MobileSheet.PLAYER_TRACKS) },
+                        )
+                    }
+                    item(key = "act_speed") {
+                        MobileTonalButton(
+                            text = "倍速·定时",
+                            icon = MobileIcon.SPEED,
+                            onClick = { stateHolder.openSheet(MobileSheet.PLAYER_SPEED_SLEEP) },
+                        )
+                    }
+                    item(key = "act_aspect") {
+                        MobileTonalButton(
+                            text = uiState.aspectMode.label,
+                            icon = MobileIcon.ASPECT,
+                            activeColor = if (uiState.aspectMode != VideoAspectMode.FIT) MobileTokens.AccentGold else null,
+                            onClick = {
+                                val entries = VideoAspectMode.entries
+                                val next = entries[(entries.indexOf(uiState.aspectMode) + 1) % entries.size]
+                                stateHolder.setAspectMode(next)
+                                stateHolder.showToast("画面比例：${next.label}")
+                            },
+                        )
+                    }
+                    item(key = "act_audio_only") {
+                        MobileTonalButton(
+                            text = if (uiState.audioOnlyMode) "恢复画面" else "后台听剧",
+                            icon = MobileIcon.HEADPHONES,
+                            activeColor = if (uiState.audioOnlyMode) MobileTokens.AccentGold else null,
+                            onClick = stateHolder::toggleAudioOnlyMode,
+                        )
+                    }
+                    item(key = "act_local_sub") {
+                        MobileTonalButton(
+                            text = "导入本地字幕",
+                            icon = MobileIcon.FOLDER_OPEN,
+                            onClick = onPickLocalSubtitle,
+                        )
+                    }
+                    item(key = "act_diag") {
+                        MobileTonalButton(
+                            text = "播放详情",
+                            icon = MobileIcon.INFO,
+                            onClick = { stateHolder.openSheet(MobileSheet.PLAYER_DIAGNOSTICS) },
+                        )
+                    }
                 }
-                item(key = "act_speed") {
-                    MobileTonalButton(
-                        text = "倍速·定时",
-                        icon = MobileIcon.SPEED,
-                        onClick = { stateHolder.openSheet(MobileSheet.PLAYER_SPEED_SLEEP) },
-                    )
-                }
-                item(key = "act_audio_only") {
-                    MobileTonalButton(
-                        text = if (uiState.audioOnlyMode) "恢复画面" else "后台听剧",
-                        icon = MobileIcon.HEADPHONES,
-                        activeColor = if (uiState.audioOnlyMode) MobileTokens.AccentGold else null,
-                        onClick = stateHolder::toggleAudioOnlyMode,
-                    )
-                }
-                item(key = "act_local_sub") {
-                    MobileTonalButton(
-                        text = "导入本地字幕",
-                        icon = MobileIcon.FOLDER_OPEN,
-                        onClick = onPickLocalSubtitle,
-                    )
-                }
-                item(key = "act_diag") {
-                    MobileTonalButton(
-                        text = "诊断",
-                        icon = MobileIcon.INFO,
-                        onClick = { stateHolder.openSheet(MobileSheet.PLAYER_DIAGNOSTICS) },
-                    )
-                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .width(28.dp)
+                        .height(52.dp)
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(Color.Transparent, MobileTokens.Bg),
+                            ),
+                        ),
+                )
             }
         }
 
@@ -1581,7 +1684,7 @@ private fun PortraitPlayerCompanionPanel(
                     }
                 }
             }
-        } else if (uiState.detail != null) {
+        } else if (uiState.detail != null && uiState.detail.id == plan?.itemId) {
             item(key = "portrait_movie_overview") {
                 Column(
                     modifier = Modifier
@@ -2096,7 +2199,18 @@ private fun PlayerSideFloatingCard(
                             .padding(10.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        DiagLine("播放模式", if (uiState.audioOnlyMode) "仅音频省电模式" else "硬件直解 + 特效字幕")
+                        val decName = playerState.activeVideoDecoder.orEmpty()
+                        val decodeSummary = when {
+                            uiState.audioOnlyMode -> "仅音频听剧模式"
+                            decName.isBlank() -> if (playerState.assLibassEnabled) "播放准备中 · 特效字幕" else "播放准备中 · 标准字幕"
+                            decName.contains("c2.android", ignoreCase = true) ||
+                                decName.contains("ffmpeg", ignoreCase = true) ||
+                                decName.contains("sw", ignoreCase = true) ->
+                                if (playerState.assLibassEnabled) "软件解码 · 特效字幕" else "软件解码 · 标准字幕"
+                            else ->
+                                if (playerState.assLibassEnabled) "硬件直解 · 特效字幕" else "硬件直解 · 标准字幕"
+                        }
+                        DiagLine("播放模式", decodeSummary)
                         DiagLine("视频分辨率", playerState.videoResolution ?: "探测中")
                         DiagLine("视频解码器", playerState.activeVideoDecoder ?: "探测中")
                         DiagLine("音频解码器", playerState.activeAudioDecoder ?: "探测中")
@@ -2359,4 +2473,44 @@ private fun mobileBufferPresetLabels(preset: BufferPreset): Pair<String, String>
     BufferPreset.FAST_START -> "极速起播" to "0.75 秒快速出画 · 省流秒开"
     BufferPreset.STANDARD_LOW_RAM -> "标准均衡（推荐）" to "兼顾流畅缓冲与低内存占用"
     BufferPreset.HIGH_BITRATE -> "4K 高码率防抖" to "大缓冲池 · 弱网与高码率原盘推荐"
+}
+
+/**
+ * Pure continuous gesture-to-volume mapper using total drag offset + `roundToInt()` so standard
+ * 15-step Android media volume increments smoothly on every slow or fast upward swipe (never
+ * deadlocking due to fractional step truncation).
+ */
+internal fun computeGestureVolumeIndex(
+    startFraction: Float,
+    deltaUpPx: Float,
+    stageHeightPx: Float,
+    maxVolume: Int,
+): Int {
+    val safeHeight = (stageHeightPx * 0.65f).coerceAtLeast(1f)
+    val safeMax = maxVolume.coerceAtLeast(1)
+    val nextFrac = (startFraction + (deltaUpPx / safeHeight)).coerceIn(0f, 1f)
+    return (nextFrac * safeMax).roundToInt().coerceIn(0, safeMax)
+}
+
+internal fun computeGestureBrightnessFraction(
+    startFraction: Float,
+    deltaUpPx: Float,
+    stageHeightPx: Float,
+): Float {
+    val safeHeight = (stageHeightPx * 0.65f).coerceAtLeast(1f)
+    return (startFraction + (deltaUpPx / safeHeight)).coerceIn(0.05f, 1.0f)
+}
+
+private fun readCurrentBrightnessFraction(context: Context, window: android.view.Window?): Float {
+    val windowLevel = window?.attributes?.screenBrightness ?: -1f
+    if (windowLevel >= 0f) return windowLevel.coerceIn(0.05f, 1.0f)
+    val raw = runCatching {
+        Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+    }.getOrDefault(128)
+    val maxScale = when {
+        raw > 1023 -> 4095f
+        raw > 255 -> 1023f
+        else -> 255f
+    }
+    return (raw.toFloat() / maxScale).coerceIn(0.05f, 1.0f)
 }

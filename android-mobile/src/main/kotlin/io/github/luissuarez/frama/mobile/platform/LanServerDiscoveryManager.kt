@@ -180,7 +180,7 @@ class LanServerDiscoveryManager(
                                 kind = kind,
                                 hostIp = ip,
                                 port = port,
-                                source = "mDNS",
+                                source = "局域网发现",
                                 gen = gen,
                             )
                         }
@@ -205,7 +205,7 @@ class LanServerDiscoveryManager(
                                 kind = kind,
                                 hostIp = ip,
                                 port = port,
-                                source = "mDNS",
+                                source = "局域网发现",
                                 gen = gen,
                             )
                         }
@@ -334,7 +334,7 @@ class LanServerDiscoveryManager(
                 url = "$scheme://$formattedHost:$port",
                 hostIp = candidateHost,
                 port = port,
-                discoverySource = "UDP 7359",
+                discoverySource = "局域网广播",
             )
         }
     }

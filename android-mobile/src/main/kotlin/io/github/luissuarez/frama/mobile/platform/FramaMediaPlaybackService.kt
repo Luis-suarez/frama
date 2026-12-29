@@ -31,9 +31,19 @@ object MobilePlaybackServiceBridge {
     @Volatile
     private var serviceStopping: Boolean = false
 
+    @Volatile
+    private var keepAliveForAudioTransition: Boolean = false
+
+    fun setKeepAliveForAudioTransition(keepAlive: Boolean) {
+        synchronized(lock) {
+            keepAliveForAudioTransition = keepAlive
+        }
+    }
+
     fun attachPlayer(context: Context, player: ExoPlayer?) {
         val serviceToUse: FramaMediaPlaybackService?
         val shouldStartService: Boolean
+        val deferStop: Boolean
         synchronized(lock) {
             activePlayer = player
             val current = activeService
@@ -45,10 +55,12 @@ object MobilePlaybackServiceBridge {
                     serviceToUse = null
                     shouldStartService = true
                 }
+                deferStop = false
             } else {
                 serviceToUse = current
                 shouldStartService = false
-                if (current != null) {
+                deferStop = keepAliveForAudioTransition
+                if (current != null && !deferStop) {
                     serviceStopping = true
                 }
             }
@@ -66,7 +78,7 @@ object MobilePlaybackServiceBridge {
                     context.applicationContext.startService(intent)
                 }
             }
-        } else {
+        } else if (!deferStop) {
             serviceToUse?.unbindAndStop()
         }
     }

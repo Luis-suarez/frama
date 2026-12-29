@@ -53,7 +53,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -485,7 +488,7 @@ private fun SettingsRoutesCard(
                     .padding(10.dp),
             ) {
                 Text(
-                    text = "网络访问自动跟随系统设置，外出切换 Wi-Fi 与 5G 时无需手动调整代理。",
+                    text = "网络访问自动适配当前系统 Wi-Fi 与移动数据，外出切网无需手动调整。",
                     fontSize = 12.sp,
                     color = MobileTokens.TextMuted,
                 )
@@ -733,7 +736,7 @@ private fun SettingsUpdateCard(
     SettingsGroupCard(title = "应用更新与关于") {
         SettingsSwitchRow(
             title = "启动时自动检查更新",
-            subtitle = "优先使用 OCI 东京高速镜像，异常自动回退 GitHub Releases",
+            subtitle = "优先使用高速镜像通道，异常自动回退官方直连下载",
             checked = uiState.corePrefs.autoCheckUpdate,
             onCheckedChange = { enabled ->
                 stateHolder.updateCorePreferences { it.copy(autoCheckUpdate = enabled) }
@@ -1580,7 +1583,7 @@ private fun OfflineManagerSheetContent(
                     activeColor = MobileTokens.Error,
                     activeBg = Color(0x1CFF6B6B),
                     activeBorder = Color(0x55FF6B6B),
-                    onClick = { stateHolder.offlineManager.cancelAndDelete(rec.key) },
+                    onClick = { stateHolder.requestDeleteOfflineRecord(rec.key) },
                 )
             }
         }
@@ -1678,7 +1681,7 @@ private fun PushToTvSheetLayout(
                     placeholder = serverKind.urlHint,
                 )
                 if (isLoopbackServer) {
-                    FeedbackBanner(false to "当前地址为本机回环地址，客厅电视无法访问，请改填 NAS 局域网或外网地址")
+                    FeedbackBanner(false to "当前地址仅限本机访问，客厅电视无法连接，请改填 NAS 局域网或外网地址")
                 }
                 MobileTextField(
                     value = username,
@@ -1723,10 +1726,12 @@ private fun PushToTvSheetLayout(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(32.dp)
+                        .height(44.dp)
                         .background(
                             Brush.verticalGradient(
-                                listOf(Color.Transparent, Color(0xF5111218)),
+                                0.0f to Color.Transparent,
+                                0.55f to Color(0xD9111218),
+                                1.0f to Color(0xFA111218),
                             ),
                         ),
                 )
@@ -1801,6 +1806,10 @@ private fun ProtocolKindSelector(
                     .clip(RoundedCornerShape(11.dp))
                     .background(if (selected) MobileTokens.SurfaceHigh else Color.Transparent)
                     .clickable { onSelect(kind) }
+                    .semantics {
+                        role = Role.Tab
+                        this.selected = selected
+                    }
                     .padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
@@ -1909,7 +1918,7 @@ private fun OtaUpdateSheetContent(
     ) {
         val ociSelected = channel == "oci"
         MobileTonalButton(
-            text = "OCI 东京高速镜像",
+            text = "高速镜像通道",
             enabled = !isDownloading,
             activeColor = if (ociSelected) MobileTokens.AccentGold else null,
             activeBg = if (ociSelected) Color(0x1CF5C542) else null,
@@ -1918,7 +1927,7 @@ private fun OtaUpdateSheetContent(
             modifier = Modifier.weight(1f),
         )
         MobileTonalButton(
-            text = "GitHub 直连",
+            text = "官方直连通道",
             enabled = !isDownloading,
             activeColor = if (!ociSelected) MobileTokens.AccentGold else null,
             activeBg = if (!ociSelected) Color(0x1CF5C542) else null,
@@ -1929,7 +1938,7 @@ private fun OtaUpdateSheetContent(
     }
 
     if (isDownloading) {
-        Text("下载期间已锁定渠道切换，完成后自动校验 SHA-256 与应用签名。", fontSize = 11.5.sp, color = MobileTokens.TextMuted)
+        Text("下载期间已锁定通道切换，完成后自动校验安装包完整性与应用签名。", fontSize = 11.5.sp, color = MobileTokens.TextMuted)
     }
 
     if (uiState.updateChecking) {

@@ -24,6 +24,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import io.github.luissuarez.frama.domain.CellularQualityTier
 import io.github.luissuarez.frama.domain.OfflineDownloadStatus
 import io.github.luissuarez.frama.domain.ServerKind
+import io.github.luissuarez.frama.domain.ServerLoginRequest
 import io.github.luissuarez.frama.domain.VideoAspectMode
 import io.github.luissuarez.frama.mobile.ui.MobileRoute
 import io.github.luissuarez.frama.mobile.ui.MobileSheet
@@ -297,15 +298,26 @@ class MobileEndToEndInstrumentedTest {
         assertMinTouchTarget48dp("btn_detail_offline")
         captureStage("phone_05_detail", settleMs = 1_000L)
 
-        // Toggle favorite & played + undo via Toast action
+        // Toggle favorite & played + undo via Toast action (assert >=48dp undo hit target & Series episode snapshot restore!)
         composeRule.onNodeWithTag("btn_detail_favorite").performClick()
         Thread.sleep(450L)
         composeRule.onNodeWithTag("btn_detail_favorite").performClick()
         Thread.sleep(450L)
         composeRule.onNodeWithTag("btn_detail_played").performClick()
         waitUntil(5_000L) { holder.uiState.value.toastActionLabel == "撤销" }
+        assertMinTouchTarget48dp("btn_toast_action")
         composeRule.onNodeWithTag("btn_toast_action").performClick()
-        Thread.sleep(450L)
+        waitUntil(5_000L) { holder.uiState.value.detail?.isPlayed == false }
+        val restoredS1E1 = holder.uiState.value.detailEpisodes.firstOrNull { it.id == "neon-s1e1" }
+        val restoredS1E2 = holder.uiState.value.detailEpisodes.firstOrNull { it.id == "neon-s1e2" }
+        assertTrue(
+            "Undoing Series mark-watched MUST preserve S1E1 watched status (actual=${restoredS1E1?.playedPercentage})",
+            (restoredS1E1?.playedPercentage ?: 0.0) >= 95.0,
+        )
+        assertTrue(
+            "Undoing Series mark-watched MUST preserve S1E2 resume progress (actual=${restoredS1E2?.resumePositionMs})",
+            (restoredS1E2?.resumePositionMs ?: 0L) >= 5_000L,
+        )
 
         // Verify Person / Cast filmography page opens and loads real works
         composeRule.runOnUiThread { holder.openPerson("p-chen", "陈砚声") }
@@ -329,13 +341,17 @@ class MobileEndToEndInstrumentedTest {
         assertTrue("Offline cached media file must exist on disk", diskFile.isFile)
         assertTrue("Offline cached media file must be > 100KB", diskFile.length() > 100_000L)
 
-        // Launch offline playback from local whitelisted file, advance, exit, assert resume persisted
-        composeRule.runOnUiThread { holder.playOfflineRecord(completedRec) }
+        // Verify tapping Play directly from Detail on a cached episode automatically plays locally (zero data!)
+        composeRule.onNodeWithTag("btn_detail_play").performClick()
         waitUntil(18_000L) {
             val st = engine.state.value
             (st.transport == TransportState.PLAYING || st.transport == TransportState.READY) &&
                 !st.videoResolution.isNullOrBlank()
         }
+        assertNotNull(
+            "Tapping Play on a cached episode from Detail MUST route to local offline playback",
+            holder.uiState.value.playingOfflineRecord,
+        )
         Thread.sleep(2_500L)
         assertTrue("Offline playback position must advance > 1500ms", engine.currentPositionMs() > 1_500L)
         composeRule.runOnUiThread { holder.exitPlayer() }
@@ -362,8 +378,11 @@ class MobileEndToEndInstrumentedTest {
             engine.state.value.transport == TransportState.IDLE && engine.currentExoPlayer() == null
         }
 
-        // 6. Launch real online playback of Series S1E2 in Phone Portrait mode (16:9 top + companion panel)
-        composeRule.runOnUiThread { holder.playItem("neon-s1e2", startFromBeginning = true) }
+        // 6. Launch real ONLINE playback of Series S1E2 in Phone Portrait mode (explicitly bypass offline cache
+        //    so online HTTP range stream, multi-track switching & subtitle memory are thoroughly exercised).
+        composeRule.runOnUiThread {
+            holder.playItem("neon-s1e2", startFromBeginning = true, preferOfflineCache = false)
+        }
         waitUntil(
             timeoutMs = 20_000L,
             diagnostic = {
@@ -496,7 +515,9 @@ class MobileEndToEndInstrumentedTest {
         assertNull("ExoPlayer must be torn down after exitPlayer()", engine.currentExoPlayer())
 
         // Reopen episode to prove rememberedSelection.subtitleMode == "track" persisted cleanly
-        composeRule.runOnUiThread { holder.playItem("neon-s1e2", startFromBeginning = true) }
+        composeRule.runOnUiThread {
+            holder.playItem("neon-s1e2", startFromBeginning = true, preferOfflineCache = false)
+        }
         waitUntil(18_000L) {
             val st = engine.state.value
             (st.transport == TransportState.PLAYING || st.transport == TransportState.READY) &&
@@ -549,12 +570,44 @@ class MobileEndToEndInstrumentedTest {
         }
         captureStage("phone_13_kids_mode", settleMs = 800L)
 
-        // Verify opening ADD_SERVER inside Kids Mode is strictly intercepted by Parental Gate
+        // Verify opening ADD_SERVER inside Kids Mode is strictly intercepted by Parental Gate,
+        // AND passing the Parental Gate genuinely allows adding a dedicated Kids server (zero deadlock!).
         composeRule.runOnUiThread { holder.openSheet(MobileSheet.ADD_SERVER) }
         waitUntil(5_000L) { holder.uiState.value.parentalGate != null }
-        assertEquals(ParentalGateAction.OPEN_ADD_SERVER, holder.uiState.value.parentalGate?.action)
+        val addGate = requireNotNull(holder.uiState.value.parentalGate)
+        assertEquals(ParentalGateAction.OPEN_ADD_SERVER, addGate.action)
         assertNull("ADD_SERVER sheet must NOT open before passing Parental Gate", holder.uiState.value.activeSheet)
-        composeRule.runOnUiThread { holder.dismissParentalGate() }
+        composeRule.runOnUiThread { holder.submitParentalGateAnswer(addGate.expectedAnswer.toString()) }
+        waitUntil(5_000L) { holder.uiState.value.activeSheet == MobileSheet.ADD_SERVER }
+
+        // Actually add and log into an isolated Kids server to verify zero kids_readonly_borrow deadlock!
+        val kidsAddResult = runBlocking {
+            holder.addAndLoginServer(
+                ServerLoginRequest(
+                    serverKind = ServerKind.EMBY,
+                    serverUrl = serverUrl(),
+                    username = "cinema_user",
+                    password = "testpass123",
+                    displayName = "儿童专属影院",
+                    proxyUrl = null,
+                ),
+            )
+        }
+        assertTrue(
+            "Adding dedicated server inside Kids Space after Parental Gate MUST succeed: $kidsAddResult",
+            kidsAddResult.isSuccess,
+        )
+        waitUntil(12_000L) {
+            holder.uiState.value.kidsModeActive &&
+                holder.uiState.value.activeServer != null &&
+                holder.uiState.value.homeData != null
+        }
+        // Offline cache isolation must still hold strictly (0 kids downloads vs 1 personal download)
+        assertEquals(
+            "Kids Space offline cache must remain strictly isolated from Personal Space",
+            0,
+            holder.offlineManager.recordsForProfile(holder.uiState.value.activeProfile.id).size,
+        )
 
         // Attempt exiting Kids Mode via Parental Gate: wrong answer rejected, right answer exits
         composeRule.runOnUiThread { holder.requestProtectedAction(ParentalGateAction.EXIT_KIDS_MODE) }

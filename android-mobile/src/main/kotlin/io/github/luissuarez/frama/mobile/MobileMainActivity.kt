@@ -200,13 +200,18 @@ class MobileMainActivity : ComponentActivity() {
 
             LaunchedEffect(bootstrapAttempt) {
                 bootstrapError = null
-                runCatching {
+                try {
                     val (repo, offlineManager) = app.getOrCreateCoreServices()
                     repository = repo
                     networkMonitor?.stop()
                     AndroidNetworkMonitor(applicationContext) {
                         app.applicationIoScope.launch {
-                            runCatching { repo.flushOfflinePlaybackEvents() }
+                            try {
+                                repo.flushOfflinePlaybackEvents()
+                            } catch (ce: kotlinx.coroutines.CancellationException) {
+                                throw ce
+                            } catch (_: Throwable) {
+                            }
                         }
                         appScope.launch {
                             stateHolder?.onNetworkRestored()
@@ -220,7 +225,7 @@ class MobileMainActivity : ComponentActivity() {
                         engine = engine,
                         appScope = app.applicationIoScope,
                     ).also { sessionController = it }
-                    MobileAppStateHolder(
+                    val holder = MobileAppStateHolder(
                         appContext = applicationContext,
                         repository = repo,
                         playerEngine = engine,
@@ -233,16 +238,22 @@ class MobileMainActivity : ComponentActivity() {
                         scope = appScope,
                         onActiveServerChanged = {
                             app.applicationIoScope.launch {
-                                val auth = runCatching { repo.getActiveServerAuthContext() }.getOrNull()
-                                FramaImageLoader.updateActiveAuthContext(auth)
-                                if (auth != null) {
-                                    runCatching { repo.flushOfflinePlaybackEvents() }
+                                try {
+                                    val auth = repo.getActiveServerAuthContext()
+                                    FramaImageLoader.updateActiveAuthContext(auth)
+                                    if (auth != null) {
+                                        repo.flushOfflinePlaybackEvents()
+                                    }
+                                } catch (ce: kotlinx.coroutines.CancellationException) {
+                                    throw ce
+                                } catch (_: Throwable) {
                                 }
                             }
                         },
                         onPlaybackExitSync = {
                             // Synchronously disable auto-PiP and restore system screen brightness
                             // before exitPlayer() finishes so Home/Detail never inherit player overrides.
+                            MobilePlaybackServiceBridge.setKeepAliveForAudioTransition(false)
                             updatePipParams(forceDisable = true)
                             resetWindowBrightnessToSystem()
                             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -251,13 +262,13 @@ class MobileMainActivity : ComponentActivity() {
                         onRequestNotificationPermission = {
                             requestNotificationPermissionIfNeeded()
                         },
-                    ).also { holder ->
-                        stateHolder = holder
-                        holder.bootstrap()
-                    }
-                }.onSuccess { holder ->
+                    )
+                    stateHolder = holder
+                    holder.bootstrap()
                     readyHolder = holder
-                }.onFailure { err ->
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
                     bootstrapError = redactSensitiveText(
                         err.message ?: "本地安全凭据存储暂不可用，请重试",
                     )
@@ -360,24 +371,41 @@ class MobileMainActivity : ComponentActivity() {
         }
     }
 
+    @Volatile
+    private var pipDismissedPendingStop: Boolean = false
+
     override fun onPictureInPictureModeChanged(
         isInPictureInPictureMode: Boolean,
         newConfig: Configuration,
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         stateHolder?.setPipState(isInPictureInPictureMode)
+        // Android invokes onPictureInPictureModeChanged(false) immediately before onStop() when
+        // the user taps the 'X' close button on the floating PiP window (vs expanding back to RESUMED).
+        pipDismissedPendingStop = !isInPictureInPictureMode
+    }
+
+    override fun onResume() {
+        super.onResume()
+        pipDismissedPendingStop = false
     }
 
     override fun onStop() {
         val st = stateHolder?.uiState?.value
-        // Keep audio running in foreground MediaSessionService when in Audio-Only mode or PiP.
+        // Keep audio running in foreground MediaSessionService when in Audio-Only mode or active PiP.
         val keepRunningInBackground = st != null &&
             st.route is MobileRoute.Player &&
             (st.audioOnlyMode || isInPictureInPictureMode)
         if (!keepRunningInBackground && !isChangingConfigurations) {
             if (st?.route is MobileRoute.Player) {
-                playerEngine?.pause()
-                sessionController?.reportPaused(isPaused = true)
+                if (pipDismissedPendingStop) {
+                    // User closed the floating PiP window: tear down decoder & finish Emby session cleanly.
+                    pipDismissedPendingStop = false
+                    stateHolder?.exitPlayer()
+                } else {
+                    playerEngine?.pause()
+                    sessionController?.reportPaused(isPaused = true)
+                }
             }
         }
         super.onStop()
@@ -418,7 +446,14 @@ class MobileMainActivity : ComponentActivity() {
             stateHolder?.showToast("当前设备不支持原生画中画", isError = true)
             return
         }
-        if (stateHolder?.uiState?.value?.route !is MobileRoute.Player) return
+        val holder = stateHolder ?: return
+        val st = holder.uiState.value
+        if (st.route !is MobileRoute.Player) return
+        // Re-enable video decoding when entering PiP from Audio-Only mode so the floating window
+        // never renders a solid black box.
+        if (st.audioOnlyMode) {
+            holder.toggleAudioOnlyMode()
+        }
         runCatching {
             enterPictureInPictureMode(buildPipParams(forceDisable = false))
         }
@@ -429,6 +464,20 @@ class MobileMainActivity : ComponentActivity() {
             return
         }
         runCatching { setPictureInPictureParams(buildPipParams(forceDisable = forceDisable)) }
+    }
+
+    private fun resolvePipAspectRatio(): Rational {
+        val raw = playerEngine?.state?.value?.videoResolution ?: return Rational(16, 9)
+        val sep = if ('×' in raw) '×' else 'x'
+        val parts = raw.split(sep)
+        if (parts.size != 2) return Rational(16, 9)
+        val w = parts[0].trim().toIntOrNull() ?: return Rational(16, 9)
+        val h = parts[1].trim().toIntOrNull() ?: return Rational(16, 9)
+        if (w <= 0 || h <= 0) return Rational(16, 9)
+        val ratio = w.toFloat() / h.toFloat()
+        // Android strictly requires PiP aspect ratio within [1/2.39, 2.39] (approx 0.42..2.39).
+        val clamped = ratio.coerceIn(0.45f, 2.35f)
+        return Rational((clamped * 1000).toInt(), 1000)
     }
 
     private fun buildPipParams(forceDisable: Boolean): PictureInPictureParams {
@@ -447,7 +496,7 @@ class MobileMainActivity : ComponentActivity() {
         val title = if (isPlaying) "暂停" else "播放"
         val action = RemoteAction(Icon.createWithResource(this, iconRes), title, title, toggleIntent)
         val builder = PictureInPictureParams.Builder()
-            .setAspectRatio(Rational(16, 9))
+            .setAspectRatio(resolvePipAspectRatio())
             .setActions(listOf(action))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val autoEnter = inPlayer &&

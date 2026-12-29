@@ -242,9 +242,10 @@ class AndroidAppUpdater(
                     }
                     finalFile
                 }
-            }.onFailure {
+            }.onFailure { err ->
                 runCatching { partFile.delete() }
                 runCatching { stagingFile.delete() }
+                if (err is CancellationException) throw err
             }
         }
 
