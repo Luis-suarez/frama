@@ -36,3 +36,4 @@ url.workspace = true
 
 [dev-dependencies]
 axum = { workspace = true, features = ["json"] }
+emby-api = { path = "../emby-api", features = ["allow-loopback-pairing-test"] }

@@ -1282,7 +1282,10 @@ private fun FilterChipButton(
     }
     Box(
         modifier = Modifier
-            .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+            .defaultMinSize(
+                minWidth = MobileTokens.MinTouchTarget,
+                minHeight = MobileTokens.MinTouchTarget,
+            )
             .clickable(onClick = onClick)
             .semantics {
                 role = Role.Tab
@@ -1317,7 +1320,10 @@ private fun RecentSearchActionChip(
 ) {
     Box(
         modifier = Modifier
-            .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+            .defaultMinSize(
+                minWidth = MobileTokens.MinTouchTarget,
+                minHeight = MobileTokens.MinTouchTarget,
+            )
             .clickable(onClick = onClick)
             .semantics {
                 role = Role.Button

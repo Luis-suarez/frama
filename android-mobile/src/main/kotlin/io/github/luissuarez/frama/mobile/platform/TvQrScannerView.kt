@@ -221,9 +221,9 @@ fun TvQrScannerView(
                                     runCatching { analysis.clearAnalyzer() }
                                     runCatching { cameraProvider.unbind(preview, analysis) }
                                 }
-                            }.onFailure { err ->
+                            }.onFailure {
                                 if (!disposed.get()) {
-                                    cameraError = "相机初始化失败（${err.javaClass.simpleName}），请直接填写下方电视配服地址"
+                                    cameraError = "相机初始化失败，请检查相机权限或直接填写下方电视配服地址"
                                 }
                             }
                         },

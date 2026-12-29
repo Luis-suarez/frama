@@ -20,6 +20,7 @@ import io.github.luissuarez.frama.domain.MediaLibraryView
 import io.github.luissuarez.frama.domain.MediaSourceSummary
 import io.github.luissuarez.frama.domain.MobileConfigImportReport
 import io.github.luissuarez.frama.domain.OfflineDownloadRecord
+import io.github.luissuarez.frama.domain.PlaybackFailureSampleInput
 import io.github.luissuarez.frama.domain.PlaybackSelectionMemoryInput
 import io.github.luissuarez.frama.domain.PlexDiscoveredServer
 import io.github.luissuarez.frama.domain.PlexPinInfo
@@ -41,6 +42,7 @@ import io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager
 import io.github.luissuarez.frama.mobile.platform.MobilePlaybackServiceBridge
 import io.github.luissuarez.frama.mobile.platform.MobilePreferencesStore
 import io.github.luissuarez.frama.mobile.platform.MobileUserSettings
+import io.github.luissuarez.frama.platform.AndroidDeviceCapabilityProbe
 import io.github.luissuarez.frama.platform.AppUpdater
 import io.github.luissuarez.frama.player.PlaybackPlan
 import io.github.luissuarez.frama.player.PlaybackSessionController
@@ -408,10 +410,35 @@ class MobileAppStateHolder(
                 }
             }
         }
-        // Observe playback ENDED on appScope (completely decoupled from Compose WindowRecomposer)
-        // so background audio-only listening auto-advances episodes / honors sleep timer even while locked.
+        // Observe playback ENDED & sanitized failure reports on appScope (completely decoupled
+        // from Compose WindowRecomposer) so background audio-only listening auto-advances episodes,
+        // honors sleep timer, and persists hardware/network failure diagnostics to Rust SQLite.
+        val cachedDeviceCapabilities by lazy { AndroidDeviceCapabilityProbe.probe(appContext) }
+        var lastRecordedFailureReportId = -1L
         scope.launch {
             playerEngine.state.collect { st ->
+                val report = st.lastFailureReport
+                if (report != null && report.reportId != lastRecordedFailureReportId) {
+                    lastRecordedFailureReportId = report.reportId
+                    val caps = cachedDeviceCapabilities
+                    sessionController.recordPlaybackFailureManaged(
+                        reportId = report.reportId,
+                        input = PlaybackFailureSampleInput(
+                            category = report.category,
+                            errorCode = report.errorCode,
+                            videoCodec = report.videoCodec,
+                            audioCodec = report.audioCodec,
+                            container = report.container,
+                            hdrFormat = report.hdrFormat,
+                            deviceAbi = caps.primaryAbi,
+                            memoryTier = caps.memoryTier.storageKey,
+                            androidSdk = caps.androidSdk,
+                            usedLocalRelay = report.usedLocalRelay,
+                            assLibassEnabled = report.assLibassEnabled,
+                            autoFrameRateEnabled = report.autoFrameRateEnabled,
+                        ),
+                    )
+                }
                 val activePlan = _uiState.value.activePlan
                 if (st.transport == TransportState.ENDED &&
                     _uiState.value.route is MobileRoute.Player &&
@@ -718,18 +745,26 @@ class MobileAppStateHolder(
         showToast(if (nextEnabled) "已开启仅 Wi-Fi 缓存保护" else "已允许 5G/移动网络缓存")
     }
 
+    fun clearParentalGateGrace() {
+        parentalGateGraceUntilMs = 0L
+    }
+
     fun requestProtectedAction(action: ParentalGateAction, targetId: String? = null) {
         val needsGate = _uiState.value.kidsModeActive || action == ParentalGateAction.MANAGE_PARENTAL_PIN
         if (!needsGate) {
             executeProtectedAction(action, targetId)
             return
         }
-        // Short 60s parent session grace window after unlocking Settings so parents adjusting
-        // multiple settings in Kids Mode don't solve a math/PIN challenge on every single tap.
-        // Exiting Kids Mode or managing PIN always requires explicit verification.
+        // Short 60s parent session grace window applies ONLY to low-risk Settings-tab actions while
+        // the parent remains inside Settings; leaving Settings, entering playback, or backgrounding
+        // immediately revokes grace. High-risk mutations (Exiting Kids Mode, PIN management,
+        // authorizing libraries, adding servers, or deleting offline caches) ALWAYS require explicit auth.
         val nowMs = System.currentTimeMillis()
-        val eligibleForGrace = action != ParentalGateAction.EXIT_KIDS_MODE &&
-            action != ParentalGateAction.MANAGE_PARENTAL_PIN
+        val currentlyInSettings = (_uiState.value.route as? MobileRoute.Tab)?.tab == MobileTopTab.SETTINGS
+        val eligibleForGrace = currentlyInSettings &&
+            (action == ParentalGateAction.MANAGE_SERVERS ||
+                action == ParentalGateAction.TOGGLE_WIFI_ONLY_DOWNLOAD ||
+                action == ParentalGateAction.OPEN_SETTINGS)
         if (eligibleForGrace && nowMs < parentalGateGraceUntilMs) {
             executeProtectedAction(action, targetId)
             return
@@ -796,10 +831,12 @@ class MobileAppStateHolder(
         }
         parentalGateFailCount = 0
         parentalGateLockoutUntilMs = 0L
-        parentalGateGraceUntilMs = if (gate.action == ParentalGateAction.EXIT_KIDS_MODE) {
-            0L
-        } else {
-            nowMs + 60_000L
+        parentalGateGraceUntilMs = when (gate.action) {
+            ParentalGateAction.OPEN_SETTINGS,
+            ParentalGateAction.MANAGE_SERVERS,
+            ParentalGateAction.TOGGLE_WIFI_ONLY_DOWNLOAD,
+            -> nowMs + 60_000L
+            else -> 0L
         }
         prefsStore.clearParentalGateThrottle()
         _uiState.update { it.copy(parentalGate = null) }
@@ -1004,6 +1041,9 @@ class MobileAppStateHolder(
     }
 
     private fun selectTabInternal(tab: MobileTopTab) {
+        if (tab != MobileTopTab.SETTINGS) {
+            parentalGateGraceUntilMs = 0L
+        }
         if (_uiState.value.route is MobileRoute.Player) {
             exitPlayer()
         }
@@ -1041,6 +1081,7 @@ class MobileAppStateHolder(
     }
 
     fun openDetail(itemId: String) {
+        parentalGateGraceUntilMs = 0L
         dismissTransientToastIfNonActionable()
         val current = _uiState.value.route
         val nextStack = if (current is MobileRoute.Player) {
@@ -2102,6 +2143,8 @@ class MobileAppStateHolder(
     fun startOfflineDownloadForDetail(
         episode: EpisodeItem? = null,
         selectedMediaSourceId: String? = null,
+        preferredSourceName: String? = null,
+        preferredSourceBadge: String? = null,
     ) {
         val det = _uiState.value.detail ?: return
         val server = _uiState.value.activeServer ?: return
@@ -2149,6 +2192,8 @@ class MobileAppStateHolder(
             seasonNumber = effectiveEpisode?.seasonNumber,
             episodeNumber = effectiveEpisode?.episodeNumber,
             initialResumePositionMs = effectiveEpisode?.resumePositionMs ?: det.resumePositionMs,
+            preferredSourceName = preferredSourceName,
+            preferredSourceBadge = preferredSourceBadge,
         )
         if (blockedMsg != null) {
             showToast(blockedMsg, isError = true)
@@ -2159,12 +2204,15 @@ class MobileAppStateHolder(
 
     /**
      * Batch-enqueue every uncached episode in the currently selected season for one-tap trip prep.
-     * Passes explicit [selectedMediaSourceId] for [primaryEpisodeId]; sibling episodes automatically
-     * inherit the user's chosen version name/badge via Rust Core series-level track memory.
+     * Passes explicit [selectedMediaSourceId] for [primaryEpisodeId] and explicit
+     * [preferredSourceName]/[preferredSourceBadge] for sibling episodes so multi-version selection
+     * has ZERO async SQLite write/read race AND works seamlessly in Kids Readonly Borrow mode.
      */
     fun startOfflineDownloadForSeason(
         primaryEpisodeId: String? = null,
         selectedMediaSourceId: String? = null,
+        preferredSourceName: String? = null,
+        preferredSourceBadge: String? = null,
     ) {
         val det = _uiState.value.detail ?: return
         val server = _uiState.value.activeServer ?: return
@@ -2205,6 +2253,8 @@ class MobileAppStateHolder(
                 seasonNumber = ep.seasonNumber,
                 episodeNumber = ep.episodeNumber,
                 initialResumePositionMs = ep.resumePositionMs,
+                preferredSourceName = preferredSourceName,
+                preferredSourceBadge = preferredSourceBadge,
             )
             if (blocked != null) {
                 firstBlocked = blocked
@@ -2360,6 +2410,7 @@ class MobileAppStateHolder(
         preferOfflineCache: Boolean = true,
         overrideResumePositionMs: Long? = null,
     ) {
+        parentalGateGraceUntilMs = 0L
         // When a verified completed offline cache exists for this exact item/episode (and user did
         // not pick a different media source), automatically play locally with zero cellular/Wi-Fi usage.
         val activeSrvId = _uiState.value.activeServer?.id
@@ -2608,7 +2659,10 @@ class MobileAppStateHolder(
         // (numerically sorted), then hydrate full server episode context asynchronously when online.
         val isEpisodeRecord = !latestRecord.episodeId.isNullOrBlank()
         val stSnapshot = _uiState.value
+        parentalGateGraceUntilMs = 0L
+        val sameServerActive = stSnapshot.activeServer?.id == latestRecord.serverId
         val matchingDetailEps = if (isEpisodeRecord &&
+            sameServerActive &&
             (stSnapshot.detail?.id == latestRecord.itemId || stSnapshot.detail?.seriesId == latestRecord.itemId) &&
             stSnapshot.detailEpisodes.isNotEmpty()
         ) {
@@ -2661,7 +2715,7 @@ class MobileAppStateHolder(
         } else {
             EpisodePlaybackContext()
         }
-        val initialSeasons = if (isEpisodeRecord && stSnapshot.detail?.id == latestRecord.itemId) {
+        val initialSeasons = if (isEpisodeRecord && sameServerActive && stSnapshot.detail?.id == latestRecord.itemId) {
             stSnapshot.detailSeasons
         } else {
             emptyList()
@@ -3089,12 +3143,34 @@ class MobileAppStateHolder(
 
     fun removeLocalSubtitleForActivePlayback(attachmentId: String) {
         val plan = _uiState.value.activePlan ?: return
+        val removedExternalId = "local-$attachmentId"
         localSubtitleStore.remove(attachmentId)
         val remaining = queryLocalSubtitlesForPlan(plan)
         val resumeMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
         val wasPlaying = playerEngine.state.value.playWhenReady
+        val curMem = plan.rememberedSelection
+        val cleanedMem = if (curMem != null &&
+            io.github.luissuarez.frama.player.normalizeSubtitleExternalId(curMem.subtitleExternalId) == removedExternalId
+        ) {
+            curMem.copy(
+                subtitleMode = null,
+                subtitleLanguage = null,
+                subtitleLabel = null,
+                subtitleCodec = null,
+                subtitleTrackIndex = null,
+                subtitleExternalId = null,
+            )
+        } else {
+            curMem
+        }
+        _uiState.value.playingOfflineRecord?.let { offlineRec ->
+            if (cleanedMem !== curMem && cleanedMem != null) {
+                prefsStore.saveOfflineTrackSelection(offlineRec.key, cleanedMem)
+            }
+        }
         val stripped = plan.copy(
-            externalSubtitles = plan.externalSubtitles.filterNot { it.id == "local-$attachmentId" },
+            externalSubtitles = plan.externalSubtitles.filterNot { it.id == removedExternalId },
+            rememberedSelection = cleanedMem,
         )
         _uiState.update { it.copy(activePlan = stripped, playerLocalSubtitles = remaining) }
         if (_uiState.value.playingOfflineRecord != null) {
@@ -3331,13 +3407,19 @@ class MobileAppStateHolder(
     }
 
     fun ensurePlayerSeasonsLoaded() {
-        val seriesId = _uiState.value.activePlan?.seriesId
-            ?: _uiState.value.episodeContext.seriesId
+        val st = _uiState.value
+        val offlineRec = st.playingOfflineRecord
+        if (offlineRec != null && st.activeServer?.id != offlineRec.serverId) {
+            // Never query a different active server with an offline record's seriesId (prevents cross-server ID collisions).
+            return
+        }
+        val seriesId = st.activePlan?.seriesId
+            ?: st.episodeContext.seriesId
             ?: return
-        if (_uiState.value.playerSeasons.isNotEmpty()) {
-            val curSeason = _uiState.value.playerSelectedSeasonId
-                ?: _uiState.value.playerSeasons.firstOrNull()?.id
-            if (_uiState.value.playerSeasonEpisodes.isEmpty() && curSeason != null) {
+        if (st.playerSeasons.isNotEmpty()) {
+            val curSeason = st.playerSelectedSeasonId
+                ?: st.playerSeasons.firstOrNull()?.id
+            if (st.playerSeasonEpisodes.isEmpty() && curSeason != null) {
                 selectPlayerSeason(curSeason)
             }
             return
@@ -3363,8 +3445,13 @@ class MobileAppStateHolder(
     }
 
     fun selectPlayerSeason(seasonId: String) {
-        val seriesId = _uiState.value.activePlan?.seriesId
-            ?: _uiState.value.episodeContext.seriesId
+        val st = _uiState.value
+        val offlineRec = st.playingOfflineRecord
+        if (offlineRec != null && st.activeServer?.id != offlineRec.serverId) {
+            return
+        }
+        val seriesId = st.activePlan?.seriesId
+            ?: st.episodeContext.seriesId
             ?: return
         val expectedPlaybackGen = playbackGen.get()
         val gen = playerSeasonGen.incrementAndGet()
@@ -3613,13 +3700,22 @@ class MobileAppStateHolder(
                         selectedLibraryId = null,
                         libraryItems = emptyList(),
                         libraryTotalCount = 0,
+                        libraryUnplayedOnly = false,
+                        libraryFavoritesOnly = false,
+                        libraryMinYear = null,
+                        libraryMaxYear = null,
+                        librarySelectedGenre = null,
+                        libraryAvailableGenres = emptyList(),
                         libraryError = null,
                         searchQuery = "",
                         searchLoading = false,
                         searchResults = emptyList(),
+                        searchError = null,
                         detail = null,
                         detailSeasons = emptyList(),
+                        selectedSeasonId = null,
                         detailEpisodes = emptyList(),
+                        personItems = emptyList(),
                         serverEndpoints = emptyList(),
                         routeProbeResults = emptyList(),
                         activeSheet = null,
@@ -3675,7 +3771,20 @@ class MobileAppStateHolder(
                         homeData = null,
                         selectedLibraryId = null,
                         libraryItems = emptyList(),
+                        libraryTotalCount = 0,
+                        libraryUnplayedOnly = false,
+                        libraryFavoritesOnly = false,
+                        libraryMinYear = null,
+                        libraryMaxYear = null,
+                        librarySelectedGenre = null,
+                        libraryAvailableGenres = emptyList(),
+                        libraryError = null,
+                        searchQuery = "",
+                        searchResults = emptyList(),
                         detail = null,
+                        detailSeasons = emptyList(),
+                        selectedSeasonId = null,
+                        detailEpisodes = emptyList(),
                         serverEndpoints = emptyList(),
                         routeProbeResults = emptyList(),
                         activeSheet = if (remaining.isEmpty()) MobileSheet.ADD_SERVER else it.activeSheet,
@@ -3797,6 +3906,10 @@ class MobileAppStateHolder(
                         libraryLoading = false,
                         libraryItems = emptyList(),
                         libraryTotalCount = 0,
+                        libraryUnplayedOnly = false,
+                        libraryFavoritesOnly = false,
+                        libraryMinYear = null,
+                        libraryMaxYear = null,
                         librarySelectedGenre = null,
                         libraryAvailableGenres = emptyList(),
                         libraryError = null,
@@ -4075,7 +4188,9 @@ class MobileAppStateHolder(
         }
         val normalized = if (channel == "github") "github" else "oci"
         prefsStore.updateSettings { it.copy(updateChannel = normalized) }
+        appUpdater.reset()
         _uiState.update { it.copy(updateInfo = null, updateError = null) }
+        checkForUpdates(manual = false)
     }
 
     fun checkForUpdates(manual: Boolean = true) {
@@ -4115,14 +4230,48 @@ class MobileAppStateHolder(
     private suspend fun refreshServersAndReload(active: ServerProfile) {
         val servers = repository.listServers()
         val caps = repository.getBackendCapabilities(active.serverKind)
-        _uiState.update {
-            it.copy(
+        val serverChanged = _uiState.value.activeServer?.id != active.id
+        homeGen.incrementAndGet()
+        libraryGen.incrementAndGet()
+        detailGen.incrementAndGet()
+        seasonGen.incrementAndGet()
+        searchGen.incrementAndGet()
+        personGen.incrementAndGet()
+        searchDebounceJob?.cancel()
+        searchDebounceJob = null
+        _uiState.update { cur ->
+            val shouldResetRoute = serverChanged &&
+                (cur.route is MobileRoute.Detail || cur.route is MobileRoute.Person)
+            cur.copy(
+                route = if (shouldResetRoute) MobileRoute.Tab(MobileTopTab.HOME) else cur.route,
+                backStack = if (shouldResetRoute) emptyList() else cur.backStack,
                 servers = servers,
                 activeServer = active,
                 capabilities = caps,
                 homeData = null,
+                homeError = null,
                 selectedLibraryId = null,
                 libraryItems = emptyList(),
+                libraryTotalCount = 0,
+                libraryUnplayedOnly = false,
+                libraryFavoritesOnly = false,
+                libraryMinYear = null,
+                libraryMaxYear = null,
+                librarySelectedGenre = null,
+                libraryAvailableGenres = emptyList(),
+                libraryError = null,
+                searchQuery = if (serverChanged) "" else cur.searchQuery,
+                searchLoading = false,
+                searchResults = if (serverChanged) emptyList() else cur.searchResults,
+                searchError = if (serverChanged) null else cur.searchError,
+                detail = if (serverChanged) null else cur.detail,
+                detailError = if (serverChanged) null else cur.detailError,
+                detailSeasons = if (serverChanged) emptyList() else cur.detailSeasons,
+                selectedSeasonId = if (serverChanged) null else cur.selectedSeasonId,
+                detailEpisodes = if (serverChanged) emptyList() else cur.detailEpisodes,
+                personItems = if (serverChanged) emptyList() else cur.personItems,
+                serverEndpoints = emptyList(),
+                routeProbeResults = emptyList(),
                 activeSheet = null,
             )
         }

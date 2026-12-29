@@ -316,10 +316,22 @@ class MobileMainActivity : ComponentActivity() {
                     }
                     if (uiState.route is MobileRoute.Player) {
                         val isLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                        val isTabletExpanded = windowSizeClass.widthSizeClass == WindowWidthSizeClass.Expanded &&
+                            windowSizeClass.heightSizeClass != WindowHeightSizeClass.Compact
                         if (uiState.screenLocked) {
                             if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_LOCKED) {
+                                val systemAutoRotateEnabled = runCatching {
+                                    android.provider.Settings.System.getInt(
+                                        contentResolver,
+                                        android.provider.Settings.System.ACCELEROMETER_ROTATION,
+                                        1,
+                                    ) != 0
+                                }.getOrDefault(true)
                                 orientationBeforeScreenLock = if (
-                                    requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED && isLand
+                                    requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED &&
+                                    isLand &&
+                                    !isTabletExpanded &&
+                                    !systemAutoRotateEnabled
                                 ) {
                                     ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                                 } else {
@@ -328,12 +340,10 @@ class MobileMainActivity : ComponentActivity() {
                                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
                             }
                         } else if (requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_LOCKED) {
-                            // Restore the pre-lock orientation (e.g. SENSOR_LANDSCAPE) so unlocking
-                            // while lying on side with system portrait-lock enabled NEVER snaps back to portrait.
+                            // Restore the exact pre-lock orientation (UNSPECIFIED on tablets and
+                            // auto-rotate phones; SENSOR_LANDSCAPE only when phone portrait-lock is active).
                             requestedOrientation = orientationBeforeScreenLock
                         }
-                        val isTabletExpanded = windowSizeClass.widthSizeClass == WindowWidthSizeClass.Expanded &&
-                            windowSizeClass.heightSizeClass != WindowHeightSizeClass.Compact
                         setImmersiveSystemBars(isTabletExpanded || isLand)
                     } else {
                         clearPortraitHoldOrientationListener()
@@ -511,6 +521,11 @@ class MobileMainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        // Immediately revoke any active Kids Mode parental-gate grace window on backgrounding
+        // so handing the phone/tablet to a child NEVER leaves a 60s bypass window open.
+        if (!isChangingConfigurations) {
+            stateHolder?.clearParentalGateGrace()
+        }
         val st = stateHolder?.uiState?.value
         // Strictly narrow background continuation in onStop() to Audio-Only listening mode.
         // Active floating PiP stays in PAUSED (never triggers onStop); entering onStop while

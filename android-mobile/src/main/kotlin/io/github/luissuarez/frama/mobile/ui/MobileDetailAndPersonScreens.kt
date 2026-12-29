@@ -89,8 +89,8 @@ fun MobileDetailScreen(
     onPlay: (itemId: String, mediaSourceId: String?) -> Unit,
     onToggleFavorite: () -> Unit,
     onTogglePlayed: () -> Unit,
-    onDownloadItem: (EpisodeItem?, String?) -> Unit,
-    onDownloadSeason: (primaryEpisodeId: String?, selectedMediaSourceId: String?) -> Unit,
+    onDownloadItem: (EpisodeItem?, String?, String?, String?) -> Unit,
+    onDownloadSeason: (primaryEpisodeId: String?, selectedMediaSourceId: String?, preferredSourceName: String?, preferredSourceBadge: String?) -> Unit,
     onRememberSource: (itemId: String, seriesId: String?, source: MediaSourceSummary) -> Unit = { _, _, _ -> },
     onOpenOfflineManager: () -> Unit,
     onSelectSeason: (seriesId: String, seasonId: String) -> Unit,
@@ -204,7 +204,12 @@ fun MobileDetailScreen(
         if (effectiveOfflineRecForAction?.status == OfflineDownloadStatus.COMPLETED) {
             onOpenOfflineManager()
         } else {
-            onDownloadItem(primaryEpisode, if (userExplicitlySelectedSource) selectedSourceId else null)
+            onDownloadItem(
+                primaryEpisode,
+                if (userExplicitlySelectedSource) selectedSourceId else null,
+                if (userExplicitlySelectedSource) activeSource?.name else null,
+                if (userExplicitlySelectedSource) activeSource?.videoBadge else null,
+            )
         }
     }
     val handleSelectSource: (MediaSourceSummary) -> Unit = { src ->
@@ -226,11 +231,21 @@ fun MobileDetailScreen(
         if (epCachedSameSource) {
             onOpenOfflineManager()
         } else {
-            onDownloadItem(ep, epSourceId)
+            onDownloadItem(
+                ep,
+                epSourceId,
+                if (userExplicitlySelectedSource) activeSource?.name else null,
+                if (userExplicitlySelectedSource) activeSource?.videoBadge else null,
+            )
         }
     }
     val handleDownloadSeason: () -> Unit = {
-        onDownloadSeason(primaryEpisode?.id, if (userExplicitlySelectedSource) selectedSourceId else null)
+        onDownloadSeason(
+            primaryEpisode?.id,
+            if (userExplicitlySelectedSource) selectedSourceId else null,
+            if (userExplicitlySelectedSource) activeSource?.name else null,
+            if (userExplicitlySelectedSource) activeSource?.videoBadge else null,
+        )
     }
 
     Box(
@@ -971,7 +986,10 @@ private fun DetailSeasonsSection(
                     val selected = s.id == selectedSeasonId
                     Box(
                         modifier = Modifier
-                            .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                            .defaultMinSize(
+                                minWidth = MobileTokens.MinTouchTarget,
+                                minHeight = MobileTokens.MinTouchTarget,
+                            )
                             .clickable { onSelectSeason(seriesId, s.id) }
                             .semantics {
                                 role = Role.Tab

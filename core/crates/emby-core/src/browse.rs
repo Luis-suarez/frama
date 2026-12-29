@@ -58,7 +58,7 @@ impl EmbyCore {
         }
         if input.server_kind == ServerKind::Plex && effective_password.trim().is_empty() {
             return Err(CoreError::InvalidInput {
-                detail: "推送 Plex 服务器至电视端时必须提供有效 X-Plex-Token（或先在本机登录同一 Plex 服务器后直接推送）".to_string(),
+                detail: "推送 Plex 服务器至电视端时必须提供有效 Plex 访问令牌（或先在本机登录同一 Plex 服务器后直接推送）".to_string(),
             });
         }
         let clean_tv_proxy =

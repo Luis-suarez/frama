@@ -510,4 +510,80 @@ class MobileUnitTests {
         val merged = MobileAppStateHolder.interleaveLibraryBatches(listOf(movies, series))
         assertEquals(listOf("m1", "s1", "m2", "s2"), merged.map { it.id })
     }
+
+    @Test
+    fun matchPreferredOfflineMediaSourceIdInheritsLightweightEditionAcrossEpisodes() {
+        val sources = listOf(
+            io.github.luissuarez.frama.domain.MediaSourceSummary(
+                id = "ep3-4k",
+                name = "4K REMUX 原盘",
+                container = "mkv",
+                sizeBytes = 25_000_000_000L,
+                bitrate = 65_000_000L,
+                videoBadge = "4K · HEVC · HDR10",
+                supportsDirectPlay = true,
+                supportsDirectStream = true,
+            ),
+            io.github.luissuarez.frama.domain.MediaSourceSummary(
+                id = "ep3-1080",
+                name = "移动轻量版",
+                container = "mp4",
+                sizeBytes = 1_400_000_000L,
+                bitrate = 4_500_000L,
+                videoBadge = "1080p · H264",
+                supportsDirectPlay = true,
+                supportsDirectStream = true,
+            ),
+        )
+        assertEquals(
+            "ep3-1080",
+            MobileOfflineDownloadManager.matchPreferredOfflineMediaSourceId(
+                sources = sources,
+                preferredName = "移动轻量版",
+                preferredBadge = "1080p · H264",
+            ),
+        )
+        // Badge-only fallback when episode filenames differ slightly
+        assertEquals(
+            "ep3-1080",
+            MobileOfflineDownloadManager.matchPreferredOfflineMediaSourceId(
+                sources = sources,
+                preferredName = "S01E01.1080p.WEB",
+                preferredBadge = "1080p · H264",
+            ),
+        )
+        // Unmatched preference falls back cleanly to null (Rust default resolution)
+        assertNull(
+            MobileOfflineDownloadManager.matchPreferredOfflineMediaSourceId(
+                sources = sources,
+                preferredName = "720p 老旧版",
+                preferredBadge = "720p · AV1",
+            ),
+        )
+    }
+
+    @Test
+    fun classifyHttp416ResumeActionPromotesExactFullPartAndRestartsOversizedPart() {
+        assertEquals(
+            MobileOfflineDownloadManager.Http416ResumeAction.PROMOTE_COMPLETE,
+            MobileOfflineDownloadManager.classifyHttp416ResumeAction(
+                resumeOffset = 10_485_760L,
+                contentRangeTotal = 10_485_760L,
+            ),
+        )
+        assertEquals(
+            MobileOfflineDownloadManager.Http416ResumeAction.RESTART_FROM_ZERO,
+            MobileOfflineDownloadManager.classifyHttp416ResumeAction(
+                resumeOffset = 12_000_000L,
+                contentRangeTotal = 10_485_760L,
+            ),
+        )
+        assertEquals(
+            MobileOfflineDownloadManager.Http416ResumeAction.RESTART_FROM_ZERO,
+            MobileOfflineDownloadManager.classifyHttp416ResumeAction(
+                resumeOffset = 5_000_000L,
+                contentRangeTotal = null,
+            ),
+        )
+    }
 }

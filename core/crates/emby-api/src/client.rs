@@ -2853,7 +2853,7 @@ pub(crate) async fn parse_json_response<T: serde::de::DeserializeOwned>(
     })
 }
 
-fn is_allowed_lan_pairing_ip(ip: std::net::IpAddr) -> bool {
+fn is_allowed_lan_pairing_ip_with_loopback(ip: std::net::IpAddr, allow_loopback: bool) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let octets = v4.octets();
@@ -2863,18 +2863,31 @@ fn is_allowed_lan_pairing_ip(ip: std::net::IpAddr) -> bool {
             !v4.is_unspecified()
                 && !v4.is_broadcast()
                 && !v4.is_link_local()
-                && (v4.is_private() || v4.is_loopback() || is_tailscale_cgnat)
+                && (v4.is_private() || (allow_loopback && v4.is_loopback()) || is_tailscale_cgnat)
         }
         std::net::IpAddr::V6(v6) => {
             if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                return is_allowed_lan_pairing_ip(std::net::IpAddr::V4(mapped_v4));
+                return is_allowed_lan_pairing_ip_with_loopback(
+                    std::net::IpAddr::V4(mapped_v4),
+                    allow_loopback,
+                );
             }
             let segs = v6.segments();
             let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
             let is_ula = (segs[0] & 0xfe00) == 0xfc00 && !is_aws_imds_v6;
-            !v6.is_unspecified() && (v6.is_loopback() || is_ula)
+            !v6.is_unspecified() && ((allow_loopback && v6.is_loopback()) || is_ula)
         }
     }
+}
+
+fn is_allowed_lan_pairing_ip(ip: std::net::IpAddr) -> bool {
+    // Production builds strictly block loopback targets so phone->TV LAN pairing can never
+    // reach local loopback services on the phone itself; unit & integration tests opt in via
+    // dev-dependency feature `allow-loopback-pairing-test` for local axum mock TV servers.
+    is_allowed_lan_pairing_ip_with_loopback(
+        ip,
+        cfg!(any(test, feature = "allow-loopback-pairing-test")),
+    )
 }
 
 #[cfg(test)]
@@ -3859,6 +3872,13 @@ mod tests {
             assert!(
                 is_allowed_lan_pairing_ip(ip),
                 "expected private LAN/Tailscale IP {allowed} to be allowed"
+            );
+        }
+        for blocked_prod_loopback in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let ip: IpAddr = blocked_prod_loopback.parse().unwrap();
+            assert!(
+                !is_allowed_lan_pairing_ip_with_loopback(ip, false),
+                "production LAN pairing guard must reject loopback {blocked_prod_loopback}"
             );
         }
         for blocked in [

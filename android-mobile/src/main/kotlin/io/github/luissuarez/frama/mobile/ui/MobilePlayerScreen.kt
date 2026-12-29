@@ -359,8 +359,15 @@ fun MobilePlayerScreen(
     }
     val horizontalChromeEnd = horizontalChromeStart
     val systemGestureInsets = WindowInsets.systemGestures.asPaddingValues()
+    // In portrait embedded 16:9 stage (~219dp tall), the video box sits BELOW the status bar
+    // and far ABOVE the bottom navigation gesture bar — reserving full-screen top/bottom system
+    // insets would carve >35% dead zone out of the video area. Keep a compact 12dp edge guard.
     val topEdgeGuardPx = with(density) {
-        maxOf(systemGestureInsets.calculateTopPadding(), statusTop, 28.dp).toPx()
+        if (isFullCinemaStage) {
+            maxOf(systemGestureInsets.calculateTopPadding(), statusTop, 28.dp).toPx()
+        } else {
+            12.dp.toPx()
+        }
     }
     val leftEdgeGuardPx = with(density) {
         maxOf(systemGestureInsets.calculateStartPadding(layoutDirection), 28.dp).toPx()
@@ -369,7 +376,11 @@ fun MobilePlayerScreen(
         maxOf(systemGestureInsets.calculateEndPadding(layoutDirection), 28.dp).toPx()
     }
     val bottomEdgeGuardPx = with(density) {
-        maxOf(systemGestureInsets.calculateBottomPadding(), 24.dp).toPx()
+        if (isFullCinemaStage) {
+            maxOf(systemGestureInsets.calculateBottomPadding(), 24.dp).toPx()
+        } else {
+            12.dp.toPx()
+        }
     }
 
     fun bumpControls() {
@@ -914,8 +925,10 @@ fun MobilePlayerScreen(
                 )
             }
 
-            // 5-second undo capsule after automatic intro skip
-            if (uiState.lastIntroSkipPositionMs != null && !uiState.screenLocked && !uiState.isInPipMode && activeSideSheet == null && errText == null) {
+            // 5-second undo capsule after automatic intro skip (full-screen stage only;
+            // portrait embedded 16:9 hosts the undo capsule inside the companion header below so
+            // it NEVER obscures center video or subtitles on compact 219dp video frames).
+            if (isFullCinemaStage && uiState.lastIntroSkipPositionMs != null && !uiState.screenLocked && !uiState.isInPipMode && activeSideSheet == null && errText == null) {
                 Row(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
@@ -965,17 +978,17 @@ fun MobilePlayerScreen(
             // Light-translucent player chrome (CENTER 60%-70% COMPLETELY CLEAR, ZERO SCRIM!)
             if (controlsVisible && !uiState.screenLocked && !uiState.isInPipMode && activeSideSheet == null && errText == null) {
                 // Top soft exponential gradient framed cleanly inside active video bounds (zero black-bar step).
-                // On phone landscape: 62dp top + 92dp bottom = 154dp total so central 0%-scrim region is >= 60.5% (62.6% on 411dp Pixel 7).
+                // On phone landscape: 72dp top + 90dp bottom = 162dp total so central 0%-scrim region stays >= 60.6% (411dp Pixel 7).
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
                         .padding(top = topVideoPadDp, start = sideVideoPadDp, end = sideVideoPadDp)
-                        .height(if (isTablet) 92.dp else if (isFullCinemaStage) 62.dp else 44.dp)
+                        .height(if (isTablet) 92.dp else if (isFullCinemaStage) 72.dp else 44.dp)
                         .background(
                             Brush.verticalGradient(
-                                0.0f to if (isFullCinemaStage) Color(0x7A000000) else Color(0x5C000000),
-                                0.52f to if (isFullCinemaStage) Color(0x24000000) else Color(0x18000000),
+                                0.0f to if (isFullCinemaStage) Color(0x88000000) else Color(0x5C000000),
+                                0.56f to if (isFullCinemaStage) Color(0x36000000) else Color(0x18000000),
                                 1.0f to Color.Transparent,
                             ),
                         ),
@@ -1045,11 +1058,11 @@ fun MobilePlayerScreen(
                                         uiState.activeServer?.name.orEmpty()
                                     }
                                     if (subtitleBadge.isNotBlank()) {
-                                        CinemaDualShadowText(
+                                        MobileSpecPill(
                                             text = subtitleBadge,
-                                            fontSize = 11.5.sp,
-                                            color = Color(0xF5FFFFFF),
-                                            maxLines = 1,
+                                            textColor = Color(0xF5FFFFFF),
+                                            backgroundColor = Color(0xB312121A),
+                                            borderColor = Color(0x45FFFFFF),
                                         )
                                     }
                                 }
@@ -1104,7 +1117,7 @@ fun MobilePlayerScreen(
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .padding(bottom = topVideoPadDp, start = sideVideoPadDp, end = sideVideoPadDp)
-                        .height(if (isTablet) 128.dp else if (isFullCinemaStage) 92.dp else 64.dp)
+                        .height(if (isTablet) 128.dp else if (isFullCinemaStage) 90.dp else 64.dp)
                         .background(
                             if (isFullCinemaStage) {
                                 Brush.verticalGradient(
@@ -2059,7 +2072,23 @@ private fun PortraitPlayerCompanionPanel(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    if (plan != null && (plan.introStartMs != null || plan.outroStartMs != null)) {
+                    if (uiState.lastIntroSkipPositionMs != null && !uiState.screenLocked) {
+                        Row(
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                                .testTag("btn_undo_intro_skip")
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color(0xFF14141C))
+                                .border(1.dp, Color(0x99F5C542), RoundedCornerShape(999.dp))
+                                .clickable(onClick = stateHolder::undoIntroSkip)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text("已跳过片头", fontSize = 12.sp, color = MobileTokens.TextPrimary)
+                            Text("撤销", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = MobileTokens.AccentGold)
+                        }
+                    } else if (plan != null && (plan.introStartMs != null || plan.outroStartMs != null)) {
                         PortraitHeaderSkipPillLeaf(
                             plan = plan,
                             fallbackDurationMs = playerState.durationMs.takeIf { it > 0L } ?: plan.durationMs ?: 0L,
@@ -2197,7 +2226,10 @@ private fun PortraitPlayerCompanionPanel(
                                 val selected = sn.id == uiState.playerSelectedSeasonId
                                 Box(
                                     modifier = Modifier
-                                        .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                                        .defaultMinSize(
+                                            minWidth = MobileTokens.MinTouchTarget,
+                                            minHeight = MobileTokens.MinTouchTarget,
+                                        )
                                         .clickable { stateHolder.selectPlayerSeason(sn.id) }
                                         .semantics {
                                             role = Role.Tab
@@ -2948,7 +2980,18 @@ private fun PlayerSideFloatingCard(
                                 onRight = { stateHolder.playerEngine.setSubtitleOffsetMs(playerState.subtitleOffsetMs + 500L) },
                             )
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                                    .clickable(role = Role.Switch) {
+                                        stateHolder.updateCorePreferences {
+                                            it.copy(enableAssLibass = !playerState.assLibassEnabled)
+                                        }
+                                    }
+                                    .semantics(mergeDescendants = true) {
+                                        stateDescription =
+                                            if (playerState.assLibassEnabled) "已开启特效字幕原生渲染" else "已关闭特效字幕原生渲染"
+                                    },
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
@@ -2959,6 +3002,7 @@ private fun PlayerSideFloatingCard(
                                         stateHolder.updateCorePreferences { it.copy(enableAssLibass = enabled) }
                                     },
                                     label = "特效字幕原生渲染开关",
+                                    interactive = false,
                                 )
                             }
                             Text("标准字幕外观与字号", fontSize = 11.sp, color = MobileTokens.TextMuted)

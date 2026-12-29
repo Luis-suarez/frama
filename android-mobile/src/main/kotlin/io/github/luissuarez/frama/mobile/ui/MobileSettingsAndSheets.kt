@@ -346,6 +346,10 @@ private fun SettingsSwitchRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .defaultMinSize(minHeight = 60.dp)
+                .clickable(enabled = enabled, role = Role.Switch) { onCheckedChange(!checked) }
+                .semantics(mergeDescendants = true) {
+                    stateDescription = if (checked) "已开启" else "已关闭"
+                }
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -359,7 +363,13 @@ private fun SettingsSwitchRow(
                 )
                 Text(text = subtitle, fontSize = 12.sp, color = MobileTokens.TextMuted)
             }
-            MobileToggleSwitch(checked = checked, onCheckedChange = onCheckedChange, label = title, enabled = enabled)
+            MobileToggleSwitch(
+                checked = checked,
+                onCheckedChange = onCheckedChange,
+                label = title,
+                enabled = enabled,
+                interactive = false,
+            )
         }
     }
 }
@@ -1677,7 +1687,7 @@ private fun AddServerSheetContent(
                                 stateHolder.showToast("已接入 Plex：${srv.name}")
                             }.onFailure { err ->
                                 busy = false
-                                feedback = false to redactSensitiveText(err.message ?: "连接 Plex 失败，请检查地址与 Token")
+                                feedback = false to redactSensitiveText(err.message ?: "连接 Plex 失败，请检查地址与访问令牌")
                             }
                         }
                     },
@@ -2134,7 +2144,10 @@ private fun PushToTvSheetLayout(
                                     val picked = srv.id == selectedSourceServerId
                                     Box(
                                         modifier = Modifier
-                                            .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                                            .defaultMinSize(
+                                                minWidth = MobileTokens.MinTouchTarget,
+                                                minHeight = MobileTokens.MinTouchTarget,
+                                            )
                                             .clickable {
                                                 selectedSourceServerId = srv.id
                                                 serverKind = srv.serverKind

@@ -494,9 +494,11 @@ private fun MobileRouteContent(
             onPlay = { itemId, sourceId -> stateHolder.playItem(itemId, sourceId) },
             onToggleFavorite = stateHolder::toggleDetailFavorite,
             onTogglePlayed = stateHolder::toggleDetailPlayed,
-            onDownloadItem = { ep, sourceId -> stateHolder.startOfflineDownloadForDetail(ep, sourceId) },
-            onDownloadSeason = { primaryEpId, sourceId ->
-                stateHolder.startOfflineDownloadForSeason(primaryEpId, sourceId)
+            onDownloadItem = { ep, sourceId, preferredName, preferredBadge ->
+                stateHolder.startOfflineDownloadForDetail(ep, sourceId, preferredName, preferredBadge)
+            },
+            onDownloadSeason = { primaryEpId, sourceId, preferredName, preferredBadge ->
+                stateHolder.startOfflineDownloadForSeason(primaryEpId, sourceId, preferredName, preferredBadge)
             },
             onRememberSource = stateHolder::rememberDetailMediaSource,
             onOpenOfflineManager = { stateHolder.openSheet(MobileSheet.OFFLINE_MANAGER) },
@@ -699,6 +701,16 @@ private fun TabletNavigationRail(
                             tint = if (selected) MobileTokens.TextPrimary else MobileTokens.TextSecondary,
                             size = 21.dp,
                         )
+                        if (tab == MobileTopTab.SETTINGS && uiState.updateInfo?.hasUpdate == true) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 4.dp, end = 12.dp)
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(MobileTokens.AccentGold),
+                            )
+                        }
                     }
                     Spacer(Modifier.height(4.dp))
                     Text(

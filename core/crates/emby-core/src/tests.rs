@@ -7937,3 +7937,17 @@ fn offline_source_picker_inherits_series_remembered_lightweight_version_and_skip
     assert_eq!(markers.intro_end_ms, Some(90_000));
     assert_eq!(markers.outro_start_ms, Some(2_400_000));
 }
+
+#[test]
+fn resolve_update_route_labels_official_github_releases_accurately() {
+    use crate::preferences::{resolve_update_route, GITHUB_LATEST_RELEASE_URL};
+
+    let (_, proxy, label) = resolve_update_route(Some(GITHUB_LATEST_RELEASE_URL)).unwrap();
+    assert!(proxy.is_none());
+    assert_eq!(label, "GitHub Releases");
+
+    let (_, custom_proxy, custom_label) =
+        resolve_update_route(Some("http://192.168.1.10:8080/update/latest.json")).unwrap();
+    assert!(custom_proxy.is_none());
+    assert_eq!(custom_label, "局域网 / 自定义源");
+}

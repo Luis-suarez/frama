@@ -192,6 +192,13 @@ class FramaMediaPlaybackService : MediaSessionService() {
         }
     }
 
+    private fun cancelFallbackNotification() {
+        runCatching {
+            val nm = getSystemService(android.app.NotificationManager::class.java)
+            nm?.cancel(FALLBACK_NOTIFICATION_ID)
+        }
+    }
+
     companion object {
         internal const val EXTRA_ENSURE_FOREGROUND = "ensure_foreground"
         private const val FALLBACK_CHANNEL_ID = "frama_media_playback_fallback"
@@ -233,6 +240,7 @@ class FramaMediaPlaybackService : MediaSessionService() {
         mediaSession = session
         if (session != null) {
             runCatching { addSession(session) }
+            cancelFallbackNotification()
         }
     }
 
@@ -243,6 +251,7 @@ class FramaMediaPlaybackService : MediaSessionService() {
         }
         mediaSession = null
         boundPlayer = null
+        cancelFallbackNotification()
         stopSelf()
     }
 
@@ -257,6 +266,7 @@ class FramaMediaPlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        cancelFallbackNotification()
         MobilePlaybackServiceBridge.unregisterService(this)
         mediaSession?.let { runCatching { it.release() } }
         mediaSession = null

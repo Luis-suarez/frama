@@ -563,7 +563,14 @@ pub(crate) fn resolve_update_route(
     let parsed = Url::parse(raw).map_err(|e| CoreError::InvalidInput {
         detail: format!("更新源地址无效：{e}"),
     })?;
+    let host_lower = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
     let path_lower = parsed.path().to_ascii_lowercase();
+    let is_official_github = (host_lower == "api.github.com"
+        && path_lower.starts_with("/repos/luis-suarez/frama/releases"))
+        || (host_lower == "github.com" && path_lower.starts_with("/luis-suarez/frama/releases"));
+    if is_official_github {
+        return Ok((parsed, None, "GitHub Releases"));
+    }
     let is_direct_manifest = path_lower.ends_with(".json")
         || path_lower.contains("/releases/latest")
         || path_lower.contains("/update");
