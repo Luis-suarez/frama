@@ -249,6 +249,8 @@ class MobileEndToEndInstrumentedTest {
 
     @Test
     fun verifyPhoneFullProductionFlowAndBrightMkvPlayback() {
+        // Pre-grant POST_NOTIFICATIONS so Android 14 permission dialog never occludes unattended UI assertions
+        runShellCommandFully("pm grant io.github.luissuarez.frama android.permission.POST_NOTIFICATIONS")
         // Confirm baseline fontScale is cleanly 1.0 before any captures
         val baselineScale = composeRule.activity.resources.configuration.fontScale
         assertTrue("Expected baseline fontScale ~1.0, got $baselineScale", baselineScale in 0.95f..1.05f)
@@ -329,11 +331,19 @@ class MobileEndToEndInstrumentedTest {
         }
         captureStage("phone_17_person", settleMs = 800L)
         composeRule.runOnUiThread { holder.navigateBack() }
-        waitUntil(6_000L) { holder.uiState.value.detail?.id == "neon-rain" }
+        waitUntil(10_000L) {
+            holder.uiState.value.detail?.id == "neon-rain" && holder.uiState.value.detailEpisodes.isNotEmpty()
+        }
 
         // 5. Real disk offline download + real offline playback + resume persistence verification
         composeRule.onNodeWithTag("btn_detail_offline").performClick()
-        waitUntil(25_000L) {
+        waitUntil(
+            timeoutMs = 25_000L,
+            diagnostic = {
+                val recs = holder.offlineManager.recordsForProfile(holder.uiState.value.activeProfile.id)
+                "offline records=${recs.map { "${it.itemId}/${it.episodeId}:${it.status}:${it.downloadedBytes}/${it.totalBytes}:${it.errorMessage}" }}"
+            },
+        ) {
             val recs = holder.offlineManager.recordsForProfile(holder.uiState.value.activeProfile.id)
             recs.any { it.status == OfflineDownloadStatus.COMPLETED }
         }

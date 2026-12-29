@@ -1177,23 +1177,35 @@ class MobileAppStateHolder(
         val det = _uiState.value.detail ?: return
         val server = _uiState.value.activeServer ?: return
         val profile = _uiState.value.activeProfile
+        val effectiveEpisode = episode ?: if (det.itemType.equals("Series", ignoreCase = true)) {
+            val eps = _uiState.value.detailEpisodes
+            eps.firstOrNull { it.resumePositionMs > 5_000L }
+                ?: eps.firstOrNull { (it.playedPercentage ?: 0.0) < 95.0 }
+                ?: eps.firstOrNull()
+        } else {
+            null
+        }
+        if (det.itemType.equals("Series", ignoreCase = true) && effectiveEpisode == null) {
+            showToast("正在加载分集列表，请稍候再试")
+            return
+        }
         onRequestNotificationPermission()
         // Normalize ALL Episode-context downloads (whether downloading the Episode detail itself OR
         // another episode from the season list below it) so the 4-tuple isolation key ALWAYS anchors
         // on the parent Series id (`seriesId::episodeId`).
         val isDetailAnEpisode = det.itemType.equals("Episode", ignoreCase = true) && !det.seriesId.isNullOrBlank()
         val normalizedItemId = if (isDetailAnEpisode) det.seriesId!! else det.id
-        val normalizedEpisodeId = episode?.id ?: if (isDetailAnEpisode) det.id else null
+        val normalizedEpisodeId = effectiveEpisode?.id ?: if (isDetailAnEpisode) det.id else null
         val normalizedTitle = det.title
         val normalizedSubtitle = when {
-            episode != null -> {
-                val s = episode.seasonNumber ?: 1
-                val e = episode.episodeNumber ?: 1
-                "S${s}E${e} · ${episode.title}"
+            effectiveEpisode != null -> {
+                val s = effectiveEpisode.seasonNumber ?: 1
+                val e = effectiveEpisode.episodeNumber ?: 1
+                "S${s}E${e} · ${effectiveEpisode.title}"
             }
             else -> null
         }
-        val effectiveMediaSourceId = if (episode == null) {
+        val effectiveMediaSourceId = if (effectiveEpisode == null) {
             selectedMediaSourceId?.takeIf { it.isNotBlank() }
                 ?: det.preferredMediaSourceId
                 ?: det.mediaSources.firstOrNull()?.id
@@ -1208,8 +1220,8 @@ class MobileAppStateHolder(
             mediaSourceId = effectiveMediaSourceId,
             title = normalizedTitle,
             subtitle = normalizedSubtitle,
-            posterUrl = episode?.posterUrl ?: det.posterUrl,
-            durationMs = episode?.durationMs ?: det.durationMs,
+            posterUrl = effectiveEpisode?.posterUrl ?: det.posterUrl,
+            durationMs = effectiveEpisode?.durationMs ?: det.durationMs,
         )
         if (blockedMsg != null) {
             showToast(blockedMsg, isError = true)
