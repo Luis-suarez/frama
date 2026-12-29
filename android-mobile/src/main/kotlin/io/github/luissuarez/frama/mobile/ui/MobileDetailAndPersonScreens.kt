@@ -32,6 +32,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -39,6 +40,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -236,8 +238,8 @@ fun MobileDetailScreen(
                     DetailCoreActions(
                         detail = detail,
                         primaryEpisode = primaryEpisode,
-                        canFavorite = uiState.capabilities.supportsFavoriteToggle,
-                        canMarkPlayed = uiState.capabilities.supportsPlayedToggle,
+                        canFavorite = !uiState.kidsBorrowingPersonalServer && uiState.capabilities.supportsFavoriteToggle,
+                        canMarkPlayed = !uiState.kidsBorrowingPersonalServer && uiState.capabilities.supportsPlayedToggle,
                         offlineRecord = itemOfflineRec,
                         onPlay = {
                             // Never pass a Series-level mediaSourceId into an Episode playback call;
@@ -352,7 +354,7 @@ fun MobileDetailScreen(
                         }
                     }
 
-                    if (detail.people.isNotEmpty() && uiState.capabilities.supportsPersonCredits) {
+                    if (detail.people.isNotEmpty() && uiState.capabilities.supportsPersonCredits && !uiState.kidsBorrowingPersonalServer) {
                         item(key = "cast") {
                             DetailCastSection(detail.people, onOpenPerson)
                         }
@@ -366,8 +368,16 @@ fun MobileDetailScreen(
                 }
             }
         } else {
-            // Phone full-bleed single-column detail layout with smooth negative overlap & navBar clearance
+            // Phone full-bleed single-column detail layout with smooth negative overlap,
+            // sticky scrolled obsidian top bar + status-bar guard, and navBar clearance.
+            val phoneListState = rememberLazyListState()
+            val showStickyHeader by remember {
+                derivedStateOf {
+                    phoneListState.firstVisibleItemIndex > 0 || phoneListState.firstVisibleItemScrollOffset > 220
+                }
+            }
             LazyColumn(
+                state = phoneListState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(bottom = navBottom + 36.dp),
             ) {
@@ -400,14 +410,6 @@ fun MobileDetailScreen(
                                     ),
                                 ),
                         )
-                        MobileCircleIconButton(
-                            icon = MobileIcon.BACK,
-                            contentDescription = "返回上一页",
-                            onClick = onBack,
-                            modifier = Modifier
-                                .align(Alignment.TopStart)
-                                .padding(top = statusTop + 10.dp, start = 16.dp),
-                        )
                     }
                 }
 
@@ -430,8 +432,8 @@ fun MobileDetailScreen(
                         DetailCoreActions(
                             detail = detail,
                             primaryEpisode = primaryEpisode,
-                            canFavorite = uiState.capabilities.supportsFavoriteToggle,
-                            canMarkPlayed = uiState.capabilities.supportsPlayedToggle,
+                            canFavorite = !uiState.kidsBorrowingPersonalServer && uiState.capabilities.supportsFavoriteToggle,
+                            canMarkPlayed = !uiState.kidsBorrowingPersonalServer && uiState.capabilities.supportsPlayedToggle,
                             offlineRecord = itemOfflineRec,
                             onPlay = {
                                 onPlay(primaryPlayTargetId, if (isSeriesObject) null else selectedSourceId)
@@ -487,7 +489,7 @@ fun MobileDetailScreen(
                             )
                         }
 
-                        if (detail.people.isNotEmpty() && uiState.capabilities.supportsPersonCredits) {
+                        if (detail.people.isNotEmpty() && uiState.capabilities.supportsPersonCredits && !uiState.kidsBorrowingPersonalServer) {
                             DetailCastSection(detail.people, onOpenPerson)
                         }
 
@@ -495,6 +497,54 @@ fun MobileDetailScreen(
                             DetailTechSpecBand(detail, activeSource)
                         }
                     }
+                }
+            }
+
+            // Sticky top bar aligned with android-mobile.html: transparent over Hero, solid obsidian + title when scrolled
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .background(if (showStickyHeader) Color(0xF20A0A0E) else Color.Transparent),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(
+                            top = statusTop + 8.dp,
+                            bottom = 8.dp,
+                            start = 16.dp,
+                            end = 16.dp,
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    MobileCircleIconButton(
+                        icon = MobileIcon.BACK,
+                        contentDescription = "返回上一页",
+                        onClick = onBack,
+                        containerColor = if (showStickyHeader) Color.Transparent else Color(0xCC0E0E14),
+                        borderColor = if (showStickyHeader) Color.Transparent else MobileTokens.Hairline,
+                    )
+                    if (showStickyHeader) {
+                        Text(
+                            text = detail.title,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MobileTokens.TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                if (showStickyHeader) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(MobileTokens.HairlineSubtle),
+                    )
                 }
             }
 
@@ -730,6 +780,10 @@ private fun SourceSummaryCard(
                                 RoundedCornerShape(10.dp),
                             )
                             .clickable { onSelectSource(candidate) }
+                            .semantics {
+                                role = Role.RadioButton
+                                this.selected = selected
+                            }
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,

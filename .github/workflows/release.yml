@@ -93,8 +93,9 @@ jobs:
                 unzip -Z1 "${SPLIT}" | grep -Fx "lib/${abi}/${so}" >/dev/null
               done
             done
+            UNIV_ENTRIES="$(unzip -Z1 "${UNIV}")"
             for forbidden_abi in armeabi mips mips64 x86; do
-              if unzip -Z1 "${UNIV}" | grep -q "^lib/${forbidden_abi}/"; then
+              if printf '%s\n' "${UNIV_ENTRIES}" | grep -Eq "^lib/${forbidden_abi}/"; then
                 echo "ERROR: unexpected ABI lib/${forbidden_abi}/ bundled in ${UNIV}"
                 exit 1
               fi

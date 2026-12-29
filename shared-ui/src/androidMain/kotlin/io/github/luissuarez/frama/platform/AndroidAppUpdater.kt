@@ -79,6 +79,14 @@ class AndroidAppUpdater(
             )
             return
         }
+        if (!downloadUrl.startsWith("https://", ignoreCase = true)) {
+            _state.value = UpdateInstallState(
+                phase = UpdateInstallPhase.ERROR,
+                versionLabel = update.latestVersion,
+                message = "更新直链必须使用 HTTPS 加密传输，已拒绝不安全下载",
+            )
+            return
+        }
         if (!hasValidSha256Hex(update.apkSha256)) {
             _state.value = UpdateInstallState(
                 phase = UpdateInstallPhase.ERROR,

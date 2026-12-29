@@ -30,6 +30,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
@@ -85,7 +86,7 @@ fun MobileHomeScreen(
     onConfigureKidsLibraries: () -> Unit,
     onExitKidsMode: () -> Unit,
     onOpenDetail: (String) -> Unit,
-    onQuickPlay: (String) -> Unit,
+    onQuickPlay: (itemId: String, itemType: String) -> Unit,
     onOpenLibrary: (String) -> Unit,
     onRetryHome: () -> Unit,
 ) {
@@ -180,6 +181,13 @@ fun MobileHomeScreen(
         list
     }
 
+    val homeListState = rememberLazyListState()
+    val showStatusBarScrim by remember {
+        derivedStateOf {
+            homeListState.firstVisibleItemIndex > 0 || homeListState.firstVisibleItemScrollOffset > 40
+        }
+    }
+
     PullToRefreshBox(
         isRefreshing = uiState.homeLoading && homeData != null,
         onRefresh = onRetryHome,
@@ -189,6 +197,7 @@ fun MobileHomeScreen(
             .testTag("screen_home"),
     ) {
         LazyColumn(
+            state = homeListState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = if (isTablet) navBottom + 32.dp else 28.dp),
         ) {
@@ -310,7 +319,7 @@ fun MobileHomeScreen(
                                 MobileContinueWatchingCard(
                                     item = card,
                                     onClick = { onOpenDetail(card.id) },
-                                    onQuickPlay = { onQuickPlay(card.id) },
+                                    onQuickPlay = { onQuickPlay(card.id, card.itemType) },
                                 )
                             }
                         }
@@ -391,6 +400,23 @@ fun MobileHomeScreen(
                 }
             }
         }
+
+        // Persistent top status-bar collision guard gradient when user scrolls past the Hero stage
+        if (showStatusBarScrim && statusTop > 0.dp) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .height(statusTop + 18.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to MobileTokens.Bg,
+                            0.68f to Color(0xEB070709),
+                            1.0f to Color.Transparent,
+                        ),
+                    ),
+            )
+        }
     }
 }
 
@@ -405,7 +431,7 @@ private fun HomeHeroStage(
     onOpenServerSwitcher: () -> Unit,
     onOpenOfflineManager: () -> Unit,
     onOpenDetail: (String) -> Unit,
-    onQuickPlay: (String) -> Unit,
+    onQuickPlay: (itemId: String, itemType: String) -> Unit,
 ) {
     val heroHeight = if (isTablet) 368.dp else 432.dp
     val server = uiState.activeServer
@@ -652,7 +678,7 @@ private fun HomeHeroStage(
                     MobilePrimaryCtaButton(
                         text = ctaLabel,
                         icon = MobileIcon.PLAY,
-                        onClick = { onQuickPlay(hero.id) },
+                        onClick = { onQuickPlay(hero.id, hero.itemType) },
                         modifier = Modifier.testTag("btn_hero_play"),
                     )
                     MobileTonalButton(
@@ -901,6 +927,7 @@ fun MobileLibraryScreen(
                 if (uiState.capabilities.supportsYearFilter) {
                     val recentYearSelected = uiState.libraryMinYear == 2020 && uiState.libraryMaxYear == null
                     val decade2010Selected = uiState.libraryMinYear == 2010 && uiState.libraryMaxYear == 2019
+                    val classicSelected = uiState.libraryMinYear == null && uiState.libraryMaxYear == 2009
                     FilterChipButton(
                         label = "2020+",
                         selected = recentYearSelected,
@@ -913,6 +940,14 @@ fun MobileLibraryScreen(
                         accentGold = true,
                         onClick = {
                             if (decade2010Selected) onSelectYearRange(null, null) else onSelectYearRange(2010, 2019)
+                        },
+                    )
+                    FilterChipButton(
+                        label = "2009及更早",
+                        selected = classicSelected,
+                        accentGold = true,
+                        onClick = {
+                            if (classicSelected) onSelectYearRange(null, null) else onSelectYearRange(null, 2009)
                         },
                     )
                 }
@@ -930,12 +965,12 @@ fun MobileLibraryScreen(
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
-                        .width(44.dp)
+                        .width(28.dp)
                         .height(48.dp)
                         .background(
                             Brush.horizontalGradient(
                                 0.0f to Color.Transparent,
-                                0.65f to MobileTokens.Bg.copy(alpha = 0.84f),
+                                0.72f to MobileTokens.Bg.copy(alpha = 0.92f),
                                 1.0f to MobileTokens.Bg,
                             ),
                         ),

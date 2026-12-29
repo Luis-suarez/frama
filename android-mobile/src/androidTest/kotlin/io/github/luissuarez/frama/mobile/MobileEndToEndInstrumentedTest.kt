@@ -354,7 +354,8 @@ class MobileEndToEndInstrumentedTest {
         assertTrue("Offline cached media file must exist on disk", diskFile.isFile)
         assertTrue("Offline cached media file must be > 100KB", diskFile.length() > 100_000L)
 
-        // Verify tapping Play directly from Detail on a cached episode automatically plays locally (zero data!)
+        // Verify tapping Play directly from Detail on a cached episode automatically plays locally
+        // (zero data!) AND inherits the cloud resume timestamp (~10s) instead of resetting to 00:00!
         composeRule.onNodeWithTag("btn_detail_play").performClick()
         waitUntil(18_000L) {
             val st = engine.state.value
@@ -371,7 +372,10 @@ class MobileEndToEndInstrumentedTest {
                 holder.uiState.value.episodeContext.nextEpisode != null,
         )
         Thread.sleep(2_500L)
-        assertTrue("Offline playback position must advance > 1500ms", engine.currentPositionMs() > 1_500L)
+        assertTrue(
+            "Offline playback MUST inherit cloud resume (>=9000ms) instead of resetting to 00:00 (actual=${engine.currentPositionMs()})",
+            engine.currentPositionMs() >= 9_000L,
+        )
         composeRule.runOnUiThread { holder.exitPlayer() }
         waitUntil(8_000L) {
             engine.state.value.transport == TransportState.IDLE && engine.currentExoPlayer() == null
@@ -380,8 +384,8 @@ class MobileEndToEndInstrumentedTest {
             .recordsForProfile(holder.uiState.value.activeProfile.id)
             .first { it.key == completedRec.key }
         assertTrue(
-            "Offline lastPositionMs must persist on exit (actual=${persistedRec.lastPositionMs})",
-            persistedRec.lastPositionMs > 1_000L,
+            "Offline lastPositionMs must preserve/advance beyond cloud resume on exit (actual=${persistedRec.lastPositionMs})",
+            persistedRec.lastPositionMs >= 9_000L,
         )
 
         // Re-open offline playback and confirm it resumes from persisted position
@@ -389,7 +393,7 @@ class MobileEndToEndInstrumentedTest {
         waitUntil(18_000L) {
             val st = engine.state.value
             (st.transport == TransportState.PLAYING || st.transport == TransportState.READY) &&
-                engine.currentPositionMs() > 1_000L
+                engine.currentPositionMs() >= 8_500L
         }
         composeRule.runOnUiThread { holder.exitPlayer() }
         waitUntil(8_000L) {

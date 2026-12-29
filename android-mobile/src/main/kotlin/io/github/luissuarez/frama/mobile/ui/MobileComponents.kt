@@ -415,23 +415,32 @@ fun MobilePrimaryCtaButton(
     enabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
+    val bgColor = if (enabled) MobileTokens.CtaFill else Color(0x1FFFFFFF)
+    val fgColor = if (enabled) MobileTokens.CtaText else Color(0x61F4F4F8)
     Row(
         modifier = modifier
             .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
             .clip(RoundedCornerShape(999.dp))
-            .background(if (enabled) MobileTokens.CtaFill else Color(0x66FFFFFF))
+            .background(bgColor)
+            .then(
+                if (!enabled) {
+                    Modifier.border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(999.dp))
+                } else {
+                    Modifier
+                },
+            )
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 20.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
         if (icon != null) {
-            MobileVectorIcon(icon, MobileTokens.CtaText, size = 17.dp)
+            MobileVectorIcon(icon, fgColor, size = 17.dp)
             Spacer(Modifier.width(8.dp))
         }
         Text(
             text = text,
-            color = MobileTokens.CtaText,
+            color = fgColor,
             fontSize = 14.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,

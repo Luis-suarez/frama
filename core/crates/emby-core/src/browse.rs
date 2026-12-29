@@ -43,9 +43,22 @@ impl EmbyCore {
                 detail: "推送非 Plex 服务器时登录用户名不能为空".to_string(),
             });
         }
-        if input.server_kind == ServerKind::Plex && input.password.trim().is_empty() {
+        let mut effective_password = input.password;
+        if input.server_kind == ServerKind::Plex && effective_password.trim().is_empty() {
+            // Seamlessly reuse the active logged-in Plex server's encrypted token inside Rust Core
+            // (never exposing plaintext tokens to Kotlin UI) when pushing the same Plex server to TV.
+            if let Ok(active) = self.require_active_server().await {
+                if ServerKind::from_storage_key(&active.server_type) == ServerKind::Plex
+                    && active.base_url.trim_end_matches('/') == clean_server_url
+                    && !active.access_token.trim().is_empty()
+                {
+                    effective_password = active.access_token;
+                }
+            }
+        }
+        if input.server_kind == ServerKind::Plex && effective_password.trim().is_empty() {
             return Err(CoreError::InvalidInput {
-                detail: "推送 Plex 服务器至电视端时必须提供有效 X-Plex-Token".to_string(),
+                detail: "推送 Plex 服务器至电视端时必须提供有效 X-Plex-Token（或先在本机登录同一 Plex 服务器后直接推送）".to_string(),
             });
         }
         let clean_tv_proxy =
@@ -61,7 +74,7 @@ impl EmbyCore {
             ("server_kind", input.server_kind.as_storage_key()),
             ("server_url", clean_server_url.as_str()),
             ("username", clean_username.as_str()),
-            ("password", input.password.as_str()),
+            ("password", effective_password.as_str()),
             ("display_name", display_name.as_str()),
             ("proxy_url", proxy_field.as_str()),
         ];

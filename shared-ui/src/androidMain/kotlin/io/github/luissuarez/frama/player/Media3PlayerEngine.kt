@@ -2060,12 +2060,16 @@ internal fun isAllowedWhitelistedLocalFilePath(
     if (!scheme.equals("file", ignoreCase = true)) return false
     val path = rawPath?.takeIf { it.isNotBlank() } ?: return false
     val targetCanonical = runCatching { File(path).canonicalPath }.getOrNull() ?: return false
-    val canonicalName = File(targetCanonical).name.lowercase(Locale.ROOT)
-    if (canonicalName.endsWith(".json") || canonicalName.endsWith(".tmp")) return false
-    return allowedRoots.any { root ->
+    val targetFile = File(targetCanonical)
+    val canonicalName = targetFile.name.lowercase(Locale.ROOT)
+    if (canonicalName.endsWith(".json") || canonicalName.endsWith(".tmp") || canonicalName.endsWith(".part")) {
+        return false
+    }
+    val insideAllowed = allowedRoots.any { root ->
         val rootCanonical = runCatching { root.canonicalPath }.getOrNull() ?: return@any false
         targetCanonical.startsWith(rootCanonical + File.separator)
     }
+    return insideAllowed && targetFile.isFile
 }
 
 @OptIn(UnstableApi::class)

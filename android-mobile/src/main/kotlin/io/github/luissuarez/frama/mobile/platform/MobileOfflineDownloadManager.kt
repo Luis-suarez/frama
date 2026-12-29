@@ -177,6 +177,7 @@ class MobileOfflineDownloadManager(
         durationMs: Long?,
         seasonNumber: Int? = null,
         episodeNumber: Int? = null,
+        initialResumePositionMs: Long = 0L,
     ): String? {
         val wifiOnly = prefsStore.settings.value.wifiOnlyDownload
         if (wifiOnly && MobileNetworkHelper.isOnMeteredCellular(appContext)) {
@@ -188,7 +189,15 @@ class MobileOfflineDownloadManager(
 
         val key = offlineIsolationKey(profileId, serverId, itemId, episodeId)
         val existing = _records.value[key]
-        if (existing?.status == OfflineDownloadStatus.COMPLETED && File(existing.localFilePath).isFile) {
+        val existingFile = existing?.localFilePath?.let(::File)
+        if (existing?.status == OfflineDownloadStatus.COMPLETED &&
+            existingFile != null &&
+            isWithinBaseDir(existingFile) &&
+            existingFile.isFile
+        ) {
+            if (initialResumePositionMs > existing.lastPositionMs) {
+                updatePlaybackProgress(key, initialResumePositionMs)
+            }
             return null
         }
         if (activeJobs[key]?.isActive == true) {
@@ -199,10 +208,12 @@ class MobileOfflineDownloadManager(
         val finalFile = File(baseDir, "$fileSlug.media")
         val partFile = File(baseDir, "$fileSlug.media.part")
         val existingPartBytes = partFile.takeIf { it.isFile }?.length() ?: 0L
+        val safeInitialResume = initialResumePositionMs.coerceAtLeast(0L)
 
         val initialRecord = existing?.copy(
             status = OfflineDownloadStatus.DOWNLOADING,
             downloadedBytes = existingPartBytes,
+            lastPositionMs = maxOf(existing.lastPositionMs, safeInitialResume),
             seasonNumber = seasonNumber ?: existing.seasonNumber,
             episodeNumber = episodeNumber ?: existing.episodeNumber,
             pausedByWifiPolicy = false,
@@ -220,6 +231,7 @@ class MobileOfflineDownloadManager(
             localFilePath = finalFile.absolutePath,
             downloadedBytes = existingPartBytes,
             durationMs = durationMs,
+            lastPositionMs = safeInitialResume,
             seasonNumber = seasonNumber,
             episodeNumber = episodeNumber,
             status = OfflineDownloadStatus.DOWNLOADING,
@@ -503,7 +515,10 @@ class MobileOfflineDownloadManager(
         upsertRecord(current.copy(lastPositionMs = clamped), persist = true)
     }
 
-    fun buildOfflinePlaybackPlan(record: OfflineDownloadRecord): PlaybackPlan? {
+    fun buildOfflinePlaybackPlan(
+        record: OfflineDownloadRecord,
+        overrideResumePositionMs: Long? = null,
+    ): PlaybackPlan? {
         val mediaFile = File(record.localFilePath)
         if (!isWithinBaseDir(mediaFile) || !mediaFile.isFile || mediaFile.length() <= 0L) return null
         val subMetaByPath = record.localSubtitleEntries.associateBy { it.localFilePath }
@@ -527,9 +542,10 @@ class MobileOfflineDownloadManager(
             )
         }
         val isEpisode = !record.episodeId.isNullOrBlank()
+        val effectivePosMs = overrideResumePositionMs?.coerceAtLeast(0L) ?: record.lastPositionMs
         val safeResumeMs = record.durationMs?.let { dur ->
-            if (dur > 10_000L && record.lastPositionMs >= dur - 3_000L) 0L else record.lastPositionMs
-        } ?: record.lastPositionMs
+            if (dur > 10_000L && effectivePosMs >= dur - 3_000L) 0L else effectivePosMs
+        } ?: effectivePosMs
         return PlaybackPlan(
             itemId = if (isEpisode) record.episodeId!! else record.itemId,
             title = if (!record.subtitle.isNullOrBlank()) "${record.title} · ${record.subtitle}" else record.title,

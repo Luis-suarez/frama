@@ -12,6 +12,8 @@ import io.github.luissuarez.frama.mobile.platform.LocalSubtitleStore
 import io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager
 import io.github.luissuarez.frama.mobile.platform.MobilePlaybackServiceBridge
 import io.github.luissuarez.frama.mobile.platform.MobilePreferencesStore
+import io.github.luissuarez.frama.mobile.ui.MobileAppStateHolder
+import io.github.luissuarez.frama.platform.AndroidAppUpdater
 import io.github.luissuarez.frama.platform.AndroidNetworkMonitor
 import io.github.luissuarez.frama.platform.FramaImageLoader
 import io.github.luissuarez.frama.player.Media3PlayerEngine
@@ -20,6 +22,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -64,6 +67,15 @@ class FramaMobileApplication : Application() {
     private var sharedSessionController: PlaybackSessionController? = null
 
     @Volatile
+    private var sharedAppUpdater: AndroidAppUpdater? = null
+
+    @Volatile
+    private var sharedStateHolder: MobileAppStateHolder? = null
+
+    @Volatile
+    private var sharedStateHolderScope: CoroutineScope? = null
+
+    @Volatile
     var uiNetworkRestoredListener: ((resumedDownloads: Int) -> Unit)? = null
 
     override fun onCreate() {
@@ -98,15 +110,78 @@ class FramaMobileApplication : Application() {
         ).also { sharedSessionController = it }
     }
 
+    fun getOrCreateAppUpdater(): AndroidAppUpdater = synchronized(playerLock) {
+        sharedAppUpdater ?: AndroidAppUpdater(
+            context = applicationContext,
+            isMobileDevice = true,
+        ).also { sharedAppUpdater = it }
+    }
+
+    /**
+     * Process-hosted [MobileAppStateHolder] so background audio-only listening keeps sleep timer,
+     * 12s progress heartbeats, ENDED episode auto-advance, and lockscreen controls alive even if
+     * the system or user destroys MobileMainActivity — and seamlessly restores the live Player
+     * route when reopening from the notification bar.
+     */
+    fun getOrCreateStateHolder(
+        repository: RustEmbyRepository,
+        offlineManager: MobileOfflineDownloadManager,
+        engine: Media3PlayerEngine,
+        controller: PlaybackSessionController,
+        updater: AndroidAppUpdater,
+    ): Pair<MobileAppStateHolder, Boolean> = synchronized(playerLock) {
+        val existing = sharedStateHolder
+        if (existing != null) {
+            return@synchronized existing to false
+        }
+        val holderScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        sharedStateHolderScope = holderScope
+        val created = MobileAppStateHolder(
+            appContext = applicationContext,
+            repository = repository,
+            playerEngine = engine,
+            sessionController = controller,
+            appUpdater = updater,
+            prefsStore = prefsStore,
+            offlineManager = offlineManager,
+            localSubtitleStore = localSubtitleStore,
+            appVersion = BuildConfig.VERSION_NAME,
+            scope = holderScope,
+            onActiveServerChanged = {
+                applicationIoScope.launch {
+                    try {
+                        val auth = repository.getActiveServerAuthContext()
+                        FramaImageLoader.updateActiveAuthContext(auth)
+                        repository.flushOfflinePlaybackEvents()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                    }
+                }
+            },
+        )
+        sharedStateHolder = created
+        created to true
+    }
+
     fun releaseSharedPlayerResources() {
         val engine: Media3PlayerEngine?
         val controller: PlaybackSessionController?
+        val holderScope: CoroutineScope?
+        val updater: AndroidAppUpdater?
         synchronized(playerLock) {
             engine = sharedPlayerEngine
             controller = sharedSessionController
+            holderScope = sharedStateHolderScope
+            updater = sharedAppUpdater
             sharedPlayerEngine = null
             sharedSessionController = null
+            sharedStateHolder = null
+            sharedStateHolderScope = null
+            sharedAppUpdater = null
         }
+        holderScope?.cancel()
+        updater?.cancel()
         MobilePlaybackServiceBridge.setKeepAliveForAudioTransition(false)
         MobilePlaybackServiceBridge.attachPlayer(applicationContext, null)
         controller?.finishSession(releaseEngine = true)

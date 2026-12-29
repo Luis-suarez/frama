@@ -643,6 +643,10 @@ private fun SettingsOfflineAndCellularCard(
                             RoundedCornerShape(12.dp),
                         )
                         .clickable { stateHolder.updateCellularQuality(tier) }
+                        .semantics {
+                            role = Role.RadioButton
+                            this.selected = selected
+                        }
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -740,7 +744,13 @@ private fun SettingsPlaybackCard(
                 append(" · ")
                 append(if (uiState.mobileSettings.hasParentalPin) "已设 4 位 PIN" else "当前使用算术锁")
             },
-            onClick = { stateHolder.openKidsLibraryAuthSheet() },
+            onClick = {
+                if (uiState.mobileSettings.hasParentalPin) {
+                    stateHolder.requestProtectedAction(ParentalGateAction.MANAGE_PARENTAL_PIN)
+                } else {
+                    stateHolder.openKidsLibraryAuthSheet()
+                }
+            },
             testTagName = "row_kids_library_auth",
         )
     }
@@ -1141,6 +1151,10 @@ private fun SpaceCardOption(
                 RoundedCornerShape(14.dp),
             )
             .clickable(onClick = onClick)
+            .semantics {
+                role = Role.RadioButton
+                this.selected = selected
+            }
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1198,9 +1212,10 @@ private fun AddServerSheetContent(
         ) {
             if (scanning) {
                 androidx.compose.material3.CircularProgressIndicator(
-                    modifier = Modifier.size(13.dp),
-                    strokeWidth = 1.6.dp,
+                    modifier = Modifier.size(14.dp),
+                    strokeWidth = 1.8.dp,
                     color = MobileTokens.AccentGold,
+                    trackColor = Color(0x38F5C542),
                 )
             }
             Text(
@@ -1495,10 +1510,27 @@ private fun OfflineManagerSheetContent(
             fontSize = 12.5.sp,
             color = MobileTokens.TextSecondary,
         )
-        MobileSpecPill(
-            text = if (uiState.mobileSettings.wifiOnlyDownload) "仅 Wi-Fi 缓存" else "允许 5G 缓存",
-            textColor = if (uiState.mobileSettings.wifiOnlyDownload) MobileTokens.Success else MobileTokens.AccentGold,
-        )
+        val wifiOnly = uiState.mobileSettings.wifiOnlyDownload
+        Box(
+            modifier = Modifier
+                .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                .clickable {
+                    val next = !wifiOnly
+                    stateHolder.updateWifiOnlyDownload(next)
+                    stateHolder.showToast(if (next) "已开启仅 Wi-Fi 缓存保护" else "已允许 5G/移动网络缓存")
+                }
+                .semantics {
+                    role = Role.Switch
+                    contentDescription = if (wifiOnly) "仅 Wi-Fi 缓存，点按切换为允许 5G" else "允许 5G 缓存，点按切换为仅 Wi-Fi"
+                },
+            contentAlignment = Alignment.CenterEnd,
+        ) {
+            MobileSpecPill(
+                text = if (wifiOnly) "仅 Wi-Fi 缓存" else "允许 5G 缓存",
+                textColor = if (wifiOnly) MobileTokens.Success else MobileTokens.AccentGold,
+                borderColor = if (wifiOnly) Color(0x664ADE80) else Color(0x73F5C542),
+            )
+        }
     }
 
     if (records.isEmpty()) {
@@ -1641,6 +1673,12 @@ private fun PushToTvSheetLayout(
         val low = serverUrl.trim().lowercase()
         "://127.0.0.1" in low || "://localhost" in low || "://[::1]" in low
     }
+    val canReuseActivePlexToken = remember(serverKind, serverUrl, active) {
+        serverKind == ServerKind.PLEX &&
+            active != null &&
+            active.serverKind == ServerKind.PLEX &&
+            active.baseUrl.trim().trimEnd('/').equals(serverUrl.trim().trimEnd('/'), ignoreCase = true)
+    }
 
     Column(
         modifier = Modifier
@@ -1724,8 +1762,12 @@ private fun PushToTvSheetLayout(
                 MobileTextField(
                     value = password,
                     onValueChange = { password = it },
-                    label = "密码 / 访问令牌",
-                    placeholder = "请输入登录密码或令牌",
+                    label = if (serverKind == ServerKind.PLEX) "Plex 令牌（同服可留空自动复用）" else "密码 / 访问令牌",
+                    placeholder = if (canReuseActivePlexToken) {
+                        "已登录本机 Plex，留空将自动安全复用令牌"
+                    } else {
+                        "请输入登录密码或令牌"
+                    },
                     isPassword = true,
                 )
 
@@ -1781,7 +1823,8 @@ private fun PushToTvSheetLayout(
             MobilePrimaryCtaButton(
                 text = if (pushing) "正在推送至客厅电视…" else "一键推送配置给客厅电视",
                 icon = MobileIcon.SHARE,
-                enabled = !pushing && tvPairUrl.isNotBlank() && serverUrl.isNotBlank() && username.isNotBlank(),
+                enabled = !pushing && tvPairUrl.isNotBlank() && serverUrl.isNotBlank() &&
+                    (username.isNotBlank() || canReuseActivePlexToken),
                 onClick = {
                     pushing = true
                     feedback = null
@@ -1790,7 +1833,7 @@ private fun PushToTvSheetLayout(
                             pairUrl = tvPairUrl,
                             serverKind = serverKind,
                             serverUrl = serverUrl,
-                            username = username,
+                            username = username.ifBlank { if (serverKind == ServerKind.PLEX) "Plex" else "" },
                             password = password,
                             displayName = displayName,
                             optionalTvProxy = if (includeTvProxy) tvProxyDraft else null,

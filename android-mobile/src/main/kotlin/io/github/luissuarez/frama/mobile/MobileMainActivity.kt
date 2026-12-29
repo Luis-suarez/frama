@@ -177,7 +177,23 @@ class MobileMainActivity : ComponentActivity() {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
-                    val handled = stateHolder?.navigateBack() == true
+                    val holder = stateHolder
+                    val st = holder?.uiState?.value
+                    val isPhoneLandscapePlayer = st?.route is MobileRoute.Player &&
+                        st.activeSheet == null &&
+                        st.parentalGate == null &&
+                        resources.configuration.smallestScreenWidthDp < 600 &&
+                        resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                    if (isPhoneLandscapePlayer) {
+                        if (st.screenLocked) {
+                            holder.showToast("屏幕已锁定，请先点按解锁")
+                        } else {
+                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                            setImmersiveSystemBars(false)
+                        }
+                        return
+                    }
+                    val handled = holder?.navigateBack() == true
                     if (!handled) {
                         finish()
                     }
@@ -187,14 +203,7 @@ class MobileMainActivity : ComponentActivity() {
 
         val app = application as FramaMobileApplication
         val engine = app.getOrCreatePlayerEngine().also { playerEngine = it }
-
-        val updater = AndroidAppUpdater(
-            context = applicationContext,
-            isMobileDevice = true,
-        ).also { appUpdater = it }
-
-        val prefsStore = app.prefsStore
-        val localSubStore = app.localSubtitleStore
+        val updater = app.getOrCreateAppUpdater().also { appUpdater = it }
         val discovery = LanServerDiscoveryManager(applicationContext, appScope).also { lanDiscovery = it }
 
         setContent {
@@ -213,31 +222,14 @@ class MobileMainActivity : ComponentActivity() {
                     }
                     val controller = app.getOrCreateSessionController(repo, engine)
                         .also { sessionController = it }
-                    val holder = MobileAppStateHolder(
-                        appContext = applicationContext,
+                    val (holder, isFreshHolder) = app.getOrCreateStateHolder(
                         repository = repo,
-                        playerEngine = engine,
-                        sessionController = controller,
-                        appUpdater = updater,
-                        prefsStore = prefsStore,
                         offlineManager = offlineManager,
-                        localSubtitleStore = localSubStore,
-                        appVersion = BuildConfig.VERSION_NAME,
-                        scope = appScope,
-                        onActiveServerChanged = {
-                            app.applicationIoScope.launch {
-                                try {
-                                    val auth = repo.getActiveServerAuthContext()
-                                    FramaImageLoader.updateActiveAuthContext(auth)
-                                    if (auth != null) {
-                                        repo.flushOfflinePlaybackEvents()
-                                    }
-                                } catch (ce: kotlinx.coroutines.CancellationException) {
-                                    throw ce
-                                } catch (_: Throwable) {
-                                }
-                            }
-                        },
+                        engine = engine,
+                        controller = controller,
+                        updater = updater,
+                    )
+                    holder.attachActivityCallbacks(
                         onPlaybackExitSync = {
                             // Synchronously disable auto-PiP and restore system screen brightness
                             // before exitPlayer() finishes so Home/Detail never inherit player overrides.
@@ -252,7 +244,9 @@ class MobileMainActivity : ComponentActivity() {
                         },
                     )
                     stateHolder = holder
-                    holder.bootstrap()
+                    if (isFreshHolder) {
+                        holder.bootstrap()
+                    }
                     readyHolder = holder
                 } catch (ce: kotlinx.coroutines.CancellationException) {
                     throw ce
@@ -269,8 +263,10 @@ class MobileMainActivity : ComponentActivity() {
                 val playerUi by engine.state.collectAsState()
 
                 // Keep screen awake ONLY while actively playing video; release on pause, exit, or audio-only.
+                // Also lock current orientation while screenLock is active so lying on side never flips out of landscape.
                 LaunchedEffect(
                     uiState.route,
+                    uiState.screenLocked,
                     playerUi.transport,
                     playerUi.playWhenReady,
                     playerUi.videoResolution,
@@ -287,6 +283,11 @@ class MobileMainActivity : ComponentActivity() {
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     }
                     if (uiState.route is MobileRoute.Player) {
+                        if (uiState.screenLocked) {
+                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
+                        } else if (requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_LOCKED) {
+                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                        }
                         val isTabletExpanded = windowSizeClass.widthSizeClass == WindowWidthSizeClass.Expanded &&
                             windowSizeClass.heightSizeClass != WindowHeightSizeClass.Compact
                         val isLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -307,18 +308,10 @@ class MobileMainActivity : ComponentActivity() {
                             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                             setImmersiveSystemBars(true)
                         } else {
-                            // Explicitly return phone to portrait then unlock sensor so user can
-                            // immediately exit landscape without fighting a locked sensor state.
+                            // Hold portrait cleanly until user leaves player or taps fullscreen again
+                            // so holding the phone horizontally never snaps back into landscape 350ms later.
                             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                             setImmersiveSystemBars(false)
-                            appScope.launch {
-                                delay(350L)
-                                if (stateHolder?.uiState?.value?.route is MobileRoute.Player &&
-                                    resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
-                                ) {
-                                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                                }
-                            }
                         }
                     },
                     onRequestEnterPip = { enterMobilePipIfEligible() },
@@ -409,11 +402,12 @@ class MobileMainActivity : ComponentActivity() {
         app.uiNetworkRestoredListener = null
         lanDiscovery?.close()
         lanDiscovery = null
-        appUpdater?.cancel()
-        appUpdater = null
+
+        val holder = stateHolder
+        holder?.detachActivityCallbacks()
 
         val keepAudioAlive = !isChangingConfigurations &&
-            stateHolder?.shouldKeepAudioPlaybackAliveInBackground() == true
+            holder?.shouldKeepAudioPlaybackAliveInBackground() == true
         if (!keepAudioAlive && !isChangingConfigurations) {
             val controller = sessionController
             controller?.finishSession(releaseEngine = true)
@@ -425,6 +419,7 @@ class MobileMainActivity : ComponentActivity() {
             }
             app.releaseSharedPlayerResources()
         }
+        appUpdater = null
         playerEngine = null
         sessionController = null
         resetWindowBrightnessToSystem()
@@ -432,7 +427,8 @@ class MobileMainActivity : ComponentActivity() {
         appScope.cancel()
         appIoScope.cancel()
         // Repository, process network monitor, offline download manager, and (when audio-only
-        // background listening is active) the Media3 engine remain hosted in FramaMobileApplication.
+        // background listening is active) the Media3 engine + MobileAppStateHolder stay alive in
+        // FramaMobileApplication so sleep timers, heartbeats, ENDED auto-advance & reopening work seamlessly.
         repository = null
         super.onDestroy()
     }

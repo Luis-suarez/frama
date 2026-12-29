@@ -179,6 +179,7 @@ class AndroidAppUpdaterTest {
             val okSub = java.io.File(subDir, "sub.ass").apply { writeText("ok") }
             val indexJson = java.io.File(offlineDir, "index.json").apply { writeText("{}") }
             val tempPart = java.io.File(subDir, "index.json.tmp").apply { writeText("{}") }
+            val incompletePart = java.io.File(offlineDir, "downloading.media.part").apply { writeText("partial") }
             val secretDb = java.io.File(dbDir, "emby.db").apply { writeText("secret") }
             val escapeTraversal = java.io.File(offlineDir, "../databases/emby.db")
 
@@ -208,6 +209,13 @@ class AndroidAppUpdaterTest {
                 io.github.luissuarez.frama.player.isAllowedWhitelistedLocalFilePath(
                     scheme = "file",
                     rawPath = tempPart.absolutePath,
+                    allowedRoots = allowedRoots,
+                ),
+            )
+            kotlin.test.assertFalse(
+                io.github.luissuarez.frama.player.isAllowedWhitelistedLocalFilePath(
+                    scheme = "file",
+                    rawPath = incompletePart.absolutePath,
                     allowedRoots = allowedRoots,
                 ),
             )

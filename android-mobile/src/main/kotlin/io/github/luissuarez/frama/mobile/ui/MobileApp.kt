@@ -191,7 +191,7 @@ fun FramaMobileApp(
                 Row(
                     modifier = toastModifier
                         .clip(RoundedCornerShape(999.dp))
-                        .background(if (uiState.toastIsError) Color(0xF52A1014) else Color(0xF515151E))
+                        .background(if (uiState.toastIsError) Color(0xFF2A1014) else Color(0xFF181822))
                         .border(
                             1.dp,
                             if (uiState.toastIsError) MobileTokens.Error.copy(alpha = 0.65f) else MobileTokens.Hairline,
@@ -381,7 +381,7 @@ private fun MobileRouteContent(
                 onConfigureKidsLibraries = { stateHolder.requestProtectedAction(ParentalGateAction.CONFIGURE_KIDS_LIBRARIES) },
                 onExitKidsMode = { stateHolder.requestProtectedAction(ParentalGateAction.EXIT_KIDS_MODE) },
                 onOpenDetail = stateHolder::openDetail,
-                onQuickPlay = { itemId -> stateHolder.playItem(itemId) },
+                onQuickPlay = stateHolder::playMediaCard,
                 onOpenLibrary = { libId ->
                     stateHolder.selectLibrary(libId)
                     stateHolder.selectTab(MobileTopTab.LIBRARY)

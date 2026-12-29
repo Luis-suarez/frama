@@ -1797,35 +1797,10 @@ impl EmbyClient {
             ));
         }
 
-        // Security redline: enforce RFC1918 / Link-Local / Loopback / Tailscale CGNAT / ULA private
+        // Security redline: enforce RFC1918 / Loopback / Tailscale CGNAT / IPv6 ULA private
         // destination AND pin the resolved IP address so credentials can NEVER be exfiltrated to
-        // public internet hosts or via DNS rebinding over plaintext HTTP.
-        fn is_allowed_lan_pairing_ip(ip: std::net::IpAddr) -> bool {
-            match ip {
-                std::net::IpAddr::V4(v4) => {
-                    let octets = v4.octets();
-                    let is_cloud_metadata = octets == [169, 254, 169, 254];
-                    let is_tailscale_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
-                    !v4.is_unspecified()
-                        && !v4.is_broadcast()
-                        && !is_cloud_metadata
-                        && (v4.is_private()
-                            || v4.is_loopback()
-                            || v4.is_link_local()
-                            || is_tailscale_cgnat)
-                }
-                std::net::IpAddr::V6(v6) => {
-                    if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                        return is_allowed_lan_pairing_ip(std::net::IpAddr::V4(mapped_v4));
-                    }
-                    let seg0 = v6.segments()[0];
-                    let is_ula = (seg0 & 0xfe00) == 0xfc00;
-                    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-                    !v6.is_unspecified() && (v6.is_loopback() || is_ula || is_link_local)
-                }
-            }
-        }
-
+        // public internet hosts, link-local cloud metadata (169.254.0.0/16, 100.100.100.200, fe80::/10),
+        // or via DNS rebinding over plaintext HTTP.
         let pinned_ip = match parsed.host() {
             Some(url::Host::Ipv4(v4)) => {
                 let ip = std::net::IpAddr::V4(v4);
@@ -2878,6 +2853,29 @@ pub(crate) async fn parse_json_response<T: serde::de::DeserializeOwned>(
     })
 }
 
+fn is_allowed_lan_pairing_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_aliyun_metadata = octets == [100, 100, 100, 200];
+            let is_tailscale_cgnat =
+                octets[0] == 100 && (octets[1] & 0b1100_0000) == 64 && !is_aliyun_metadata;
+            !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && !v4.is_link_local()
+                && (v4.is_private() || v4.is_loopback() || is_tailscale_cgnat)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_allowed_lan_pairing_ip(std::net::IpAddr::V4(mapped_v4));
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            !v6.is_unspecified() && (v6.is_loopback() || is_ula)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3840,5 +3838,46 @@ mod tests {
             "93.184.216.34",
             "192.168.*"
         ));
+    }
+
+    #[test]
+    fn lan_pairing_ip_guard_blocks_metadata_link_local_and_public_ips() {
+        use std::net::IpAddr;
+        for allowed in [
+            "127.0.0.1",
+            "10.0.0.8",
+            "172.16.10.2",
+            "192.168.1.88",
+            "100.64.0.10",
+            "100.100.100.199",
+            "::1",
+            "fd12:3456:789a::1",
+            "::ffff:192.168.1.20",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(
+                is_allowed_lan_pairing_ip(ip),
+                "expected private LAN/Tailscale IP {allowed} to be allowed"
+            );
+        }
+        for blocked in [
+            "169.254.169.254",
+            "169.254.1.1",
+            "100.100.100.200",
+            "fe80::1",
+            "fe80::dead:beef",
+            "::ffff:169.254.169.254",
+            "::ffff:100.100.100.200",
+            "8.8.8.8",
+            "0.0.0.0",
+            "255.255.255.255",
+            "::",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                !is_allowed_lan_pairing_ip(ip),
+                "expected metadata/link-local/public IP {blocked} to be rejected"
+            );
+        }
     }
 }

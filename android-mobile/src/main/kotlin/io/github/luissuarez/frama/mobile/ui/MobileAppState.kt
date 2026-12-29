@@ -48,12 +48,14 @@ import io.github.luissuarez.frama.state.ProfileSessionCoordinator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 
 enum class MobileTopTab(val label: String) {
@@ -152,7 +154,7 @@ data class MobileUiState(
     val libraryMinYear: Int? = null,
     val libraryMaxYear: Int? = null,
     val librarySelectedGenre: String? = null,
-    val libraryAvailableGenres: List<String> = DEFAULT_LIBRARY_GENRES,
+    val libraryAvailableGenres: List<String> = emptyList(),
     val libraryError: String? = null,
 
     // Search
@@ -232,9 +234,26 @@ class MobileAppStateHolder(
     val appVersion: String,
     private val scope: CoroutineScope,
     private val onActiveServerChanged: () -> Unit,
-    private val onPlaybackExitSync: () -> Unit = {},
-    private val onRequestNotificationPermission: () -> Unit = {},
 ) {
+    @Volatile
+    private var onPlaybackExitSyncCallback: () -> Unit = {}
+
+    @Volatile
+    private var onRequestNotificationPermissionCallback: () -> Unit = {}
+
+    fun attachActivityCallbacks(
+        onPlaybackExitSync: () -> Unit,
+        onRequestNotificationPermission: () -> Unit,
+    ) {
+        onPlaybackExitSyncCallback = onPlaybackExitSync
+        onRequestNotificationPermissionCallback = onRequestNotificationPermission
+    }
+
+    fun detachActivityCallbacks() {
+        onPlaybackExitSyncCallback = {}
+        onRequestNotificationPermissionCallback = {}
+    }
+
     private val profileCoordinator = ProfileSessionCoordinator(repository)
 
     private val _uiState = MutableStateFlow(
@@ -387,6 +406,7 @@ class MobileAppStateHolder(
                 var servers = repository.listServers()
                 var kidsBorrowing = false
                 val allowedKidsLibs = prefsStore.settings.value.kidsAllowedLibraryIds
+                val kidsAuthServerId = prefsStore.settings.value.kidsAuthorizedServerId
                 if (kidsActive && servers.isEmpty() && allowedKidsLibs.isNotEmpty()) {
                     // Safely borrow the personal profile's server in strict read-only mode (Rust
                     // blocks all watch/favorite/config writes) and hard-filter by allowedKidsLibs.
@@ -397,10 +417,28 @@ class MobileAppStateHolder(
                         }.getOrNull()
                         if (switched != null && switched.servers.isNotEmpty()) {
                             servers = switched.servers
+                            if (!kidsAuthServerId.isNullOrBlank() &&
+                                servers.any { it.id == kidsAuthServerId } &&
+                                servers.firstOrNull { it.isActive }?.id != kidsAuthServerId
+                            ) {
+                                runCatchingCancellable {
+                                    repository.switchActiveServer(kidsAuthServerId)
+                                    servers = repository.listServers()
+                                }
+                            }
                             kidsBorrowing = true
                         }
                     }
                 } else if (kidsActive && !isKidsProfile(activeProfile) && allowedKidsLibs.isNotEmpty() && servers.isNotEmpty()) {
+                    if (!kidsAuthServerId.isNullOrBlank() &&
+                        servers.any { it.id == kidsAuthServerId } &&
+                        servers.firstOrNull { it.isActive }?.id != kidsAuthServerId
+                    ) {
+                        runCatchingCancellable {
+                            repository.switchActiveServer(kidsAuthServerId)
+                            servers = repository.listServers()
+                        }
+                    }
                     kidsBorrowing = true
                 }
                 repository.setKidsReadonlyBorrowMode(kidsBorrowing)
@@ -615,7 +653,7 @@ class MobileAppStateHolder(
             ParentalGateAction.OPEN_ADD_SERVER -> openSheetInternal(MobileSheet.ADD_SERVER)
             ParentalGateAction.MANAGE_SERVERS -> openSheetInternal(MobileSheet.SERVER_SWITCHER)
             ParentalGateAction.CONFIGURE_KIDS_LIBRARIES -> openKidsLibraryAuthSheet()
-            ParentalGateAction.MANAGE_PARENTAL_PIN -> openSheetInternal(MobileSheet.KIDS_LIBRARY_AUTH)
+            ParentalGateAction.MANAGE_PARENTAL_PIN -> openKidsLibraryAuthSheet()
             ParentalGateAction.DELETE_OFFLINE_RECORD -> {
                 if (!targetId.isNullOrBlank()) {
                     offlineManager.cancelAndDelete(targetId)
@@ -630,14 +668,22 @@ class MobileAppStateHolder(
         if (_uiState.value.parentLibrariesForKids.isEmpty()) {
             scope.launch {
                 val libs = runCatchingCancellable {
-                    if (_uiState.value.kidsModeActive && !_uiState.value.kidsBorrowingPersonalServer) {
-                        val personal = _uiState.value.profiles.firstOrNull { !isKidsProfile(it) }
-                        val kidsProf = _uiState.value.activeProfile
+                    val stNow = _uiState.value
+                    if (stNow.kidsModeActive && !stNow.kidsBorrowingPersonalServer) {
+                        val personal = stNow.profiles.firstOrNull { !isKidsProfile(it) }
+                        val kidsProf = stNow.activeProfile
                         if (personal != null && personal.id != kidsProf.id) {
-                            repository.switchProfile(personal.id)
-                            val data = runCatchingCancellable { repository.getHomeData() }.getOrNull()
-                            repository.switchProfile(kidsProf.id)
-                            data?.libraries.orEmpty()
+                            val wasBorrowing = stNow.kidsBorrowingPersonalServer
+                            try {
+                                repository.setKidsReadonlyBorrowMode(true)
+                                repository.switchProfile(personal.id)
+                                runCatchingCancellable { repository.getHomeData() }.getOrNull()?.libraries.orEmpty()
+                            } finally {
+                                withContext(NonCancellable) {
+                                    runCatching { repository.switchProfile(kidsProf.id) }
+                                    runCatching { repository.setKidsReadonlyBorrowMode(wasBorrowing) }
+                                }
+                            }
                         } else {
                             emptyList()
                         }
@@ -725,10 +771,17 @@ class MobileAppStateHolder(
         selectTabInternal(tab)
     }
 
+    private fun dismissTransientToastIfNonActionable() {
+        if (_uiState.value.toastActionLabel == null && _uiState.value.toastMessage != null) {
+            dismissToast()
+        }
+    }
+
     private fun selectTabInternal(tab: MobileTopTab) {
         if (_uiState.value.route is MobileRoute.Player) {
             exitPlayer()
         }
+        dismissTransientToastIfNonActionable()
         _uiState.update {
             it.copy(
                 route = MobileRoute.Tab(tab),
@@ -762,6 +815,7 @@ class MobileAppStateHolder(
     }
 
     fun openDetail(itemId: String) {
+        dismissTransientToastIfNonActionable()
         val current = _uiState.value.route
         val nextStack = if (current is MobileRoute.Player) {
             _uiState.value.backStack
@@ -789,6 +843,11 @@ class MobileAppStateHolder(
     }
 
     fun openPerson(personId: String, personName: String) {
+        if (_uiState.value.kidsBorrowingPersonalServer) {
+            showToast("儿童借用模式不支持查看演职员全库作品")
+            return
+        }
+        dismissTransientToastIfNonActionable()
         val current = _uiState.value.route
         _uiState.update {
             it.copy(
@@ -873,8 +932,16 @@ class MobileAppStateHolder(
                         resumeItems = emptyList(),
                         favoriteItems = emptyList(),
                         latestSections = rawData.latestSections.filter { sec ->
-                            sec.title in allowedLibNames ||
-                                allowedLibNames.any { sec.title.contains(it, ignoreCase = true) }
+                            val title = sec.title.trim()
+                            allowedLibNames.any { libName ->
+                                val cleanLib = libName.trim()
+                                title.equals(cleanLib, ignoreCase = true) ||
+                                    title.equals("最新$cleanLib", ignoreCase = true) ||
+                                    title.equals("最新 $cleanLib", ignoreCase = true) ||
+                                    title.equals("最近添加的$cleanLib", ignoreCase = true) ||
+                                    title.equals("最近添加的 $cleanLib", ignoreCase = true) ||
+                                    title.equals("Latest $cleanLib", ignoreCase = true)
+                            }
                         },
                     )
                 } else {
@@ -915,7 +982,7 @@ class MobileAppStateHolder(
                 libraryItems = emptyList(),
                 libraryTotalCount = 0,
                 librarySelectedGenre = null,
-                libraryAvailableGenres = DEFAULT_LIBRARY_GENRES,
+                libraryAvailableGenres = emptyList(),
                 libraryError = null,
             )
         }
@@ -1167,6 +1234,10 @@ class MobileAppStateHolder(
     }
 
     fun toggleDetailFavorite() {
+        if (_uiState.value.kidsBorrowingPersonalServer) {
+            showToast("儿童借用模式为只读隔离，不支持修改收藏状态")
+            return
+        }
         val det = _uiState.value.detail ?: return
         val startProfileGen = profileGen.get()
         val startDetailGen = detailGen.get()
@@ -1228,6 +1299,10 @@ class MobileAppStateHolder(
      * for Series) so undoing "Mark Watched" cleanly restores exact prior timestamps and watched flags.
      */
     fun toggleDetailPlayed() {
+        if (_uiState.value.kidsBorrowingPersonalServer) {
+            showToast("儿童借用模式为只读隔离，不支持修改观看状态")
+            return
+        }
         val det = _uiState.value.detail ?: return
         val serverId = _uiState.value.activeServer?.id ?: return
         val profileId = _uiState.value.activeProfile.id
@@ -1475,7 +1550,7 @@ class MobileAppStateHolder(
             showToast("正在加载分集列表，请稍候再试")
             return
         }
-        onRequestNotificationPermission()
+        onRequestNotificationPermissionCallback()
         // Normalize ALL Episode-context downloads (whether downloading the Episode detail itself OR
         // another episode from the season list below it) so the 4-tuple isolation key ALWAYS anchors
         // on the parent Series id (`seriesId::episodeId`).
@@ -1510,6 +1585,7 @@ class MobileAppStateHolder(
             durationMs = effectiveEpisode?.durationMs ?: det.durationMs,
             seasonNumber = effectiveEpisode?.seasonNumber,
             episodeNumber = effectiveEpisode?.episodeNumber,
+            initialResumePositionMs = effectiveEpisode?.resumePositionMs ?: det.resumePositionMs,
         )
         if (blockedMsg != null) {
             showToast(blockedMsg, isError = true)
@@ -1519,6 +1595,52 @@ class MobileAppStateHolder(
     }
 
     // ======================== Playback Session ========================
+
+    /**
+     * Play a media card from Home Hero / Continue Watching safely:
+     * when the card is a container `Series` (which holds no direct MediaSource on Emby/Jellyfin),
+     * resolve the best episode (in-progress -> first unplayed -> S1E1) before starting playback.
+     */
+    fun playMediaCard(itemId: String, itemType: String) {
+        if (!itemType.equals("Series", ignoreCase = true)) {
+            playItem(itemId)
+            return
+        }
+        val expectedServerId = _uiState.value.activeServer?.id
+        scope.launch {
+            val targetEpId = runCatchingCancellable {
+                val seasons = repository.getSeasons(itemId)
+                val firstSeason = seasons.firstOrNull() ?: return@runCatchingCancellable null
+                val eps = repository.getEpisodes(itemId, firstSeason.id)
+                val picked = eps.firstOrNull { it.resumePositionMs > 5_000L && (it.playedPercentage ?: 0.0) < 95.0 }
+                    ?: eps.firstOrNull { (it.playedPercentage ?: 0.0) < 95.0 }
+                    ?: eps.firstOrNull()
+                picked?.id
+            }.getOrNull()
+            if (_uiState.value.activeServer?.id != expectedServerId) return@launch
+            if (!targetEpId.isNullOrBlank()) {
+                playItem(targetEpId)
+            } else {
+                openDetail(itemId)
+            }
+        }
+    }
+
+    private fun lookupCloudResumePositionMs(itemId: String): Long {
+        val st = _uiState.value
+        val fromDetail = st.detail?.takeIf { it.id == itemId && !it.isPlayed }?.resumePositionMs ?: 0L
+        val fromDetailEp = st.detailEpisodes.firstOrNull {
+            it.id == itemId && (it.playedPercentage ?: 0.0) < 95.0
+        }?.resumePositionMs ?: 0L
+        val fromPlayerEp = st.playerSeasonEpisodes.firstOrNull {
+            it.id == itemId && (it.playedPercentage ?: 0.0) < 95.0
+        }?.resumePositionMs ?: 0L
+        val fromCtxEp = st.episodeContext.seasonEpisodes.firstOrNull {
+            it.id == itemId && (it.playedPercentage ?: 0.0) < 95.0
+        }?.resumePositionMs ?: 0L
+        val fromHome = st.homeData?.resumeItems?.firstOrNull { it.id == itemId }?.resumePositionMs ?: 0L
+        return maxOf(fromDetail, fromDetailEp, fromPlayerEp, fromCtxEp, fromHome)
+    }
 
     fun playItem(
         itemId: String,
@@ -1541,7 +1663,16 @@ class MobileAppStateHolder(
                 requestedMediaSourceId = mediaSourceId,
             )
             if (cached != null) {
-                playOfflineRecord(cached, startFromBeginning = startFromBeginning)
+                val cloudResumeMs = if (startFromBeginning) 0L else lookupCloudResumePositionMs(itemId)
+                val mergedResumeMs = if (startFromBeginning) 0L else maxOf(cached.lastPositionMs, cloudResumeMs)
+                if (!startFromBeginning && mergedResumeMs > cached.lastPositionMs) {
+                    offlineManager.updatePlaybackProgress(cached.key, mergedResumeMs)
+                }
+                playOfflineRecord(
+                    record = cached,
+                    startFromBeginning = startFromBeginning,
+                    overrideResumePositionMs = if (startFromBeginning) 0L else mergedResumeMs,
+                )
                 showToast("已从本地离线缓存直读（免流量）")
                 return
             }
@@ -1653,14 +1784,34 @@ class MobileAppStateHolder(
         )
     }
 
-    fun playOfflineRecord(record: OfflineDownloadRecord, startFromBeginning: Boolean = false) {
+    fun playOfflineRecord(
+        record: OfflineDownloadRecord,
+        startFromBeginning: Boolean = false,
+        overrideResumePositionMs: Long? = null,
+    ) {
         val latestRecord = offlineManager.findRecord(
             profileId = record.profileId,
             serverId = record.serverId,
             itemId = record.itemId,
             episodeId = record.episodeId,
         ) ?: record
-        val plan = offlineManager.buildOfflinePlaybackPlan(latestRecord)
+        val effectiveOverrideMs = when {
+            startFromBeginning -> 0L
+            overrideResumePositionMs != null -> overrideResumePositionMs
+            _uiState.value.activeServer?.id == latestRecord.serverId -> {
+                val targetId = latestRecord.episodeId ?: latestRecord.itemId
+                val merged = maxOf(latestRecord.lastPositionMs, lookupCloudResumePositionMs(targetId))
+                if (merged > latestRecord.lastPositionMs) {
+                    offlineManager.updatePlaybackProgress(latestRecord.key, merged)
+                }
+                merged
+            }
+            else -> latestRecord.lastPositionMs
+        }
+        val plan = offlineManager.buildOfflinePlaybackPlan(
+            record = latestRecord,
+            overrideResumePositionMs = effectiveOverrideMs,
+        )
         if (plan == null) {
             showToast("本地缓存文件不可用，请重新缓存", isError = true)
             return
@@ -2050,7 +2201,7 @@ class MobileAppStateHolder(
     fun toggleAudioOnlyMode() {
         val next = !_uiState.value.audioOnlyMode
         if (next) {
-            onRequestNotificationPermission()
+            onRequestNotificationPermissionCallback()
         }
         _uiState.update { it.copy(audioOnlyMode = next) }
         playerEngine.setVideoTrackDisabled(next)
@@ -2256,7 +2407,7 @@ class MobileAppStateHolder(
     fun exitPlayer() {
         // Disable auto-PiP synchronously BEFORE tearing down player so leaving the app right after
         // closing the player can never pull Detail/Home into PiP.
-        onPlaybackExitSync()
+        onPlaybackExitSyncCallback()
         playbackGen.incrementAndGet()
         playerSeasonGen.incrementAndGet()
         subtitleOpJob?.cancel()
@@ -2535,11 +2686,21 @@ class MobileAppStateHolder(
                     repository.setKidsReadonlyBorrowMode(false)
                     val kidsOutcome = profileCoordinator.switchAndLoadProfile(kidsProfile.id)
                     val allowedLibs = prefsStore.settings.value.kidsAllowedLibraryIds
+                    val authSrvId = prefsStore.settings.value.kidsAuthorizedServerId
                     if (kidsOutcome.servers.isEmpty() && allowedLibs.isNotEmpty()) {
                         // Borrow personal server strictly in read-only mode so Kids Space works
                         // out-of-the-box with parent-whitelisted libraries and ZERO writes to personal history.
-                        val borrowedOutcome = profileCoordinator.switchAndLoadProfile(personalProfile.id)
+                        var borrowedOutcome = profileCoordinator.switchAndLoadProfile(personalProfile.id)
                         if (borrowedOutcome.servers.isNotEmpty()) {
+                            if (!authSrvId.isNullOrBlank() &&
+                                borrowedOutcome.servers.any { it.id == authSrvId } &&
+                                borrowedOutcome.servers.firstOrNull { it.isActive }?.id != authSrvId
+                            ) {
+                                runCatchingCancellable {
+                                    repository.switchActiveServer(authSrvId)
+                                    borrowedOutcome = borrowedOutcome.copy(servers = repository.listServers())
+                                }
+                            }
                             repository.setKidsReadonlyBorrowMode(true)
                             Triple(borrowedOutcome, true, kidsProfile.id)
                         } else {
@@ -2597,7 +2758,7 @@ class MobileAppStateHolder(
                         libraryItems = emptyList(),
                         libraryTotalCount = 0,
                         librarySelectedGenre = null,
-                        libraryAvailableGenres = DEFAULT_LIBRARY_GENRES,
+                        libraryAvailableGenres = emptyList(),
                         libraryError = null,
                         searchQuery = "",
                         searchLoading = false,
@@ -2802,7 +2963,8 @@ class MobileAppStateHolder(
         ) {
             return
         }
-        prefsStore.updateSettings { it.copy(updateChannel = channel) }
+        val normalized = if (channel == "github") "github" else "oci"
+        prefsStore.updateSettings { it.copy(updateChannel = normalized) }
         _uiState.update { it.copy(updateInfo = null, updateError = null) }
     }
 
@@ -2926,5 +3088,3 @@ class MobileAppStateHolder(
             "https://api.github.com/repos/Luis-suarez/frama/releases/latest"
     }
 }
-
-private val DEFAULT_LIBRARY_GENRES = listOf("科幻", "动作", "剧情", "悬疑", "动画", "喜剧", "纪录片")
