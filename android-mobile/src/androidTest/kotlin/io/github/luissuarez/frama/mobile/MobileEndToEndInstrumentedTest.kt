@@ -417,38 +417,8 @@ class MobileEndToEndInstrumentedTest {
             engine.currentPositionMs() >= posBeforeDoubleTap + 6_500L
         }
 
-        // Verify manual subtitle track memory persists "track" mode across re-open (not ignored "on")
-        val memSubTracks = engine.tracks.value.subtitleTracks
-        val memAssTrack = memSubTracks.firstOrNull { it.isAssSubtitle } ?: memSubTracks.first()
-        val memSrtTrack = memSubTracks.firstOrNull { it.id != memAssTrack.id } ?: memSubTracks.last()
-        composeRule.runOnUiThread {
-            engine.selectSubtitleTrack(memSrtTrack.id)
-            holder.saveTrackMemory(subtitleTrackId = memSrtTrack.id)
-        }
-        Thread.sleep(600L)
-        composeRule.runOnUiThread { holder.exitPlayer() }
-        waitUntil(8_000L) {
-            engine.state.value.transport == TransportState.IDLE && engine.currentExoPlayer() == null
-        }
-        composeRule.runOnUiThread { holder.playItem("neon-s1e2", startFromBeginning = true) }
-        waitUntil(18_000L) {
-            val st = engine.state.value
-            (st.transport == TransportState.PLAYING || st.transport == TransportState.READY) &&
-                engine.tracks.value.subtitleTracks.size >= 2
-        }
-        assertEquals(
-            "Manual subtitle selection must persist with mode 'track'",
-            "track",
-            holder.uiState.value.activePlan?.rememberedSelection?.subtitleMode,
-        )
-        // Restore ASS track + seek to 6s so bright-scene capture displays ASS styling cleanly
-        val restoredAss = engine.tracks.value.subtitleTracks.firstOrNull { it.isAssSubtitle }
-            ?: engine.tracks.value.subtitleTracks.first()
-        composeRule.runOnUiThread {
-            engine.selectSubtitleTrack(restoredAss.id)
-            holder.saveTrackMemory(subtitleTrackId = restoredAss.id)
-            engine.seekTo(6_000L)
-        }
+        // Seek back to 6s and wait 2.7s so a dense 2.5s ASS cue is guaranteed on screen
+        composeRule.runOnUiThread { engine.seekTo(6_000L) }
         Thread.sleep(2_700L)
 
         // Ensure bright-scene translucent HUD is visible & verify TalkBack ProgressBarRangeInfo on CinemaSeekBar
@@ -503,6 +473,17 @@ class MobileEndToEndInstrumentedTest {
         composeRule.runOnUiThread { holder.toggleScreenLock() }
         waitUntil(4_000L) { !holder.uiState.value.screenLocked }
 
+        // Save manual SRT track selection memory, exit player, verify full release, then reopen
+        // and verify Rust SQLite restored subtitleMode == "track" instead of ignored "on".
+        val memSubTracks = engine.tracks.value.subtitleTracks
+        val memAssTrack = memSubTracks.firstOrNull { it.isAssSubtitle } ?: memSubTracks.first()
+        val memSrtTrack = memSubTracks.firstOrNull { it.id != memAssTrack.id } ?: memSubTracks.last()
+        composeRule.runOnUiThread {
+            engine.selectSubtitleTrack(memSrtTrack.id)
+            holder.saveTrackMemory(subtitleTrackId = memSrtTrack.id)
+        }
+        Thread.sleep(600L)
+
         // Exit player and verify decoder + ExoPlayer instance completely released (zero leaks)
         composeRule.runOnUiThread {
             holder.exitPlayer()
@@ -513,6 +494,26 @@ class MobileEndToEndInstrumentedTest {
         }
         assertEquals(TransportState.IDLE, engine.state.value.transport)
         assertNull("ExoPlayer must be torn down after exitPlayer()", engine.currentExoPlayer())
+
+        // Reopen episode to prove rememberedSelection.subtitleMode == "track" persisted cleanly
+        composeRule.runOnUiThread { holder.playItem("neon-s1e2", startFromBeginning = true) }
+        waitUntil(18_000L) {
+            val st = engine.state.value
+            (st.transport == TransportState.PLAYING || st.transport == TransportState.READY) &&
+                engine.tracks.value.subtitleTracks.size >= 2
+        }
+        assertEquals(
+            "Manual subtitle selection must persist with mode 'track'",
+            "track",
+            holder.uiState.value.activePlan?.rememberedSelection?.subtitleMode,
+        )
+        composeRule.runOnUiThread {
+            holder.exitPlayer()
+            composeRule.activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        waitUntil(8_000L) {
+            engine.state.value.transport == TransportState.IDLE && engine.currentExoPlayer() == null
+        }
 
         // 8. Settings + Push-to-TV + Offline manager
         composeRule.runOnUiThread { holder.selectTab(MobileTopTab.SETTINGS) }
