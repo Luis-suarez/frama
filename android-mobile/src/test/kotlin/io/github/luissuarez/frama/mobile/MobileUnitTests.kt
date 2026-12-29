@@ -6,7 +6,9 @@ import io.github.luissuarez.frama.domain.ServerKind
 import io.github.luissuarez.frama.domain.offlineIsolationKey
 import io.github.luissuarez.frama.mobile.platform.LanServerDiscoveryManager
 import io.github.luissuarez.frama.mobile.platform.LocalSubtitleStore
+import io.github.luissuarez.frama.domain.sortOfflineEpisodeRecords
 import io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager
+import io.github.luissuarez.frama.mobile.platform.MobilePreferencesStore
 import io.github.luissuarez.frama.mobile.ui.MobileTokens
 import io.github.luissuarez.frama.mobile.ui.ParentalGateAction
 import io.github.luissuarez.frama.mobile.ui.ParentalGateState
@@ -188,5 +190,46 @@ class MobileUnitTests {
             stageHeightPx = stageHeightPx,
         )
         assertTrue(slightUp in 0.10f..0.18f, "Expected gentle brightness rise from 0.08f, got $slightUp")
+    }
+
+    @Test
+    fun offlineEpisodeAutoPlaySortsNumericallyAcrossTenPlusEpisodes() {
+        fun fakeRec(epId: String, season: Int?, ep: Int?, subtitle: String) = OfflineDownloadRecord(
+            key = "p::s::series::$epId",
+            profileId = "p",
+            serverId = "s",
+            itemId = "series",
+            episodeId = epId,
+            mediaSourceId = "src",
+            title = "Series",
+            subtitle = subtitle,
+            posterUrl = null,
+            localFilePath = "/tmp/$epId.media",
+            seasonNumber = season,
+            episodeNumber = ep,
+        )
+        val unsorted = listOf(
+            fakeRec("ep10", 1, 10, "S1E10 · Finale"),
+            fakeRec("ep2", 1, 2, "S1E2 · Second"),
+            fakeRec("ep201", null, null, "S2E1 · New Season"),
+            fakeRec("ep1", 1, 1, "S1E1 · Pilot"),
+            fakeRec("ep11", null, null, "S1E11 · Epilogue"),
+        )
+        val sorted = sortOfflineEpisodeRecords(unsorted).map { it.episodeId }
+        assertEquals(
+            listOf("ep1", "ep2", "ep10", "ep11", "ep201"),
+            sorted,
+            "Multi-episode offline queue MUST order numerically instead of lexicographical S1E1 -> S1E10 -> S1E2",
+        )
+    }
+
+    @Test
+    fun parentalPinHashIsDeterministicAndDistinctPerPin() {
+        val h1 = MobilePreferencesStore.hashParentalPin("2580")
+        val h2 = MobilePreferencesStore.hashParentalPin("2580")
+        val h3 = MobilePreferencesStore.hashParentalPin("1234")
+        assertEquals(64, h1.length)
+        assertEquals(h1, h2)
+        assertTrue(h1 != h3)
     }
 }

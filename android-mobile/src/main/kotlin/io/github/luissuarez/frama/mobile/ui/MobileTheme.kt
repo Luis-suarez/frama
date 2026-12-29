@@ -25,7 +25,7 @@ object MobileTokens {
     val SurfaceHigh = Color(0xFF23232E)
     val SurfaceGlass = Color(0xD6121218)
     val SurfaceOverlay = Color(0xF5111118)
-    val PlayerCardGlass = Color(0xFC12121A) // 98.8% obsidian glass eliminates letterbox seam split even over peak-white 20:9 frames
+    val PlayerCardGlass = Color(0xFF12121A) // Solid obsidian card eliminates 20:9 peak-white vs letterbox seam split completely
     val PlayerCardBackdropScrim = Color(0x29000000) // 0.16 alpha (<= 0.18 spec)
 
     val Hairline = Color(0x24FFFFFF)

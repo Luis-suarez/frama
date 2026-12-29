@@ -848,7 +848,7 @@ fn build_device_profile(
     let profile_name = if avplayer_containers_only {
         "Frama Apple AVFoundation"
     } else {
-        "Frama Android TV"
+        "Frama Android"
     };
     DirectPlayDeviceProfile {
         name: profile_name,
@@ -1804,9 +1804,11 @@ impl EmbyClient {
             match ip {
                 std::net::IpAddr::V4(v4) => {
                     let octets = v4.octets();
+                    let is_cloud_metadata = octets == [169, 254, 169, 254];
                     let is_tailscale_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
                     !v4.is_unspecified()
                         && !v4.is_broadcast()
+                        && !is_cloud_metadata
                         && (v4.is_private()
                             || v4.is_loopback()
                             || v4.is_link_local()

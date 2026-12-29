@@ -93,6 +93,12 @@ jobs:
                 unzip -Z1 "${SPLIT}" | grep -Fx "lib/${abi}/${so}" >/dev/null
               done
             done
+            for forbidden_abi in armeabi mips mips64 x86; do
+              if unzip -Z1 "${UNIV}" | grep -q "^lib/${forbidden_abi}/"; then
+                echo "ERROR: unexpected ABI lib/${forbidden_abi}/ bundled in ${UNIV}"
+                exit 1
+              fi
+            done
             for variant in universal armeabi-v7a arm64-v8a x86_64; do
               apk="unsigned-dist/${module}-${variant}-release-unsigned.apk"
               unzip -Z1 "${apk}" | grep -Fx "assets/licenses/LICENSE" >/dev/null

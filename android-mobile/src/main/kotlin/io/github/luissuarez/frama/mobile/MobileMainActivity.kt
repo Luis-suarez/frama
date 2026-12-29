@@ -57,7 +57,6 @@ import io.github.luissuarez.frama.mobile.ui.MobileAppStateHolder
 import io.github.luissuarez.frama.mobile.ui.MobileRoute
 import io.github.luissuarez.frama.mobile.ui.MobileTokens
 import io.github.luissuarez.frama.platform.AndroidAppUpdater
-import io.github.luissuarez.frama.platform.AndroidNetworkMonitor
 import io.github.luissuarez.frama.platform.FramaImageLoader
 import io.github.luissuarez.frama.player.Media3PlayerEngine
 import io.github.luissuarez.frama.player.PlaybackSessionController
@@ -79,7 +78,6 @@ class MobileMainActivity : ComponentActivity() {
     private var playerEngine: Media3PlayerEngine? = null
     private var sessionController: PlaybackSessionController? = null
     private var appUpdater: AndroidAppUpdater? = null
-    private var networkMonitor: AndroidNetworkMonitor? = null
     private var lanDiscovery: LanServerDiscoveryManager? = null
     private var stateHolder: MobileAppStateHolder? = null
 
@@ -118,16 +116,30 @@ class MobileMainActivity : ComponentActivity() {
 
     private val pipActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == ACTION_PIP_TOGGLE_PLAY) {
-                val engine = playerEngine ?: return
-                if (engine.state.value.playWhenReady) {
-                    engine.pause()
-                    sessionController?.reportPaused(true)
-                } else {
-                    engine.play()
-                    sessionController?.reportPaused(false)
+            val engine = playerEngine ?: return
+            when (intent?.action) {
+                ACTION_PIP_TOGGLE_PLAY -> {
+                    if (engine.state.value.playWhenReady) {
+                        engine.pause()
+                        sessionController?.reportPaused(true)
+                    } else {
+                        engine.play()
+                        sessionController?.reportPaused(false)
+                    }
+                    updatePipParams()
                 }
-                updatePipParams()
+                ACTION_PIP_REWIND_10 -> {
+                    val dur = engine.progress.value.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+                    val target = (engine.currentPositionMs() - 10_000L).coerceIn(0L, dur)
+                    engine.seekTo(target)
+                    sessionController?.reportSeeked(target, isPaused = !engine.state.value.playWhenReady)
+                }
+                ACTION_PIP_FORWARD_10 -> {
+                    val dur = engine.progress.value.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+                    val target = (engine.currentPositionMs() + 10_000L).coerceIn(0L, dur)
+                    engine.seekTo(target)
+                    sessionController?.reportSeeked(target, isPaused = !engine.state.value.playWhenReady)
+                }
             }
         }
     }
@@ -153,7 +165,11 @@ class MobileMainActivity : ComponentActivity() {
         ContextCompat.registerReceiver(
             this,
             pipActionReceiver,
-            IntentFilter(ACTION_PIP_TOGGLE_PLAY),
+            IntentFilter().apply {
+                addAction(ACTION_PIP_TOGGLE_PLAY)
+                addAction(ACTION_PIP_REWIND_10)
+                addAction(ACTION_PIP_FORWARD_10)
+            },
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
 
@@ -169,25 +185,14 @@ class MobileMainActivity : ComponentActivity() {
             },
         )
 
-        val engine = Media3PlayerEngine(
-            context = applicationContext,
-            authProvider = { FramaImageLoader.currentAuthContext() },
-            frameRateController = null,
-            followSystemProxy = true,
-            externalMediaSessionManaged = true,
-        ).also {
-            it.setExoPlayerListener { exo ->
-                MobilePlaybackServiceBridge.attachPlayer(applicationContext, exo)
-            }
-            playerEngine = it
-        }
+        val app = application as FramaMobileApplication
+        val engine = app.getOrCreatePlayerEngine().also { playerEngine = it }
 
         val updater = AndroidAppUpdater(
             context = applicationContext,
             isMobileDevice = true,
         ).also { appUpdater = it }
 
-        val app = application as FramaMobileApplication
         val prefsStore = app.prefsStore
         val localSubStore = app.localSubtitleStore
         val discovery = LanServerDiscoveryManager(applicationContext, appScope).also { lanDiscovery = it }
@@ -203,28 +208,11 @@ class MobileMainActivity : ComponentActivity() {
                 try {
                     val (repo, offlineManager) = app.getOrCreateCoreServices()
                     repository = repo
-                    networkMonitor?.stop()
-                    AndroidNetworkMonitor(applicationContext) {
-                        app.applicationIoScope.launch {
-                            try {
-                                repo.flushOfflinePlaybackEvents()
-                            } catch (ce: kotlinx.coroutines.CancellationException) {
-                                throw ce
-                            } catch (_: Throwable) {
-                            }
-                        }
-                        appScope.launch {
-                            stateHolder?.onNetworkRestored()
-                        }
-                    }.also {
-                        networkMonitor = it
-                        it.start()
+                    app.uiNetworkRestoredListener = { resumedDownloads ->
+                        stateHolder?.onNetworkRestored(alreadyResumedDownloads = resumedDownloads)
                     }
-                    val controller = PlaybackSessionController(
-                        repository = repo,
-                        engine = engine,
-                        appScope = app.applicationIoScope,
-                    ).also { sessionController = it }
+                    val controller = app.getOrCreateSessionController(repo, engine)
+                        .also { sessionController = it }
                     val holder = MobileAppStateHolder(
                         appContext = applicationContext,
                         repository = repo,
@@ -285,6 +273,7 @@ class MobileMainActivity : ComponentActivity() {
                     uiState.route,
                     playerUi.transport,
                     playerUi.playWhenReady,
+                    playerUi.videoResolution,
                     uiState.audioOnlyMode,
                     uiState.mobileSettings.autoPipOnBackground,
                     uiState.isInPipMode,
@@ -392,10 +381,13 @@ class MobileMainActivity : ComponentActivity() {
 
     override fun onStop() {
         val st = stateHolder?.uiState?.value
-        // Keep audio running in foreground MediaSessionService when in Audio-Only mode or active PiP.
+        // Strictly narrow background continuation in onStop() to Audio-Only listening mode.
+        // Active floating PiP stays in PAUSED (never triggers onStop); entering onStop while
+        // isInPictureInPictureMode == true means the user locked/turned off the screen, so
+        // standard video PiP MUST pause instead of playing invisibly in a locked pocket.
         val keepRunningInBackground = st != null &&
             st.route is MobileRoute.Player &&
-            (st.audioOnlyMode || isInPictureInPictureMode)
+            st.audioOnlyMode
         if (!keepRunningInBackground && !isChangingConfigurations) {
             if (st?.route is MobileRoute.Player) {
                 if (pipDismissedPendingStop) {
@@ -413,30 +405,34 @@ class MobileMainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(pipActionReceiver) }
+        val app = application as FramaMobileApplication
+        app.uiNetworkRestoredListener = null
         lanDiscovery?.close()
         lanDiscovery = null
-        val controller = sessionController
-        controller?.finishSession(releaseEngine = true)
-        runBlocking {
-            withTimeoutOrNull(1_500L) {
-                controller?.lastFinalizationJob?.join()
-            }
-            controller?.shutdownDiagnostics(timeoutMs = 1_000L)
-        }
-        MobilePlaybackServiceBridge.attachPlayer(applicationContext, null)
-        networkMonitor?.stop()
-        networkMonitor = null
         appUpdater?.cancel()
         appUpdater = null
-        playerEngine?.release()
+
+        val keepAudioAlive = !isChangingConfigurations &&
+            stateHolder?.shouldKeepAudioPlaybackAliveInBackground() == true
+        if (!keepAudioAlive && !isChangingConfigurations) {
+            val controller = sessionController
+            controller?.finishSession(releaseEngine = true)
+            runBlocking {
+                withTimeoutOrNull(1_500L) {
+                    controller?.lastFinalizationJob?.join()
+                }
+                controller?.shutdownDiagnostics(timeoutMs = 1_000L)
+            }
+            app.releaseSharedPlayerResources()
+        }
         playerEngine = null
         sessionController = null
         resetWindowBrightnessToSystem()
         stateHolder = null
         appScope.cancel()
         appIoScope.cancel()
-        // Repository & offline download manager remain alive in FramaMobileApplication so background
-        // offline downloads continue uninterrupted across Activity recreation / dismissal.
+        // Repository, process network monitor, offline download manager, and (when audio-only
+        // background listening is active) the Media3 engine remain hosted in FramaMobileApplication.
         repository = null
         super.onDestroy()
     }
@@ -486,18 +482,49 @@ class MobileMainActivity : ComponentActivity() {
         val isPlaying = inPlayer &&
             playerEngine?.state?.value?.playWhenReady == true &&
             playerEngine?.state?.value?.transport != TransportState.IDLE
+        val rewindIntent = PendingIntent.getBroadcast(
+            this,
+            100,
+            Intent(ACTION_PIP_REWIND_10).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         val toggleIntent = PendingIntent.getBroadcast(
             this,
             101,
             Intent(ACTION_PIP_TOGGLE_PLAY).setPackage(packageName),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val forwardIntent = PendingIntent.getBroadcast(
+            this,
+            102,
+            Intent(ACTION_PIP_FORWARD_10).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         val iconRes = if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
         val title = if (isPlaying) "暂停" else "播放"
-        val action = RemoteAction(Icon.createWithResource(this, iconRes), title, title, toggleIntent)
+        val actions = listOf(
+            RemoteAction(
+                Icon.createWithResource(this, android.R.drawable.ic_media_rew),
+                "快退 10 秒",
+                "快退 10 秒",
+                rewindIntent,
+            ),
+            RemoteAction(
+                Icon.createWithResource(this, iconRes),
+                title,
+                title,
+                toggleIntent,
+            ),
+            RemoteAction(
+                Icon.createWithResource(this, android.R.drawable.ic_media_ff),
+                "快进 10 秒",
+                "快进 10 秒",
+                forwardIntent,
+            ),
+        )
         val builder = PictureInPictureParams.Builder()
             .setAspectRatio(resolvePipAspectRatio())
-            .setActions(listOf(action))
+            .setActions(actions)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val autoEnter = inPlayer &&
                 isPlaying &&
@@ -521,5 +548,7 @@ class MobileMainActivity : ComponentActivity() {
 
     companion object {
         private const val ACTION_PIP_TOGGLE_PLAY = "io.github.luissuarez.frama.mobile.ACTION_PIP_TOGGLE_PLAY"
+        private const val ACTION_PIP_REWIND_10 = "io.github.luissuarez.frama.mobile.ACTION_PIP_REWIND_10"
+        private const val ACTION_PIP_FORWARD_10 = "io.github.luissuarez.frama.mobile.ACTION_PIP_FORWARD_10"
     }
 }

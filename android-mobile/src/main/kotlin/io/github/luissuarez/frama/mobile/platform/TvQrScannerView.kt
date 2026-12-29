@@ -49,6 +49,7 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Pure CameraX + ZXing QR viewfinder for scanning the living-room Android TV LAN pairing QR code
@@ -116,9 +117,26 @@ fun TvQrScannerView(
         } else {
             val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
             val delivered = remember { AtomicBoolean(false) }
+            val disposed = remember { AtomicBoolean(false) }
+            val boundProviderRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
+            val boundPreviewRef = remember { AtomicReference<Preview?>(null) }
+            val boundAnalysisRef = remember { AtomicReference<ImageAnalysis?>(null) }
 
             DisposableEffect(Unit) {
                 onDispose {
+                    disposed.set(true)
+                    val analysis = boundAnalysisRef.getAndSet(null)
+                    val preview = boundPreviewRef.getAndSet(null)
+                    val provider = boundProviderRef.getAndSet(null)
+                    runCatching { analysis?.clearAnalyzer() }
+                    runCatching {
+                        val useCases = listOfNotNull(preview, analysis).toTypedArray()
+                        if (useCases.isNotEmpty()) {
+                            provider?.unbind(*useCases)
+                        } else {
+                            provider?.unbindAll()
+                        }
+                    }
                     analyzerExecutor.shutdownNow()
                 }
             }
@@ -132,8 +150,10 @@ fun TvQrScannerView(
                     val providerFuture = ProcessCameraProvider.getInstance(ctx)
                     providerFuture.addListener(
                         {
+                            if (disposed.get()) return@addListener
                             runCatching {
                                 val cameraProvider = providerFuture.get()
+                                if (disposed.get()) return@addListener
                                 val preview = Preview.Builder().build().also {
                                     it.surfaceProvider = previewView.surfaceProvider
                                 }
@@ -149,13 +169,24 @@ fun TvQrScannerView(
                                     .build()
                                     .also { imageAnalysis ->
                                         imageAnalysis.setAnalyzer(analyzerExecutor) { image ->
+                                            if (disposed.get()) {
+                                                image.close()
+                                                return@setAnalyzer
+                                            }
                                             val decoded = decodeQrFromImageProxy(image, reader)
                                             image.close()
-                                            if (!decoded.isNullOrBlank() && delivered.compareAndSet(false, true)) {
+                                            if (!decoded.isNullOrBlank() &&
+                                                !disposed.get() &&
+                                                delivered.compareAndSet(false, true)
+                                            ) {
                                                 previewView.post { onQrScanned(decoded) }
                                             }
                                         }
                                     }
+                                if (disposed.get()) {
+                                    runCatching { analysis.clearAnalyzer() }
+                                    return@addListener
+                                }
                                 cameraProvider.unbindAll()
                                 cameraProvider.bindToLifecycle(
                                     lifecycleOwner,
@@ -163,8 +194,17 @@ fun TvQrScannerView(
                                     preview,
                                     analysis,
                                 )
+                                boundProviderRef.set(cameraProvider)
+                                boundPreviewRef.set(preview)
+                                boundAnalysisRef.set(analysis)
+                                if (disposed.get()) {
+                                    runCatching { analysis.clearAnalyzer() }
+                                    runCatching { cameraProvider.unbind(preview, analysis) }
+                                }
                             }.onFailure { err ->
-                                cameraError = "相机初始化失败（${err.javaClass.simpleName}），请直接填写下方电视配服地址"
+                                if (!disposed.get()) {
+                                    cameraError = "相机初始化失败（${err.javaClass.simpleName}），请直接填写下方电视配服地址"
+                                }
                             }
                         },
                         ContextCompat.getMainExecutor(ctx),

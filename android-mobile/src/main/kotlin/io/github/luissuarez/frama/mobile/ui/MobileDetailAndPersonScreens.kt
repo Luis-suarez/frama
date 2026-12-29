@@ -140,9 +140,10 @@ fun MobileDetailScreen(
     val activeSource: MediaSourceSummary? = detail.mediaSources.firstOrNull { it.id == selectedSourceId }
         ?: detail.mediaSources.firstOrNull()
 
-    val isSeries = detail.itemType.equals("Series", ignoreCase = true) || uiState.detailSeasons.isNotEmpty()
-    val seriesId = if (detail.itemType.equals("Series", ignoreCase = true)) detail.id else detail.seriesId
-    val primaryEpisode: EpisodeItem? = if (detail.itemType.equals("Series", ignoreCase = true)) {
+    val isSeriesObject = detail.itemType.equals("Series", ignoreCase = true)
+    val isSeries = isSeriesObject || uiState.detailSeasons.isNotEmpty()
+    val seriesId = if (isSeriesObject) detail.id else detail.seriesId
+    val primaryEpisode: EpisodeItem? = if (isSeriesObject) {
         uiState.detailEpisodes.firstOrNull { it.resumePositionMs > 5_000L }
             ?: uiState.detailEpisodes.firstOrNull { (it.playedPercentage ?: 0.0) < 95.0 }
             ?: uiState.detailEpisodes.firstOrNull()
@@ -238,19 +239,23 @@ fun MobileDetailScreen(
                         canFavorite = uiState.capabilities.supportsFavoriteToggle,
                         canMarkPlayed = uiState.capabilities.supportsPlayedToggle,
                         offlineRecord = itemOfflineRec,
-                        onPlay = { onPlay(primaryPlayTargetId, selectedSourceId) },
+                        onPlay = {
+                            // Never pass a Series-level mediaSourceId into an Episode playback call;
+                            // individual episodes own distinct MediaSource IDs on Emby/Jellyfin.
+                            onPlay(primaryPlayTargetId, if (isSeriesObject) null else selectedSourceId)
+                        },
                         onToggleFavorite = onToggleFavorite,
                         onTogglePlayed = onTogglePlayed,
                         onDownload = {
                             if (itemOfflineRec?.status == OfflineDownloadStatus.COMPLETED) {
                                 onOpenOfflineManager()
                             } else {
-                                onDownloadItem(primaryEpisode, if (primaryEpisode == null) selectedSourceId else null)
+                                onDownloadItem(primaryEpisode, if (primaryEpisode == null && !isSeriesObject) selectedSourceId else null)
                             }
                         },
                     )
 
-                    if (activeSource != null) {
+                    if (activeSource != null && !isSeriesObject) {
                         SourceSummaryCard(
                             source = activeSource,
                             totalSources = detail.mediaSources.size,
@@ -428,19 +433,21 @@ fun MobileDetailScreen(
                             canFavorite = uiState.capabilities.supportsFavoriteToggle,
                             canMarkPlayed = uiState.capabilities.supportsPlayedToggle,
                             offlineRecord = itemOfflineRec,
-                            onPlay = { onPlay(primaryPlayTargetId, selectedSourceId) },
+                            onPlay = {
+                                onPlay(primaryPlayTargetId, if (isSeriesObject) null else selectedSourceId)
+                            },
                             onToggleFavorite = onToggleFavorite,
                             onTogglePlayed = onTogglePlayed,
                             onDownload = {
                                 if (itemOfflineRec?.status == OfflineDownloadStatus.COMPLETED) {
                                     onOpenOfflineManager()
                                 } else {
-                                    onDownloadItem(primaryEpisode, if (primaryEpisode == null) selectedSourceId else null)
+                                    onDownloadItem(primaryEpisode, if (primaryEpisode == null && !isSeriesObject) selectedSourceId else null)
                                 }
                             },
                         )
 
-                        if (activeSource != null) {
+                        if (activeSource != null && !isSeriesObject) {
                             SourceSummaryCard(
                                 source = activeSource,
                                 totalSources = detail.mediaSources.size,

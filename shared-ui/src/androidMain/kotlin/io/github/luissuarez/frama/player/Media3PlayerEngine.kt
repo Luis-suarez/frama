@@ -128,6 +128,9 @@ class Media3PlayerEngine(
     // into each MediaSource so concurrent profile/server switches or release() can NEVER
     // attach a newly active account's credentials to an in-flight request (P1-03).
     private var activeSessionHttpHandle: EmbyOriginSafeHttp.MediaHttpClientHandle? = null
+    private val defaultAnonymousHttpHandle: EmbyOriginSafeHttp.MediaHttpClientHandle by lazy {
+        EmbyOriginSafeHttp.createSessionMediaClientHandle(boundAuth = null, followSystemProxy = followSystemProxy)
+    }
     private var activeBoundAuth: ServerAuthContext? = null
 
     private val _state = MutableStateFlow(PlayerUiState())
@@ -1186,7 +1189,7 @@ class Media3PlayerEngine(
             releasePlayerInternal(clearPlan = true)
             frameRateController?.restoreOriginalMode()
             resetMediaOffsetsInternal()
-            activeSessionHttpHandle?.clearRedirectCache()
+            activeSessionHttpHandle?.close()
             activeSessionHttpHandle = null
             activeBoundAuth = null
             currentSpeed = 1.0f
@@ -1584,7 +1587,7 @@ class Media3PlayerEngine(
         // Default factory carries zero auth; every actual playback binds an immutable per-session
         // MediaSource with its frozen auth snapshot via `buildSessionMediaSource`.
         val anonymousFactory = DefaultMediaSourceFactory(
-            OkHttpDataSource.Factory(EmbyOriginSafeHttp.createSessionMediaClientHandle(boundAuth = null).client),
+            OkHttpDataSource.Factory(defaultAnonymousHttpHandle.client),
         )
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -1597,6 +1600,7 @@ class Media3PlayerEngine(
             .setSeekParameters(SeekParameters.CLOSEST_SYNC)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
             .build()
         exo.setVideoChangeFrameRateStrategy(
             if (autoFrameRateEnabled) {

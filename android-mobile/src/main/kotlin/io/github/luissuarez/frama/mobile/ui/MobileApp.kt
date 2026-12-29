@@ -248,13 +248,15 @@ private fun ParentalGateDialog(
     onSubmit: (String) -> Boolean,
     onDismiss: () -> Unit,
 ) {
-    var answerInput by remember(gate.leftOperand, gate.rightOperand) { mutableStateOf("") }
+    var answerInput by remember(gate.leftOperand, gate.rightOperand, gate.usesPin) { mutableStateOf("") }
     val title = when (gate.action) {
         ParentalGateAction.EXIT_KIDS_MODE -> "家长验证 · 退出儿童空间"
         ParentalGateAction.OPEN_SETTINGS -> "家长验证 · 进入应用设置"
         ParentalGateAction.OPEN_ADD_SERVER -> "家长验证 · 添加服务器"
         ParentalGateAction.MANAGE_SERVERS -> "家长验证 · 管理服务器"
         ParentalGateAction.DELETE_OFFLINE_RECORD -> "家长验证 · 删除离线缓存"
+        ParentalGateAction.CONFIGURE_KIDS_LIBRARIES -> "家长验证 · 授权儿童片库"
+        ParentalGateAction.MANAGE_PARENTAL_PIN -> "家长验证 · 管理家长锁 PIN"
     }
     Box(
         modifier = Modifier
@@ -288,17 +290,32 @@ private fun ParentalGateDialog(
                 color = MobileTokens.TextPrimary,
             )
             Text(
-                text = "为防止儿童误操作，请先完成算术验证：${gate.promptText}",
+                text = if (gate.usesPin) {
+                    "已启用 4 位家长密码保护，请输入家长 PIN 码以继续。"
+                } else {
+                    "为防止儿童误操作，请先完成算术验证：${gate.promptText}"
+                },
                 fontSize = 13.sp,
                 color = MobileTokens.TextSecondary,
             )
             OutlinedTextField(
                 value = answerInput,
                 onValueChange = { next -> answerInput = next.filter { it.isDigit() }.take(4) },
-                placeholder = { Text("请输入计算结果", color = MobileTokens.TextMuted, fontSize = 13.sp) },
+                placeholder = {
+                    Text(
+                        if (gate.usesPin) "请输入 4 位数字 PIN" else "请输入计算结果",
+                        color = MobileTokens.TextMuted,
+                        fontSize = 13.sp,
+                    )
+                },
+                visualTransformation = if (gate.usesPin) {
+                    androidx.compose.ui.text.input.PasswordVisualTransformation()
+                } else {
+                    androidx.compose.ui.text.input.VisualTransformation.None
+                },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Number,
+                    keyboardType = KeyboardType.NumberPassword,
                     imeAction = ImeAction.Done,
                 ),
                 keyboardActions = KeyboardActions(onDone = { onSubmit(answerInput) }),
@@ -361,6 +378,7 @@ private fun MobileRouteContent(
                 onOpenServerSwitcher = { stateHolder.openSheet(MobileSheet.SERVER_SWITCHER) },
                 onOpenOfflineManager = { stateHolder.openSheet(MobileSheet.OFFLINE_MANAGER) },
                 onOpenAddServer = { stateHolder.openSheet(MobileSheet.ADD_SERVER) },
+                onConfigureKidsLibraries = { stateHolder.requestProtectedAction(ParentalGateAction.CONFIGURE_KIDS_LIBRARIES) },
                 onExitKidsMode = { stateHolder.requestProtectedAction(ParentalGateAction.EXIT_KIDS_MODE) },
                 onOpenDetail = stateHolder::openDetail,
                 onQuickPlay = { itemId -> stateHolder.playItem(itemId) },
@@ -378,7 +396,8 @@ private fun MobileRouteContent(
                 onSelectSort = stateHolder::updateLibrarySort,
                 onToggleUnplayed = stateHolder::toggleLibraryUnplayed,
                 onToggleFavorites = stateHolder::toggleLibraryFavorites,
-                onSelectMinYear = stateHolder::updateLibraryMinYear,
+                onSelectYearRange = stateHolder::updateLibraryYearRange,
+                onSelectGenre = stateHolder::updateLibraryGenre,
                 onLoadMore = { stateHolder.loadLibraryItems(reset = false) },
                 onRefresh = { stateHolder.loadLibraryItems(reset = true) },
                 onOpenOfflineManager = { stateHolder.openSheet(MobileSheet.OFFLINE_MANAGER) },

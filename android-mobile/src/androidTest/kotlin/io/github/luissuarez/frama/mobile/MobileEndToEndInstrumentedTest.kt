@@ -365,6 +365,11 @@ class MobileEndToEndInstrumentedTest {
             "Tapping Play on a cached episode from Detail MUST route to local offline playback",
             holder.uiState.value.playingOfflineRecord,
         )
+        assertTrue(
+            "Offline playback of a cached Series episode MUST preserve episode list & nextEpisode",
+            holder.uiState.value.episodeContext.seasonEpisodes.isNotEmpty() &&
+                holder.uiState.value.episodeContext.nextEpisode != null,
+        )
         Thread.sleep(2_500L)
         assertTrue("Offline playback position must advance > 1500ms", engine.currentPositionMs() > 1_500L)
         composeRule.runOnUiThread { holder.exitPlayer() }

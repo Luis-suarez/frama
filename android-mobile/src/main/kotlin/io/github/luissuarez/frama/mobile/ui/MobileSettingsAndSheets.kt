@@ -103,6 +103,7 @@ fun MobileSettingsScreen(
     stateHolder: MobileAppStateHolder,
 ) {
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val horizontalPad = if (isTablet) 28.dp else 16.dp
     var activeGroup by remember { mutableStateOf(SettingsTabGroup.SERVER) }
 
@@ -153,6 +154,10 @@ fun MobileSettingsScreen(
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(if (selected) Color(0x1AFFFFFF) else Color.Transparent)
                                 .clickable { activeGroup = tab }
+                                .semantics {
+                                    role = Role.Tab
+                                    this.selected = selected
+                                }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -177,7 +182,7 @@ fun MobileSettingsScreen(
                         .weight(1f)
                         .fillMaxHeight()
                         .verticalScroll(rememberScrollState())
-                        .padding(bottom = 28.dp),
+                        .padding(bottom = navBottom + 32.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     when (activeGroup) {
@@ -196,7 +201,7 @@ fun MobileSettingsScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(rememberScrollState())
-                    .padding(start = horizontalPad, end = horizontalPad, bottom = 32.dp),
+                    .padding(start = horizontalPad, end = horizontalPad, bottom = navBottom + 32.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 SettingsServerCard(uiState, stateHolder)
@@ -706,8 +711,8 @@ private fun SettingsPlaybackCard(
             onCheckedChange = stateHolder::updatePreferChineseSub,
         )
         SettingsSwitchRow(
-            title = "本地安全媒体中继保护",
-            subtitle = "通过本机安全通道转发视频流，避免跳转泄露凭据",
+            title = "跨源跳转凭据保护",
+            subtitle = "视频地址跳转第三方线路时自动隐藏账号信息",
             checked = uiState.corePrefs.enableLocalMediaRelay,
             onCheckedChange = { enabled ->
                 stateHolder.updateCorePreferences { it.copy(enableLocalMediaRelay = enabled) }
@@ -724,6 +729,19 @@ private fun SettingsPlaybackCard(
                     stateHolder.switchKidsMode(enableKids)
                 }
             },
+        )
+        SettingsActionRow(
+            icon = MobileIcon.SHIELD,
+            iconTint = MobileTokens.AccentGold,
+            title = "儿童片库授权与家长 PIN 锁",
+            subtitle = buildString {
+                val allowedCount = uiState.mobileSettings.kidsAllowedLibraryIds.size
+                append(if (allowedCount > 0) "已授权 $allowedCount 个儿童片库" else "勾选主服动画/儿童片库")
+                append(" · ")
+                append(if (uiState.mobileSettings.hasParentalPin) "已设 4 位 PIN" else "当前使用算术锁")
+            },
+            onClick = { stateHolder.openKidsLibraryAuthSheet() },
+            testTagName = "row_kids_library_auth",
         )
     }
 }
@@ -793,6 +811,7 @@ fun MobileSheetHost(
         MobileSheet.CONFIG_TRANSFER -> "加密配置包迁移"
         MobileSheet.OTA_UPDATE -> "应用更新"
         MobileSheet.LICENSES -> "开源许可与第三方声明"
+        MobileSheet.KIDS_LIBRARY_AUTH -> "儿童片库授权与家长锁"
         else -> ""
     }
 
@@ -904,6 +923,7 @@ fun MobileSheetHost(
                             MobileSheet.CONFIG_TRANSFER -> ConfigTransferSheetContent(stateHolder)
                             MobileSheet.OTA_UPDATE -> OtaUpdateSheetContent(uiState, updateInstallState, stateHolder)
                             MobileSheet.LICENSES -> LicensesSheetContent()
+                            MobileSheet.KIDS_LIBRARY_AUTH -> KidsLibraryAuthSheetContent(uiState, stateHolder)
                             else -> Unit
                         }
                     }
@@ -1174,8 +1194,15 @@ private fun AddServerSheetContent(
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if (scanning) {
+                androidx.compose.material3.CircularProgressIndicator(
+                    modifier = Modifier.size(13.dp),
+                    strokeWidth = 1.6.dp,
+                    color = MobileTokens.AccentGold,
+                )
+            }
             Text(
                 text = if (scanning) "局域网扫描 NAS 中…" else "局域网自动发现 NAS",
                 fontSize = 12.sp,
@@ -1620,6 +1647,11 @@ private fun PushToTvSheetLayout(
             .fillMaxWidth()
             .heightIn(max = maxContentHeight),
     ) {
+        if (feedback != null) {
+            Box(modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp)) {
+                FeedbackBanner(feedback)
+            }
+        }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1653,12 +1685,12 @@ private fun PushToTvSheetLayout(
                     value = tvPairUrl,
                     onValueChange = { tvPairUrl = it },
                     label = "电视配服地址",
-                    placeholder = "http://192.168.x.x:端口/pair/…",
+                    placeholder = "http://tv.home.example:8080/pair/…",
                     testTagName = "input_tv_pair_url",
                 )
 
                 Text(
-                    text = "请在可信家庭局域网内使用，凭据将通过局域网 HTTP 直传至电视。",
+                    text = "请在家庭 Wi-Fi 内使用，配置仅在局域网内点对点直传至客厅电视。",
                     fontSize = 11.5.sp,
                     color = MobileTokens.TextMuted,
                 )
@@ -1714,23 +1746,23 @@ private fun PushToTvSheetLayout(
                         value = tvProxyDraft,
                         onValueChange = { tvProxyDraft = it },
                         label = "电视代理地址",
-                        placeholder = "http://192.168.x.x:7890",
+                        placeholder = "http://proxy.home.example:7890",
                     )
                 }
 
-                FeedbackBanner(feedback)
-                Spacer(Modifier.height(24.dp))
+                Spacer(Modifier.height(28.dp))
             }
             if (scrollState.canScrollForward) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(44.dp)
+                        .height(54.dp)
                         .background(
                             Brush.verticalGradient(
                                 0.0f to Color.Transparent,
-                                0.55f to Color(0xD9111218),
+                                0.45f to Color(0xE6111218),
+                                0.85f to Color(0xFA111218),
                                 1.0f to Color(0xFA111218),
                             ),
                         ),
@@ -1924,7 +1956,12 @@ private fun OtaUpdateSheetContent(
             activeBg = if (ociSelected) Color(0x1CF5C542) else null,
             activeBorder = if (ociSelected) Color(0x88F5C542) else null,
             onClick = { stateHolder.updateOtaChannel("oci") },
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .semantics {
+                    role = Role.Tab
+                    this.selected = ociSelected
+                },
         )
         MobileTonalButton(
             text = "官方直连通道",
@@ -1933,7 +1970,12 @@ private fun OtaUpdateSheetContent(
             activeBg = if (!ociSelected) Color(0x1CF5C542) else null,
             activeBorder = if (!ociSelected) Color(0x88F5C542) else null,
             onClick = { stateHolder.updateOtaChannel("github") },
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .semantics {
+                    role = Role.Tab
+                    this.selected = !ociSelected
+                },
         )
     }
 
@@ -2113,6 +2155,163 @@ private fun MobileTextField(
             modifier = Modifier
                 .fillMaxWidth()
                 .then(if (testTagName != null) Modifier.testTag(testTagName) else Modifier),
+        )
+    }
+}
+
+@Composable
+private fun KidsLibraryAuthSheetContent(
+    uiState: MobileUiState,
+    stateHolder: MobileAppStateHolder,
+) {
+    val availableLibs = uiState.parentLibrariesForKids.ifEmpty {
+        if (!uiState.kidsModeActive) uiState.homeData?.libraries.orEmpty() else emptyList()
+    }
+    var selectedIds by remember(uiState.mobileSettings.kidsAllowedLibraryIds) {
+        mutableStateOf(uiState.mobileSettings.kidsAllowedLibraryIds)
+    }
+    var pinDraft by remember { mutableStateOf("") }
+    var pinFeedback by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+
+    Text(
+        text = "方式一 · 授权主空间儿童/动画片库（推荐）",
+        fontSize = 13.5.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = MobileTokens.TextPrimary,
+    )
+    Text(
+        text = "勾选后，儿童空间仅展示以下片库并只读隔离，绝不记录或影响个人空间的播放进度与收藏。",
+        fontSize = 12.sp,
+        color = MobileTokens.TextMuted,
+    )
+
+    if (availableLibs.isEmpty()) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(MobileTokens.SurfaceElevated)
+                .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(12.dp))
+                .padding(14.dp),
+        ) {
+            Text(
+                text = "主空间尚未加载片库，请先在个人空间连接媒体服务器，或直接为儿童空间添加独立儿童账号。",
+                fontSize = 12.5.sp,
+                color = MobileTokens.TextSecondary,
+            )
+        }
+    } else {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            availableLibs.forEach { lib ->
+                val checked = lib.id in selectedIds
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (checked) Color(0x1FF5C542) else MobileTokens.SurfaceElevated)
+                        .border(
+                            1.dp,
+                            if (checked) Color(0x88F5C542) else MobileTokens.HairlineSubtle,
+                            RoundedCornerShape(12.dp),
+                        )
+                        .clickable {
+                            selectedIds = if (checked) selectedIds - lib.id else selectedIds + lib.id
+                        }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = lib.name,
+                        fontSize = 13.5.sp,
+                        fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (checked) MobileTokens.AccentGold else MobileTokens.TextPrimary,
+                    )
+                    if (checked) {
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(CircleShape)
+                                .background(MobileTokens.AccentGold),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            MobileVectorIcon(MobileIcon.CHECK, MobileTokens.CtaText, size = 13.dp)
+                        }
+                    }
+                }
+            }
+            MobilePrimaryCtaButton(
+                text = if (selectedIds.isEmpty()) "保存（取消全部授权）" else "保存并授权 ${selectedIds.size} 个片库",
+                onClick = { stateHolder.saveKidsAuthorizedLibraries(selectedIds) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("btn_save_kids_libraries"),
+            )
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(1.dp)
+            .background(MobileTokens.HairlineSubtle),
+    )
+
+    Text(
+        text = "家长锁密码（4 位 PIN）",
+        fontSize = 13.5.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = MobileTokens.TextPrimary,
+    )
+    Text(
+        text = if (uiState.mobileSettings.hasParentalPin) {
+            "当前已启用 4 位家长 PIN 锁。可输入新 4 位数字覆盖，或清除以恢复防误触算术题。"
+        } else {
+            "未设置 PIN 时使用乘法算术防误触锁；设置 4 位数字 PIN 可更可靠地防止高年级儿童自行退出。"
+        },
+        fontSize = 12.sp,
+        color = MobileTokens.TextMuted,
+    )
+    MobileTextField(
+        value = pinDraft,
+        onValueChange = { pinDraft = it.filter(Char::isDigit).take(4) },
+        label = "新 4 位数字 PIN",
+        placeholder = "例如：2580",
+        isPassword = true,
+        keyboardType = KeyboardType.NumberPassword,
+        testTagName = "input_parental_pin",
+    )
+    FeedbackBanner(pinFeedback)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (uiState.mobileSettings.hasParentalPin) {
+            MobileTonalButton(
+                text = "清除 PIN",
+                onClick = {
+                    stateHolder.updateParentalPin(null)
+                    pinDraft = ""
+                    pinFeedback = true to "已清除家长 PIN，已切换回算术防误触锁"
+                },
+                modifier = Modifier.weight(1f),
+            )
+        }
+        MobilePrimaryCtaButton(
+            text = "保存 4 位 PIN",
+            enabled = pinDraft.length == 4,
+            onClick = {
+                if (stateHolder.updateParentalPin(pinDraft)) {
+                    pinDraft = ""
+                    pinFeedback = true to "已保存 4 位家长 PIN 码"
+                } else {
+                    pinFeedback = false to "请输入 4 位纯数字 PIN"
+                }
+            },
+            modifier = Modifier
+                .weight(1f)
+                .testTag("btn_save_parental_pin"),
         )
     }
 }

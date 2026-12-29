@@ -118,6 +118,12 @@ data class OfflineDownloadRecord(
     val totalBytes: Long? = null,
     val durationMs: Long? = null,
     val lastPositionMs: Long = 0L,
+    val seasonNumber: Int? = null,
+    val episodeNumber: Int? = null,
+    val introStartMs: Long? = null,
+    val introEndMs: Long? = null,
+    val outroStartMs: Long? = null,
+    val outroEndMs: Long? = null,
     val status: OfflineDownloadStatus = OfflineDownloadStatus.QUEUED,
     val pausedByWifiPolicy: Boolean = false,
     val errorMessage: String? = null,
@@ -343,4 +349,29 @@ fun subtitleMimeTypeForFilename(filename: String): Pair<String, String>? {
         lower.endsWith(".vtt") -> "VTT" to "text/vtt"
         else -> null
     }
+}
+
+private val SEASON_EPISODE_REGEX = Regex("S(\\d+)E(\\d+)", RegexOption.IGNORE_CASE)
+
+/**
+ * Deterministic numeric ordering for offline episode records so multi-episode series with >= 10
+ * episodes NEVER sort lexicographically (`S1E1 -> S1E10 -> S1E2`).
+ */
+fun sortOfflineEpisodeRecords(records: List<OfflineDownloadRecord>): List<OfflineDownloadRecord> {
+    return records.sortedWith(
+        compareBy<OfflineDownloadRecord>(
+            { rec ->
+                rec.seasonNumber ?: rec.subtitle?.let { sub ->
+                    SEASON_EPISODE_REGEX.find(sub)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                } ?: Int.MAX_VALUE
+            },
+            { rec ->
+                rec.episodeNumber ?: rec.subtitle?.let { sub ->
+                    SEASON_EPISODE_REGEX.find(sub)?.groupValues?.getOrNull(2)?.toIntOrNull()
+                } ?: Int.MAX_VALUE
+            },
+            { it.createdAtMs },
+            { it.episodeId.orEmpty() },
+        ),
+    )
 }

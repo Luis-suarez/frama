@@ -17,6 +17,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -60,7 +61,10 @@ class MobileOfflineDownloadManager(
 
     private fun isWithinBaseDir(file: File): Boolean {
         val canonical = runCatching { file.canonicalPath }.getOrNull() ?: return false
-        return canonical.startsWith(baseDirCanonicalPrefix)
+        if (!canonical.startsWith(baseDirCanonicalPrefix)) return false
+        val name = File(canonical).name.lowercase(Locale.ROOT)
+        if (name.endsWith(".json") || name.endsWith(".tmp")) return false
+        return true
     }
 
     private fun notifyActiveDownloads() {
@@ -134,6 +138,8 @@ class MobileOfflineDownloadManager(
                     subtitle = rec.subtitle,
                     posterUrl = rec.posterUrl,
                     durationMs = rec.durationMs,
+                    seasonNumber = rec.seasonNumber,
+                    episodeNumber = rec.episodeNumber,
                 )
                 if (blocked == null) resumed += 1
             }
@@ -169,6 +175,8 @@ class MobileOfflineDownloadManager(
         subtitle: String?,
         posterUrl: String?,
         durationMs: Long?,
+        seasonNumber: Int? = null,
+        episodeNumber: Int? = null,
     ): String? {
         val wifiOnly = prefsStore.settings.value.wifiOnlyDownload
         if (wifiOnly && MobileNetworkHelper.isOnMeteredCellular(appContext)) {
@@ -195,6 +203,8 @@ class MobileOfflineDownloadManager(
         val initialRecord = existing?.copy(
             status = OfflineDownloadStatus.DOWNLOADING,
             downloadedBytes = existingPartBytes,
+            seasonNumber = seasonNumber ?: existing.seasonNumber,
+            episodeNumber = episodeNumber ?: existing.episodeNumber,
             pausedByWifiPolicy = false,
             errorMessage = null,
         ) ?: OfflineDownloadRecord(
@@ -210,6 +220,8 @@ class MobileOfflineDownloadManager(
             localFilePath = finalFile.absolutePath,
             downloadedBytes = existingPartBytes,
             durationMs = durationMs,
+            seasonNumber = seasonNumber,
+            episodeNumber = episodeNumber,
             status = OfflineDownloadStatus.DOWNLOADING,
             createdAtMs = System.currentTimeMillis(),
         )
@@ -227,6 +239,11 @@ class MobileOfflineDownloadManager(
                     expectedServerId = serverId,
                 )
                 relayClientSessionId = plan.clientSessionId.takeIf { it.isNotBlank() }
+                // Abort immediately without re-inserting if user cancelled/deleted while resolve blocked.
+                coroutineContext.ensureActive()
+                if (_records.value[key]?.status != OfflineDownloadStatus.DOWNLOADING) {
+                    return@launch
+                }
                 val downloadUrl = selectEffectivePlaybackUrl(plan)
                 val boundAuth = if (planUsesLoopbackRelayOnly(plan)) null else plan.authContext
                 val sessionHandle = EmbyOriginSafeHttp.createSessionMediaClientHandle(
@@ -241,6 +258,11 @@ class MobileOfflineDownloadManager(
                 }
                 val call = sessionHandle.client.newCall(reqBuilder.build())
                 activeCalls[key] = call
+                coroutineContext.ensureActive()
+                if (_records.value[key]?.status != OfflineDownloadStatus.DOWNLOADING) {
+                    call.cancel()
+                    return@launch
+                }
 
                 call.execute().use { resp ->
                     if (!resp.isSuccessful && resp.code != 206) {
@@ -264,10 +286,11 @@ class MobileOfflineDownloadManager(
                         error("本机可用存储空间不足，已中止离线缓存（需预留至少 200 MB 安全余量）")
                     }
 
+                    // Strict CAS without `?: initialRecord` fallback so a deleted task can NEVER resurrect.
                     var stillDownloading = false
                     _records.update { map ->
-                        val cur = map[key] ?: initialRecord
-                        if (cur.status != OfflineDownloadStatus.DOWNLOADING) {
+                        val cur = map[key]
+                        if (cur == null || cur.status != OfflineDownloadStatus.DOWNLOADING) {
                             map
                         } else {
                             stillDownloading = true
@@ -275,6 +298,9 @@ class MobileOfflineDownloadManager(
                                 key to cur.copy(
                                     mediaSourceId = plan.mediaSourceId,
                                     durationMs = plan.durationMs ?: durationMs,
+                                    introStartMs = plan.introStartMs ?: cur.introStartMs,
+                                    introEndMs = plan.introEndMs ?: cur.introEndMs,
+                                    outroStartMs = plan.outroStartMs ?: cur.outroStartMs,
                                     downloadedBytes = baseOffset,
                                     totalBytes = totalBytes,
                                     pausedByWifiPolicy = false,
@@ -293,23 +319,26 @@ class MobileOfflineDownloadManager(
                         FileOutputStream(partFile, appendMode).use { output ->
                             val buffer = ByteArray(64 * 1024)
                             while (true) {
-                                if (_records.value[key]?.status != OfflineDownloadStatus.DOWNLOADING) {
+                                coroutineContext.ensureActive()
+                                val currentRec = _records.value[key]
+                                if (currentRec == null || currentRec.status != OfflineDownloadStatus.DOWNLOADING) {
                                     output.flush()
+                                    if (currentRec == null) runCatching { partFile.delete() }
                                     return@launch
                                 }
                                 if (prefsStore.settings.value.wifiOnlyDownload &&
                                     MobileNetworkHelper.isOnMeteredCellular(appContext)
                                 ) {
                                     output.flush()
-                                    upsertRecord(
-                                        (_records.value[key] ?: initialRecord).copy(
+                                    updateIfPresent(key) { cur ->
+                                        cur.copy(
                                             downloadedBytes = written,
                                             totalBytes = totalBytes,
                                             status = OfflineDownloadStatus.PAUSED,
                                             pausedByWifiPolicy = true,
                                             errorMessage = "已切至移动网络，等待 Wi-Fi 自动续传",
-                                        ),
-                                    )
+                                        )
+                                    }
                                     return@launch
                                 }
                                 val read = input.read(buffer)
@@ -342,7 +371,9 @@ class MobileOfflineDownloadManager(
                         }
                     }
 
-                    if (_records.value[key]?.status != OfflineDownloadStatus.DOWNLOADING) {
+                    val preFinalize = _records.value[key]
+                    if (preFinalize == null || preFinalize.status != OfflineDownloadStatus.DOWNLOADING) {
+                        if (preFinalize == null) runCatching { partFile.delete() }
                         return@launch
                     }
                     if (!isDownloadComplete(written, totalBytes)) {
@@ -361,35 +392,54 @@ class MobileOfflineDownloadManager(
                         fileSlug = fileSlug,
                     )
 
-                    upsertRecord(
-                        (_records.value[key] ?: initialRecord).copy(
-                            mediaSourceId = plan.mediaSourceId,
-                            localFilePath = finalFile.absolutePath,
-                            localSubtitlePaths = savedSubEntries.map { it.localFilePath },
-                            localSubtitleEntries = savedSubEntries,
-                            downloadedBytes = written,
-                            totalBytes = totalBytes ?: written,
-                            durationMs = plan.durationMs ?: durationMs,
-                            status = OfflineDownloadStatus.COMPLETED,
-                            pausedByWifiPolicy = false,
-                            errorMessage = null,
-                            completedAtMs = System.currentTimeMillis(),
-                        ),
-                    )
+                    val finalized = updateIfPresent(key) { cur ->
+                        if (cur.status != OfflineDownloadStatus.DOWNLOADING) {
+                            cur
+                        } else {
+                            cur.copy(
+                                mediaSourceId = plan.mediaSourceId,
+                                localFilePath = finalFile.absolutePath,
+                                localSubtitlePaths = savedSubEntries.map { it.localFilePath },
+                                localSubtitleEntries = savedSubEntries,
+                                downloadedBytes = written,
+                                totalBytes = totalBytes ?: written,
+                                durationMs = plan.durationMs ?: durationMs,
+                                introStartMs = plan.introStartMs ?: cur.introStartMs,
+                                introEndMs = plan.introEndMs ?: cur.introEndMs,
+                                outroStartMs = plan.outroStartMs ?: cur.outroStartMs,
+                                status = OfflineDownloadStatus.COMPLETED,
+                                pausedByWifiPolicy = false,
+                                errorMessage = null,
+                                completedAtMs = System.currentTimeMillis(),
+                            )
+                        }
+                    }
+                    if (!finalized) {
+                        // Record was deleted while external subtitles were downloading: purge orphaned files.
+                        runCatching { finalFile.delete() }
+                        savedSubEntries.forEach { entry -> runCatching { File(entry.localFilePath).delete() } }
+                    }
                 }
             } catch (ce: CancellationException) {
+                if (_records.value[key] == null) {
+                    runCatching { partFile.delete() }
+                    runCatching { finalFile.delete() }
+                }
                 throw ce
             } catch (err: Throwable) {
                 val cur = _records.value[key]
-                if (cur != null && cur.status != OfflineDownloadStatus.PAUSED) {
-                    upsertRecord(
-                        cur.copy(
-                            downloadedBytes = partFile.takeIf { it.isFile }?.length() ?: cur.downloadedBytes,
+                if (cur == null) {
+                    runCatching { partFile.delete() }
+                    runCatching { finalFile.delete() }
+                } else if (cur.status != OfflineDownloadStatus.PAUSED) {
+                    updateIfPresent(key) { latest ->
+                        latest.copy(
+                            downloadedBytes = partFile.takeIf { it.isFile }?.length() ?: latest.downloadedBytes,
                             status = OfflineDownloadStatus.FAILED,
                             pausedByWifiPolicy = false,
                             errorMessage = redactSensitiveText(err.message ?: "离线缓存失败"),
-                        ),
-                    )
+                        )
+                    }
                 }
             } finally {
                 activeCalls.remove(key)
@@ -490,6 +540,9 @@ class MobileOfflineDownloadManager(
             durationMs = record.durationMs,
             videoBadge = "本地离线",
             externalSubtitles = externalSubs,
+            introStartMs = record.introStartMs,
+            introEndMs = record.introEndMs,
+            outroStartMs = record.outroStartMs,
             seriesId = if (isEpisode) record.itemId else null,
             serverId = record.serverId,
             clientSessionId = "",
@@ -558,6 +611,25 @@ class MobileOfflineDownloadManager(
         if (persist) persistIndex()
     }
 
+    /**
+     * Atomic update that ONLY mutates an existing record and NEVER resurrects a concurrently
+     * cancelled/deleted entry. Returns true iff the entry still existed and was updated.
+     */
+    private fun updateIfPresent(
+        key: String,
+        persist: Boolean = true,
+        transform: (OfflineDownloadRecord) -> OfflineDownloadRecord,
+    ): Boolean {
+        var updated = false
+        _records.update { map ->
+            val cur = map[key] ?: return@update map
+            updated = true
+            map + (key to transform(cur))
+        }
+        if (updated && persist) persistIndex()
+        return updated
+    }
+
     @Synchronized
     private fun persistIndex() {
         runCatching {
@@ -595,6 +667,12 @@ class MobileOfflineDownloadManager(
                         rec.totalBytes?.let { put("totalBytes", it) }
                         rec.durationMs?.let { put("durationMs", it) }
                         put("lastPositionMs", rec.lastPositionMs)
+                        rec.seasonNumber?.let { put("seasonNumber", it) }
+                        rec.episodeNumber?.let { put("episodeNumber", it) }
+                        rec.introStartMs?.let { put("introStartMs", it) }
+                        rec.introEndMs?.let { put("introEndMs", it) }
+                        rec.outroStartMs?.let { put("outroStartMs", it) }
+                        rec.outroEndMs?.let { put("outroEndMs", it) }
                         put("status", rec.status.name)
                         put("pausedByWifiPolicy", rec.pausedByWifiPolicy)
                         rec.errorMessage?.let { put("errorMessage", it) }
@@ -680,6 +758,12 @@ class MobileOfflineDownloadManager(
                             totalBytes = if (obj.has("totalBytes")) obj.optLong("totalBytes") else null,
                             durationMs = if (obj.has("durationMs")) obj.optLong("durationMs") else null,
                             lastPositionMs = obj.optLong("lastPositionMs", 0L).coerceAtLeast(0L),
+                            seasonNumber = if (obj.has("seasonNumber")) obj.optInt("seasonNumber") else null,
+                            episodeNumber = if (obj.has("episodeNumber")) obj.optInt("episodeNumber") else null,
+                            introStartMs = if (obj.has("introStartMs")) obj.optLong("introStartMs") else null,
+                            introEndMs = if (obj.has("introEndMs")) obj.optLong("introEndMs") else null,
+                            outroStartMs = if (obj.has("outroStartMs")) obj.optLong("outroStartMs") else null,
+                            outroEndMs = if (obj.has("outroEndMs")) obj.optLong("outroEndMs") else null,
                             status = restoredStatus,
                             pausedByWifiPolicy = obj.optBoolean("pausedByWifiPolicy", false),
                             errorMessage = obj.optString("errorMessage").takeIf { it.isNotBlank() },

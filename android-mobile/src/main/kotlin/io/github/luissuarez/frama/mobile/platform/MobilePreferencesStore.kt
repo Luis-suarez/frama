@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
+import java.util.Locale
 
 data class MobileUserSettings(
     val cellularQuality: CellularQualityTier = CellularQualityTier.P1080_8M,
@@ -18,6 +20,9 @@ data class MobileUserSettings(
     val defaultAspectMode: VideoAspectMode = VideoAspectMode.FIT,
     val updateChannel: String = "oci",
     val kidsModeEnabled: Boolean = false,
+    val hasParentalPin: Boolean = false,
+    val kidsAllowedLibraryIds: Set<String> = emptySet(),
+    val kidsAuthorizedServerId: String? = null,
 )
 
 /**
@@ -41,6 +46,9 @@ class MobilePreferencesStore(context: Context) {
         defaultAspectMode = VideoAspectMode.fromStorageKey(prefs.getString(KEY_ASPECT_MODE, null)),
         updateChannel = prefs.getString(KEY_UPDATE_CHANNEL, "oci")?.takeIf { it == "oci" || it == "github" } ?: "oci",
         kidsModeEnabled = prefs.getBoolean(KEY_KIDS_MODE, false),
+        hasParentalPin = !prefs.getString(KEY_PARENTAL_PIN_HASH, null).isNullOrBlank(),
+        kidsAllowedLibraryIds = prefs.getStringSet(KEY_KIDS_ALLOWED_LIBRARIES, emptySet()).orEmpty().toSet(),
+        kidsAuthorizedServerId = prefs.getString(KEY_KIDS_AUTH_SERVER_ID, null)?.trim()?.takeIf { it.isNotEmpty() },
     )
 
     fun updateSettings(transform: (MobileUserSettings) -> MobileUserSettings): MobileUserSettings {
@@ -54,8 +62,34 @@ class MobilePreferencesStore(context: Context) {
             .putString(KEY_ASPECT_MODE, next.defaultAspectMode.storageKey)
             .putString(KEY_UPDATE_CHANNEL, next.updateChannel)
             .putBoolean(KEY_KIDS_MODE, next.kidsModeEnabled)
+            .putStringSet(KEY_KIDS_ALLOWED_LIBRARIES, next.kidsAllowedLibraryIds)
+            .putString(KEY_KIDS_AUTH_SERVER_ID, next.kidsAuthorizedServerId)
             .apply()
         return next
+    }
+
+    fun setParentalPin(rawPin: String?): Boolean {
+        val clean = rawPin?.trim().orEmpty()
+        if (clean.isEmpty()) {
+            prefs.edit().remove(KEY_PARENTAL_PIN_HASH).apply()
+            _settings.value = _settings.value.copy(hasParentalPin = false)
+            return true
+        }
+        if (clean.length != 4 || !clean.all(Char::isDigit)) return false
+        val hashed = hashParentalPin(clean)
+        prefs.edit().putString(KEY_PARENTAL_PIN_HASH, hashed).apply()
+        _settings.value = _settings.value.copy(hasParentalPin = true)
+        return true
+    }
+
+    fun verifyParentalPin(rawPin: String): Boolean {
+        val stored = prefs.getString(KEY_PARENTAL_PIN_HASH, null)?.takeIf { it.isNotBlank() } ?: return false
+        val clean = rawPin.trim()
+        if (clean.length != 4 || !clean.all(Char::isDigit)) return false
+        return MessageDigest.isEqual(
+            stored.toByteArray(Charsets.UTF_8),
+            hashParentalPin(clean).toByteArray(Charsets.UTF_8),
+        )
     }
 
     fun getKidsProfileId(): String? =
@@ -140,6 +174,14 @@ class MobilePreferencesStore(context: Context) {
         private const val KEY_UPDATE_CHANNEL = "update_channel"
         private const val KEY_KIDS_MODE = "kids_mode_enabled"
         private const val KEY_KIDS_PROFILE_ID = "kids_profile_id"
+        private const val KEY_PARENTAL_PIN_HASH = "parental_pin_hash_v1"
+        private const val KEY_KIDS_ALLOWED_LIBRARIES = "kids_allowed_library_ids"
+        private const val KEY_KIDS_AUTH_SERVER_ID = "kids_authorized_server_id"
         private const val MAX_RECENT_SEARCHES = 10
+
+        internal fun hashParentalPin(pin: String): String =
+            MessageDigest.getInstance("SHA-256")
+                .digest("frama-parental-pin-v1:$pin".toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(Locale.US, it) }
     }
 }

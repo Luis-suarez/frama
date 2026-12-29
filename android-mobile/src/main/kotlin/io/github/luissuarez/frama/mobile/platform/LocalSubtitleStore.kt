@@ -151,7 +151,10 @@ class LocalSubtitleStore(context: Context) {
     private fun isWithinSubDir(file: File): Boolean {
         if (!file.isFile) return false
         val canonical = runCatching { file.canonicalPath }.getOrNull() ?: return false
-        return canonical.startsWith(subDirCanonicalPrefix)
+        if (!canonical.startsWith(subDirCanonicalPrefix)) return false
+        val name = File(canonical).name.lowercase(Locale.ROOT)
+        if (name.endsWith(".json") || name.endsWith(".tmp")) return false
+        return true
     }
 
     private fun resolveDisplayName(uri: Uri): String? {

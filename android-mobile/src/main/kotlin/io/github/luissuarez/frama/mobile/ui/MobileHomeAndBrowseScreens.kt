@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -81,6 +82,7 @@ fun MobileHomeScreen(
     onOpenServerSwitcher: () -> Unit,
     onOpenOfflineManager: () -> Unit,
     onOpenAddServer: () -> Unit,
+    onConfigureKidsLibraries: () -> Unit,
     onExitKidsMode: () -> Unit,
     onOpenDetail: (String) -> Unit,
     onQuickPlay: (String) -> Unit,
@@ -88,6 +90,7 @@ fun MobileHomeScreen(
     onRetryHome: () -> Unit,
 ) {
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val horizontalPad = if (isTablet) 28.dp else 16.dp
 
     if (uiState.activeServer == null && !uiState.isLoadingBootstrap) {
@@ -154,12 +157,14 @@ fun MobileHomeScreen(
                 icon = if (uiState.kidsModeActive) MobileIcon.SHIELD else MobileIcon.SERVER,
                 title = if (uiState.kidsModeActive) "儿童模式 · 独立片库空间" else "欢迎使用 Frama 帧影",
                 description = if (uiState.kidsModeActive) {
-                    "当前儿童空间尚未配置独立媒体服务器，片库、进度、收藏与离线缓存均与个人空间严格隔离。"
+                    "可从主空间一键勾选授权动画/儿童片库（零影响个人观看记录），或为孩子单独绑定专属儿童账号服务器。"
                 } else {
                     "连接您的 Emby、Jellyfin、Plex 或飞牛影视媒体服务器，开启私人影院之旅。"
                 },
-                actionText = "添加媒体服务器",
-                onAction = onOpenAddServer,
+                actionText = if (uiState.kidsModeActive) "授权主空间儿童片库" else "添加媒体服务器",
+                onAction = if (uiState.kidsModeActive) onConfigureKidsLibraries else onOpenAddServer,
+                secondaryActionText = if (uiState.kidsModeActive) "添加独立儿童服务器" else null,
+                onSecondaryAction = if (uiState.kidsModeActive) onOpenAddServer else null,
                 modifier = Modifier.align(Alignment.Center),
             )
         }
@@ -185,7 +190,7 @@ fun MobileHomeScreen(
     ) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = 28.dp),
+            contentPadding = PaddingValues(bottom = if (isTablet) navBottom + 32.dp else 28.dp),
         ) {
             // Hero stage (full-bleed edge-to-edge under status bar with cutout-safe top chrome)
             item(key = "hero") {
@@ -230,7 +235,11 @@ fun MobileHomeScreen(
                                     color = MobileTokens.AccentGold,
                                 )
                                 Text(
-                                    text = "片库、进度、收藏与离线缓存均与个人空间严格隔离",
+                                    text = if (uiState.kidsBorrowingPersonalServer) {
+                                        "仅展示已授权儿童片库 · 零写入个人观看与收藏"
+                                    } else {
+                                        "片库、进度、收藏与离线缓存均与个人空间严格隔离"
+                                    },
                                     fontSize = 11.5.sp,
                                     color = MobileTokens.TextSecondary,
                                     maxLines = 1,
@@ -773,13 +782,15 @@ fun MobileLibraryScreen(
     onSelectSort: (LibrarySortOption) -> Unit,
     onToggleUnplayed: () -> Unit,
     onToggleFavorites: () -> Unit,
-    onSelectMinYear: (Int?) -> Unit,
+    onSelectYearRange: (Int?, Int?) -> Unit,
+    onSelectGenre: (String?) -> Unit,
     onLoadMore: () -> Unit,
     onRefresh: () -> Unit,
     onOpenOfflineManager: () -> Unit,
     onOpenDetail: (String) -> Unit,
 ) {
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val horizontalPad = if (isTablet) 28.dp else 16.dp
     val columns = if (isTablet) MobileTokens.TabletPosterColumns else MobileTokens.PhonePosterColumns
     val libraries = uiState.homeData?.libraries.orEmpty()
@@ -858,9 +869,15 @@ fun MobileLibraryScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 LibrarySortOption.entries.forEach { sort ->
+                    val isSelected = uiState.librarySort == sort
+                    val sortText = if (isSelected) {
+                        "${sort.label}${if (uiState.librarySortAscending) " ↑" else " ↓"}"
+                    } else {
+                        sort.label
+                    }
                     FilterChipButton(
-                        label = sort.label,
-                        selected = uiState.librarySort == sort,
+                        label = sortText,
+                        selected = isSelected,
                         accentGold = true,
                         onClick = { onSelectSort(sort) },
                     )
@@ -882,12 +899,30 @@ fun MobileLibraryScreen(
                     )
                 }
                 if (uiState.capabilities.supportsYearFilter) {
-                    val recentYearSelected = uiState.libraryMinYear == 2020
+                    val recentYearSelected = uiState.libraryMinYear == 2020 && uiState.libraryMaxYear == null
+                    val decade2010Selected = uiState.libraryMinYear == 2010 && uiState.libraryMaxYear == 2019
                     FilterChipButton(
                         label = "2020+",
                         selected = recentYearSelected,
                         accentGold = true,
-                        onClick = { onSelectMinYear(if (recentYearSelected) null else 2020) },
+                        onClick = { onSelectYearRange(if (recentYearSelected) null else 2020, null) },
+                    )
+                    FilterChipButton(
+                        label = "2010年代",
+                        selected = decade2010Selected,
+                        accentGold = true,
+                        onClick = {
+                            if (decade2010Selected) onSelectYearRange(null, null) else onSelectYearRange(2010, 2019)
+                        },
+                    )
+                }
+                uiState.libraryAvailableGenres.forEach { genre ->
+                    val selectedGenre = uiState.librarySelectedGenre == genre
+                    FilterChipButton(
+                        label = genre,
+                        selected = selectedGenre,
+                        accentGold = true,
+                        onClick = { onSelectGenre(if (selectedGenre) null else genre) },
                     )
                 }
             }
@@ -895,11 +930,13 @@ fun MobileLibraryScreen(
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
-                        .width(28.dp)
+                        .width(44.dp)
                         .height(48.dp)
                         .background(
                             Brush.horizontalGradient(
-                                listOf(Color.Transparent, MobileTokens.Bg),
+                                0.0f to Color.Transparent,
+                                0.65f to MobileTokens.Bg.copy(alpha = 0.84f),
+                                1.0f to MobileTokens.Bg,
                             ),
                         ),
                 )
@@ -952,7 +989,7 @@ fun MobileLibraryScreen(
                             start = horizontalPad,
                             end = horizontalPad,
                             top = 6.dp,
-                            bottom = 28.dp,
+                            bottom = if (isTablet) navBottom + 32.dp else 28.dp,
                         ),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                         verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -1035,6 +1072,41 @@ private fun FilterChipButton(
     }
 }
 
+@Composable
+private fun RecentSearchActionChip(
+    label: String,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+            .clickable(onClick = onClick)
+            .semantics {
+                role = Role.Button
+                contentDescription = "搜索历史：$label"
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .height(34.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(MobileTokens.Surface)
+                .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(999.dp))
+                .padding(horizontal = 14.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = label,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = MobileTokens.TextSecondary,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
 // ======================== Search Screen ========================
 
 @Composable
@@ -1047,6 +1119,7 @@ fun MobileSearchScreen(
     onOpenDetail: (String) -> Unit,
 ) {
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val horizontalPad = if (isTablet) 28.dp else 16.dp
     val columns = if (isTablet) MobileTokens.TabletPosterColumns else MobileTokens.PhonePosterColumns
 
@@ -1156,9 +1229,8 @@ fun MobileSearchScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         uiState.recentSearches.forEach { term ->
-                            FilterChipButton(
+                            RecentSearchActionChip(
                                 label = term,
-                                selected = false,
                                 onClick = { onCommitSearch(term) },
                             )
                         }
@@ -1203,7 +1275,7 @@ fun MobileSearchScreen(
                 )
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(columns),
-                    contentPadding = PaddingValues(bottom = 28.dp),
+                    contentPadding = PaddingValues(bottom = if (isTablet) navBottom + 32.dp else 28.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                     modifier = Modifier.fillMaxSize(),

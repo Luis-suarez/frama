@@ -3,6 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use emby_api::{
     build_backdrop_image_url, build_primary_image_url, is_disc_image_media_source,
     is_hls_stream_url, ticks_to_ms, MediaItemDto, MediaSourceDto, MediaStreamDto, PersonDto,
+    UserDataDto,
 };
 use emby_store::PlaybackTrackMemoryRecord;
 use url::Url;
@@ -707,6 +708,24 @@ pub(crate) fn resolve_display_year(dto: &MediaItemDto) -> Option<u32> {
     })
 }
 
+/// Normalize `played_percentage` against the authoritative `user_data.played` flag so that:
+/// - manually marked-as-watched items (`played == true`, `played_percentage == Some(0.0)` or `None`)
+///   consistently report `Some(100.0)` across cards, details, and episodes;
+/// - explicitly unwatched items (`played == false`) never display a stale `>= 95%` watched badge
+///   even if a media server leaves behind a stale `played_percentage == 100.0`.
+pub(crate) fn resolve_normalized_played_percentage(user_data: Option<&UserDataDto>) -> Option<f64> {
+    let ud = user_data?;
+    if ud.played {
+        return Some(100.0);
+    }
+    if ud.playback_position_ticks == 0 {
+        return None;
+    }
+    ud.played_percentage
+        .filter(|&p| p > 0.0)
+        .map(|p| p.min(94.9))
+}
+
 pub(crate) fn map_media_card(
     server_kind: ServerKind,
     base_url: &Url,
@@ -723,7 +742,7 @@ pub(crate) fn map_media_card(
         360,
     );
     let backdrop_url = resolve_dto_backdrop_image_url(server_kind, base_url, &dto, 1280);
-    let played_percentage = dto.user_data.as_ref().and_then(|u| u.played_percentage);
+    let played_percentage = resolve_normalized_played_percentage(dto.user_data.as_ref());
     let resume_position_ms = dto
         .user_data
         .as_ref()
@@ -828,7 +847,7 @@ pub(crate) fn map_item_detail(
         .as_ref()
         .map(|u| ticks_to_ms(u.playback_position_ticks))
         .unwrap_or(0);
-    let played_percentage = dto.user_data.as_ref().and_then(|u| u.played_percentage);
+    let played_percentage = resolve_normalized_played_percentage(dto.user_data.as_ref());
     let is_played = dto.user_data.as_ref().map(|u| u.played).unwrap_or(false);
     let is_favorite = dto
         .user_data
@@ -906,7 +925,7 @@ pub(crate) fn map_episode(
         .as_ref()
         .map(|u| ticks_to_ms(u.playback_position_ticks))
         .unwrap_or(0);
-    let played_percentage = dto.user_data.as_ref().and_then(|u| u.played_percentage);
+    let played_percentage = resolve_normalized_played_percentage(dto.user_data.as_ref());
     let duration_ms = dto.run_time_ticks.filter(|&t| t > 0).map(ticks_to_ms);
 
     EpisodeItem {
@@ -935,4 +954,45 @@ pub(crate) fn now_epoch_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod played_badge_tests {
+    use super::*;
+
+    #[test]
+    fn manual_watched_without_percentage_reports_100() {
+        let ud = UserDataDto {
+            playback_position_ticks: 0,
+            played_percentage: Some(0.0),
+            played: true,
+            is_favorite: false,
+            last_played_date: None,
+        };
+        assert_eq!(resolve_normalized_played_percentage(Some(&ud)), Some(100.0));
+    }
+
+    #[test]
+    fn unwatched_with_stale_100_percentage_never_shows_watched_badge() {
+        let cleared = UserDataDto {
+            playback_position_ticks: 0,
+            played_percentage: Some(100.0),
+            played: false,
+            is_favorite: false,
+            last_played_date: None,
+        };
+        assert_eq!(resolve_normalized_played_percentage(Some(&cleared)), None);
+
+        let resumed = UserDataDto {
+            playback_position_ticks: 100_000_000,
+            played_percentage: Some(100.0),
+            played: false,
+            is_favorite: false,
+            last_played_date: None,
+        };
+        assert_eq!(
+            resolve_normalized_played_percentage(Some(&resumed)),
+            Some(94.9)
+        );
+    }
 }

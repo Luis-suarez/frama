@@ -76,10 +76,12 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
@@ -106,9 +108,9 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 private enum class TrackSideTab(val label: String) {
-    AUDIO("音轨"),
+    AUDIO("音轨·片源"),
     SUBTITLE("字幕"),
-    SYNC("偏移"),
+    SYNC("样式·偏移"),
 }
 
 private enum class PlayerDragAxis {
@@ -133,7 +135,6 @@ fun MobilePlayerScreen(
     val gestureScope = rememberCoroutineScope()
 
     val playerState by stateHolder.playerEngine.state.collectAsState()
-    val progress by stateHolder.playerEngine.progress.collectAsState()
     val tracks by stateHolder.playerEngine.tracks.collectAsState()
 
     val isFullCinemaStage = isLandscape || isTablet || uiState.isInPipMode
@@ -244,31 +245,12 @@ fun MobilePlayerScreen(
     }
 
     val plan = uiState.activePlan
-    val effectiveDurationMs = progress.durationMs.takeIf { it > 0L } ?: plan?.durationMs ?: 0L
+    // Read duration from low-frequency PlayerUiState / plan so root MobilePlayerScreen NEVER
+    // subscribes to the 500ms high-frequency progress tick during idle full-screen playback.
+    val effectiveDurationMs = playerState.durationMs.takeIf { it > 0L } ?: plan?.durationMs ?: 0L
     val latestDurationMs by rememberUpdatedState(effectiveDurationMs)
     val latestPlayWhenReady by rememberUpdatedState(playerState.playWhenReady)
     val latestPlaybackSpeed by rememberUpdatedState(playerState.playbackSpeed)
-    val skipCue = computeSkipCueState(
-        positionMs = progress.positionMs,
-        durationMs = effectiveDurationMs,
-        introStartMs = plan?.introStartMs,
-        introEndMs = plan?.introEndMs,
-        outroStartMs = plan?.outroStartMs,
-        hasNextEpisode = uiState.episodeContext.nextEpisode != null,
-    )
-
-    // Honor auto-skip intro preference strictly within `[introStart, introEnd)` with 5s undo capsule
-    LaunchedEffect(skipCue?.kind, plan?.playSessionId, uiState.corePrefs.autoSkipIntro) {
-        if (uiState.corePrefs.autoSkipIntro &&
-            skipCue != null &&
-            skipCue.kind == io.github.luissuarez.frama.domain.SkipCueKind.INTRO &&
-            plan != null &&
-            autoSkippedPlanId != plan.playSessionId
-        ) {
-            autoSkippedPlanId = plan.playSessionId
-            stateHolder.triggerIntroSkip(skipCue.targetPositionMs, isAutomatic = true)
-        }
-    }
 
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val layoutDirection = LocalLayoutDirection.current
@@ -442,8 +424,10 @@ fun MobilePlayerScreen(
                                 onPress = { offset ->
                                     if (uiState.screenLocked || activeSideSheet != null) return@detectTapGestures
                                     val w = stageSize.width.toFloat().coerceAtLeast(1f)
-                                    val inCenter = offset.x in (w * 0.22f)..(w * 0.78f)
-                                    if (!inCenter) return@detectTapGestures
+                                    // Keep 8% side edge clearance for system gestures while letting right-hand
+                                    // thumb long-press effortlessly boost playback to 2x/3x.
+                                    val inHoldZone = offset.x in (w * 0.08f)..(w * 0.92f)
+                                    if (!inHoldZone) return@detectTapGestures
                                     var engagedHold = false
                                     val holdJob = gestureScope.launch {
                                         delay(380L)
@@ -734,56 +718,27 @@ fun MobilePlayerScreen(
                 }
             }
 
-            // Skip Intro / Outro Next Episode cue button (strictly `[introStart, introEnd)`).
-            // In compact 16:9 portrait stage, anchor top-right with a compact visual pill inside a
-            // 48dp hit target so it NEVER crowds bottom bilingual captions.
-            if (skipCue != null && !uiState.screenLocked && !uiState.isInPipMode && activeSideSheet == null) {
-                Box(
-                    modifier = Modifier
-                        .align(if (isFullCinemaStage) Alignment.BottomEnd else Alignment.TopEnd)
-                        .then(if (isFullCinemaStage) Modifier.displayCutoutPadding() else Modifier)
-                        .padding(
-                            end = if (isFullCinemaStage) 18.dp else 10.dp,
-                            top = if (isFullCinemaStage) 0.dp else if (controlsVisible) 52.dp else 8.dp,
-                            bottom = if (isFullCinemaStage) {
-                                if (controlsVisible) 104.dp else 28.dp
-                            } else {
-                                0.dp
-                            },
-                        )
-                        .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
-                        .clickable {
-                            if (skipCue.kind == io.github.luissuarez.frama.domain.SkipCueKind.INTRO) {
-                                stateHolder.triggerIntroSkip(skipCue.targetPositionMs, isAutomatic = false)
-                            } else {
-                                uiState.episodeContext.nextEpisode?.let { nextEp ->
-                                    stateHolder.playItem(nextEp.id)
-                                }
-                            }
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(Color(0xE6101016))
-                            .border(1.dp, Color(0x94F5C542), RoundedCornerShape(999.dp))
-                            .padding(
-                                horizontal = if (isFullCinemaStage) 16.dp else 12.dp,
-                                vertical = if (isFullCinemaStage) 10.dp else 6.dp,
-                            ),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        MobileVectorIcon(MobileIcon.SKIP_FORWARD, MobileTokens.AccentGold, size = 14.dp)
-                        Text(
-                            text = skipCue.label,
-                            fontSize = if (isFullCinemaStage) 13.sp else 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MobileTokens.TextPrimary,
-                        )
-                    }
-                }
+            // Skip Intro / Outro Next Episode cue leaf: subscribes to 500ms progress ONLY when
+            // the active plan actually defines intro/outro timestamps (zero root recomposition).
+            if (plan != null && (plan.introStartMs != null || plan.outroStartMs != null)) {
+                PlayerSkipCueLeaf(
+                    plan = plan,
+                    effectiveDurationMs = effectiveDurationMs,
+                    hasNextEpisode = uiState.episodeContext.nextEpisode != null,
+                    autoSkipIntro = uiState.corePrefs.autoSkipIntro,
+                    autoSkippedPlanId = autoSkippedPlanId,
+                    onMarkAutoSkipped = { autoSkippedPlanId = it },
+                    visible = !uiState.screenLocked && !uiState.isInPipMode && activeSideSheet == null,
+                    isFullCinemaStage = isFullCinemaStage,
+                    controlsVisible = controlsVisible,
+                    stateHolder = stateHolder,
+                    onPlayNextEpisode = {
+                        uiState.episodeContext.nextEpisode?.let { nextEp ->
+                            stateHolder.playItem(nextEp.id)
+                        }
+                    },
+                    modifier = Modifier.align(if (isFullCinemaStage) Alignment.BottomEnd else Alignment.TopEnd),
+                )
             }
 
             // 5-second undo capsule after automatic intro skip
@@ -808,26 +763,12 @@ fun MobilePlayerScreen(
                 }
             }
 
-            // Buffering / Loading / Error overlay
+            // Buffering / Loading overlay leaf (subscribes to network speed ONLY while buffering)
             if ((uiState.playerLoading || playerState.transport == TransportState.BUFFERING) && !uiState.isInPipMode) {
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0xCC0D0D14))
-                        .border(1.dp, MobileTokens.Hairline, RoundedCornerShape(999.dp))
-                        .padding(horizontal = 16.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    val speedStr = formatNetworkSpeed(progress.networkSpeedBytesPerSec)
-                    Text(
-                        text = if (speedStr != null) "缓冲中 · $speedStr" else "正在加载视频流…",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = MobileTokens.TextPrimary,
-                    )
-                }
+                PlayerBufferingBadgeLeaf(
+                    stateHolder = stateHolder,
+                    modifier = Modifier.align(Alignment.Center),
+                )
             }
 
             val errText = uiState.playerError ?: playerState.errorMessage
@@ -908,12 +849,14 @@ fun MobilePlayerScreen(
 
             // Light-translucent player chrome (CENTER 60%-70% COMPLETELY CLEAR, ZERO SCRIM!)
             if (controlsVisible && !uiState.screenLocked && !uiState.isInPipMode && activeSideSheet == null && errText == null) {
-                // Top soft exponential gradient ONLY in top band (<= 0.48 alpha, center completely untouched)
+                // Top soft exponential gradient ONLY in top band (<= 0.48 alpha, center completely untouched;
+                // on 16:10 tablets, align gradient start with the 16:9 frame below top letterbox band).
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
+                        .padding(top = if (isTablet) 32.dp else 0.dp)
                         .fillMaxWidth()
-                        .height(if (isTablet) 136.dp else if (isFullCinemaStage) 96.dp else 70.dp)
+                        .height(if (isTablet) 112.dp else if (isFullCinemaStage) 96.dp else 72.dp)
                         .background(
                             Brush.verticalGradient(
                                 0.0f to Color(0x7A050508), // 0.48 alpha
@@ -1043,12 +986,14 @@ fun MobilePlayerScreen(
                     }
                 }
 
-                // Bottom soft gradient ONLY in bottom dock (<= 0.62 alpha, preserving central 65% clear view)
+                // Bottom soft gradient ONLY in bottom dock (<= 0.62 alpha, preserving central 65% clear view;
+                // in portrait 16:9, 116dp cleanly covers the upper seekbar track over bright frames).
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
+                        .padding(bottom = if (isTablet) 30.dp else 0.dp)
                         .fillMaxWidth()
-                        .height(if (isTablet) 172.dp else if (isFullCinemaStage) 128.dp else 96.dp)
+                        .height(if (isTablet) 152.dp else if (isFullCinemaStage) 128.dp else 116.dp)
                         .background(
                             Brush.verticalGradient(
                                 0.0f to Color.Transparent,
@@ -1071,51 +1016,15 @@ fun MobilePlayerScreen(
                             bottom = if (isTablet) 42.dp else if (isFullCinemaStage) 10.dp else 4.dp,
                         ),
                 ) {
-                    var scrubbing by remember { mutableStateOf(false) }
-                    var scrubPosMs by remember { mutableLongStateOf(0L) }
-                    val shownPos = if (scrubbing) scrubPosMs else progress.positionMs
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        CinemaDualShadowText(
-                            text = formatMobileTimeMs(shownPos),
-                            fontSize = if (isTablet) 12.5.sp else 11.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color.White,
-                        )
-                        CinemaSeekBar(
-                            positionMs = shownPos,
-                            bufferedMs = progress.bufferedPositionMs,
-                            durationMs = effectiveDurationMs,
-                            onScrubChange = { nextMs ->
-                                scrubbing = true
-                                scrubPosMs = nextMs
-                                lastInteractionNonce += 1
-                            },
-                            onScrubFinished = { finalMs ->
-                                scrubbing = false
-                                stateHolder.playerEngine.seekTo(finalMs)
-                                stateHolder.sessionController.reportSeeked(finalMs, isPaused = !playerState.playWhenReady)
-                            },
-                            onScrubCancel = {
-                                scrubbing = false
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("slider_player_seek"),
-                        )
-                        CinemaDualShadowText(
-                            text = formatMobileTimeMs(effectiveDurationMs),
-                            fontSize = if (isTablet) 12.5.sp else 11.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color(0xF0FFFFFF),
-                        )
-                    }
+                    // Isolated progress leaf so 500ms timeline updates ONLY recompose this seekbar row
+                    // and NEVER trigger full-tree recomposition of MobilePlayerScreen.
+                    PlayerSeekBarRowLeaf(
+                        stateHolder = stateHolder,
+                        fallbackDurationMs = effectiveDurationMs,
+                        playWhenReady = playerState.playWhenReady,
+                        isTablet = isTablet,
+                        onInteraction = { lastInteractionNonce += 1 },
+                    )
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1165,7 +1074,16 @@ fun MobilePlayerScreen(
                             }
                         }
 
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            modifier = if (isFullCinemaStage) {
+                                Modifier
+                                    .weight(1f, fill = false)
+                                    .horizontalScroll(rememberScrollState())
+                            } else {
+                                Modifier
+                            },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             if (isFullCinemaStage) {
                                 val hasEpisodes = uiState.episodeContext.seasonEpisodes.isNotEmpty() || !plan?.seriesId.isNullOrBlank()
                                 if (hasEpisodes) {
@@ -1353,6 +1271,172 @@ fun MobilePlayerScreen(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun PlayerSkipCueLeaf(
+    plan: io.github.luissuarez.frama.player.PlaybackPlan,
+    effectiveDurationMs: Long,
+    hasNextEpisode: Boolean,
+    autoSkipIntro: Boolean,
+    autoSkippedPlanId: String?,
+    onMarkAutoSkipped: (String) -> Unit,
+    visible: Boolean,
+    isFullCinemaStage: Boolean,
+    controlsVisible: Boolean,
+    stateHolder: MobileAppStateHolder,
+    onPlayNextEpisode: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val progress by stateHolder.playerEngine.progress.collectAsState()
+    val dur = progress.durationMs.takeIf { it > 0L } ?: effectiveDurationMs
+    val skipCue = computeSkipCueState(
+        positionMs = progress.positionMs,
+        durationMs = dur,
+        introStartMs = plan.introStartMs,
+        introEndMs = plan.introEndMs,
+        outroStartMs = plan.outroStartMs,
+        hasNextEpisode = hasNextEpisode,
+    )
+
+    LaunchedEffect(skipCue?.kind, plan.playSessionId, autoSkipIntro) {
+        if (autoSkipIntro &&
+            skipCue != null &&
+            skipCue.kind == io.github.luissuarez.frama.domain.SkipCueKind.INTRO &&
+            autoSkippedPlanId != plan.playSessionId
+        ) {
+            onMarkAutoSkipped(plan.playSessionId)
+            stateHolder.triggerIntroSkip(skipCue.targetPositionMs, isAutomatic = true)
+        }
+    }
+
+    if (skipCue != null && visible) {
+        Box(
+            modifier = modifier
+                .then(if (isFullCinemaStage) Modifier.displayCutoutPadding() else Modifier)
+                .padding(
+                    end = if (isFullCinemaStage) 18.dp else 10.dp,
+                    top = if (isFullCinemaStage) 0.dp else if (controlsVisible) 52.dp else 8.dp,
+                    bottom = if (isFullCinemaStage) {
+                        if (controlsVisible) 104.dp else 28.dp
+                    } else {
+                        0.dp
+                    },
+                )
+                .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                .clickable {
+                    if (skipCue.kind == io.github.luissuarez.frama.domain.SkipCueKind.INTRO) {
+                        stateHolder.triggerIntroSkip(skipCue.targetPositionMs, isAutomatic = false)
+                    } else {
+                        onPlayNextEpisode()
+                    }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xE6101016))
+                    .border(1.dp, Color(0x94F5C542), RoundedCornerShape(999.dp))
+                    .padding(
+                        horizontal = if (isFullCinemaStage) 16.dp else 12.dp,
+                        vertical = if (isFullCinemaStage) 10.dp else 6.dp,
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                MobileVectorIcon(MobileIcon.SKIP_FORWARD, MobileTokens.AccentGold, size = 14.dp)
+                Text(
+                    text = skipCue.label,
+                    fontSize = if (isFullCinemaStage) 13.sp else 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MobileTokens.TextPrimary,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlayerBufferingBadgeLeaf(
+    stateHolder: MobileAppStateHolder,
+    modifier: Modifier = Modifier,
+) {
+    val progress by stateHolder.playerEngine.progress.collectAsState()
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color(0xCC0D0D14))
+            .border(1.dp, MobileTokens.Hairline, RoundedCornerShape(999.dp))
+            .padding(horizontal = 16.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        val speedStr = formatNetworkSpeed(progress.networkSpeedBytesPerSec)
+        Text(
+            text = if (speedStr != null) "缓冲中 · $speedStr" else "正在加载视频流…",
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            color = MobileTokens.TextPrimary,
+        )
+    }
+}
+
+@Composable
+private fun PlayerSeekBarRowLeaf(
+    stateHolder: MobileAppStateHolder,
+    fallbackDurationMs: Long,
+    playWhenReady: Boolean,
+    isTablet: Boolean,
+    onInteraction: () -> Unit,
+) {
+    val progress by stateHolder.playerEngine.progress.collectAsState()
+    val dur = progress.durationMs.takeIf { it > 0L } ?: fallbackDurationMs
+    var scrubbing by remember { mutableStateOf(false) }
+    var scrubPosMs by remember { mutableLongStateOf(0L) }
+    val shownPos = if (scrubbing) scrubPosMs else progress.positionMs
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        CinemaDualShadowText(
+            text = formatMobileTimeMs(shownPos),
+            fontSize = if (isTablet) 12.5.sp else 11.5.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+            color = Color.White,
+        )
+        CinemaSeekBar(
+            positionMs = shownPos,
+            bufferedMs = progress.bufferedPositionMs,
+            durationMs = dur,
+            onScrubChange = { nextMs ->
+                scrubbing = true
+                scrubPosMs = nextMs
+                onInteraction()
+            },
+            onScrubFinished = { finalMs ->
+                scrubbing = false
+                stateHolder.playerEngine.seekTo(finalMs)
+                stateHolder.sessionController.reportSeeked(finalMs, isPaused = !playWhenReady)
+            },
+            onScrubCancel = {
+                scrubbing = false
+            },
+            modifier = Modifier
+                .weight(1f)
+                .testTag("slider_player_seek"),
+        )
+        CinemaDualShadowText(
+            text = formatMobileTimeMs(dur),
+            fontSize = if (isTablet) 12.5.sp else 11.5.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+            color = Color(0xF0FFFFFF),
+        )
     }
 }
 
@@ -1595,11 +1679,13 @@ private fun PortraitPlayerCompanionPanel(
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
-                        .width(28.dp)
+                        .width(44.dp)
                         .height(52.dp)
                         .background(
                             Brush.horizontalGradient(
-                                listOf(Color.Transparent, MobileTokens.Bg),
+                                0.0f to Color.Transparent,
+                                0.65f to MobileTokens.Bg.copy(alpha = 0.84f),
+                                1.0f to MobileTokens.Bg,
                             ),
                         ),
                 )
@@ -1634,7 +1720,10 @@ private fun PortraitPlayerCompanionPanel(
                                     modifier = Modifier
                                         .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
                                         .clickable { stateHolder.selectPlayerSeason(sn.id) }
-                                        .semantics { this.selected = selected },
+                                        .semantics {
+                                            role = Role.Tab
+                                            this.selected = selected
+                                        },
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     MobileSpecPill(
@@ -1764,7 +1853,10 @@ private fun PlayerSideFloatingCard(
                                         .weight(1f)
                                         .height(48.dp)
                                         .clickable { trackTab = tab }
-                                        .semantics { this.selected = selected },
+                                        .semantics {
+                                            role = Role.Tab
+                                            this.selected = selected
+                                        },
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     Box(
@@ -1799,7 +1891,10 @@ private fun PlayerSideFloatingCard(
                                         modifier = Modifier
                                             .defaultMinSize(minWidth = 56.dp, minHeight = 48.dp)
                                             .clickable { stateHolder.selectPlayerSeason(sn.id) }
-                                            .semantics { this.selected = selected },
+                                            .semantics {
+                                                role = Role.Tab
+                                                this.selected = selected
+                                            },
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         Box(
