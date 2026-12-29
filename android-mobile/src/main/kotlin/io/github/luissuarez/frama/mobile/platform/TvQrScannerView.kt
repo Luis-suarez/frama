@@ -49,15 +49,19 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Pure CameraX + ZXing QR viewfinder for scanning the living-room Android TV LAN pairing QR code
  * (`http://<tv-lan-ip>:<port>/pair/<token>`). Uses zero proprietary Play Services.
+ *
+ * [onQrScanned] returns `true` when the scanned payload is accepted (stops further scans) or
+ * `false` when an unrelated QR code was scanned (throttled retry without closing the viewfinder).
  */
 @Composable
 fun TvQrScannerView(
-    onQrScanned: (String) -> Unit,
+    onQrScanned: (String) -> Boolean,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -117,6 +121,7 @@ fun TvQrScannerView(
         } else {
             val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
             val delivered = remember { AtomicBoolean(false) }
+            val lastInvalidAtMs = remember { AtomicLong(0L) }
             val disposed = remember { AtomicBoolean(false) }
             val boundProviderRef = remember { AtomicReference<ProcessCameraProvider?>(null) }
             val boundPreviewRef = remember { AtomicReference<Preview?>(null) }
@@ -177,9 +182,21 @@ fun TvQrScannerView(
                                             image.close()
                                             if (!decoded.isNullOrBlank() &&
                                                 !disposed.get() &&
-                                                delivered.compareAndSet(false, true)
+                                                !delivered.get()
                                             ) {
-                                                previewView.post { onQrScanned(decoded) }
+                                                val nowMs = System.currentTimeMillis()
+                                                if (nowMs - lastInvalidAtMs.get() >= 1_200L &&
+                                                    delivered.compareAndSet(false, true)
+                                                ) {
+                                                    previewView.post {
+                                                        if (disposed.get()) return@post
+                                                        val accepted = onQrScanned(decoded)
+                                                        if (!accepted) {
+                                                            lastInvalidAtMs.set(System.currentTimeMillis())
+                                                            delivered.set(false)
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }

@@ -470,9 +470,18 @@ class MobileMainActivity : ComponentActivity() {
         val keepAudioAlive = !isChangingConfigurations &&
             holder?.shouldKeepAudioPlaybackAliveInBackground() == true
         if (!keepAudioAlive && !isChangingConfigurations) {
+            // Checkpoint offline playback progress BEFORE releasing the Media3 engine so
+            // currentPositionMs() is never sampled as 0L after playerEngine.release().
+            val offlineCheckpointJob = holder?.checkpointActiveOfflineProgress(
+                markStopped = true,
+                flushIfOnline = true,
+            )
             val controller = sessionController
             controller?.finishSession(releaseEngine = true)
             runBlocking {
+                withTimeoutOrNull(1_000L) {
+                    offlineCheckpointJob?.join()
+                }
                 withTimeoutOrNull(1_500L) {
                     controller?.lastFinalizationJob?.join()
                 }

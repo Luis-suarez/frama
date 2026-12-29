@@ -112,7 +112,7 @@ class Media3PlayerEngine(
     private val frameRateController: AndroidFrameRateController? = null,
     private val followSystemProxy: Boolean = false,
     private val externalMediaSessionManaged: Boolean = false,
-    private val isMobileDevice: Boolean = externalMediaSessionManaged,
+    private val isMobileDevice: Boolean = false,
 ) : PlayerEngine, AndroidSurfaceViewportHost {
 
     private var mobileAssPivotRatioY: Float = 0.44f
@@ -1115,6 +1115,25 @@ class Media3PlayerEngine(
             if (currentAspectMode == mode) return@runOnMain
             currentAspectMode = mode
             resizeModeCallback?.invoke(mode)
+            boundAssOverlayContainer?.let { container ->
+                // Re-evaluate geometric ZOOM containment after aspectFrame finishes layout pass,
+                // and refresh paused ASS frames so toggling aspect while paused never loses captions.
+                container.post {
+                    applyAssTransformInternal(container, currentSubtitleEndAvoidancePx, currentOverlayLift)
+                }
+            }
+            player?.let { p ->
+                val assSelected = activeAssHandler != null &&
+                    _tracks.value.subtitleTracks.any { it.isSelected && it.isAssSubtitle }
+                if (shouldForcePausedAssOverlayRefresh(
+                        assEnabled = assSelected,
+                        phase = nativePhase(p.playbackState),
+                        playWhenReady = p.playWhenReady,
+                    )
+                ) {
+                    schedulePausedAssOverlayRefresh(p)
+                }
+            }
         }
     }
 
@@ -1198,40 +1217,58 @@ class Media3PlayerEngine(
             container.scaleY = 1f
             return
         }
+        val aspectParent = container.parent as? View
+        val rootParent = aspectParent?.parent as? View
+        val rootW = rootParent?.width?.takeIf { it > 0 } ?: videoW
+        val rootH = rootParent?.height?.takeIf { it > 0 } ?: videoH
+        // When VideoAspectMode.FILL (RESIZE_MODE_ZOOM) expands aspectFrame beyond the screen viewport,
+        // keep assOverlayContainer strictly inside aspectFrame (preserving 1:1 SurfaceView parity for
+        // ass-media AssRender.setFrameSize) and multiply by geometric containment scale so ASS lines
+        // and top signs stay 100% inside visible screen bounds with zero clipping or horizontal drift.
+        val zoomContainScale = if (currentAspectMode == VideoAspectMode.FILL) {
+            minOf(rootW.toFloat() / videoW.toFloat(), rootH.toFloat() / videoH.toFloat())
+                .coerceIn(0.55f, 1.0f)
+        } else {
+            1.0f
+        }
         if (endPaddingPx > 0) {
-            val aspectParent = container.parent as? View
-            val rootParent = aspectParent?.parent as? View
-            val rootW = rootParent?.width?.takeIf { it > 0 } ?: videoW
             val safeGapPx = (14f * appContext.resources.displayMetrics.density).toInt()
-            val scale = computeSafeAssAvoidanceScale(
+            val avoidScale = computeSafeAssAvoidanceScale(
                 rootWidthPx = rootW,
                 videoWidthPx = videoW,
                 endPaddingPx = endPaddingPx,
                 safeGapPx = safeGapPx,
             )
-            container.pivotX = 0f
+            val finalScale = (avoidScale * zoomContainScale).coerceIn(0.52f, 1.0f)
+            container.pivotX = if (zoomContainScale < 0.999f) videoW * 0.5f else 0f
             container.pivotY = videoH * 0.5f
-            container.scaleX = scale
-            container.scaleY = scale
+            if (zoomContainScale < 0.999f) {
+                val visibleEndShift = ((endPaddingPx * 0.5f)).coerceAtMost(rootW * 0.25f)
+                container.translationX = -visibleEndShift
+            }
+            container.scaleX = finalScale
+            container.scaleY = finalScale
         } else if (liftFraction > 0.05f) {
             if (!isMobileDevice) {
-                val scale = (1f - liftFraction * 0.52f).coerceIn(0.76f, 0.96f)
+                val scale = ((1f - liftFraction * 0.52f).coerceIn(0.76f, 0.96f) * zoomContainScale)
+                    .coerceIn(0.52f, 1.0f)
                 container.pivotX = videoW * 0.5f
-                container.pivotY = 0f
+                container.pivotY = if (zoomContainScale < 0.999f) videoH * 0.5f else 0f
                 container.scaleX = scale
                 container.scaleY = scale
             } else {
-                val scale = (1f - liftFraction * 1.15f).coerceIn(0.64f, 0.96f)
+                val scale = ((1f - liftFraction * 1.15f).coerceIn(0.64f, 0.96f) * zoomContainScale)
+                    .coerceIn(0.52f, 1.0f)
                 container.pivotX = videoW * 0.5f
-                container.pivotY = videoH * mobileAssPivotRatioY
+                container.pivotY = if (zoomContainScale < 0.999f) videoH * 0.5f else videoH * mobileAssPivotRatioY
                 container.scaleX = scale
                 container.scaleY = scale
             }
         } else {
             container.pivotX = videoW * 0.5f
             container.pivotY = videoH * 0.5f
-            container.scaleX = 1f
-            container.scaleY = 1f
+            container.scaleX = zoomContainScale
+            container.scaleY = zoomContainScale
         }
     }
 
@@ -1832,8 +1869,10 @@ class Media3PlayerEngine(
                     modified = true
                 }
             } else if (catalog.subtitleTracks.isNotEmpty() && (!appliedInitialSubtitlePreference || !subtitleMatchWasExact)) {
+                // When user explicitly enabled "优先匹配简体中文/双语字幕" on mobile, prefer Chinese ahead of
+                // non-Chinese server defaults (e.g. `eng`), while still respecting explicit per-item rememberedSelection.
                 val effectiveFallbackLanguage = when (preferChineseSubtitleOverride) {
-                    true -> plan.preferredSubtitleLanguage?.takeIf { it.isNotBlank() } ?: "chi"
+                    true -> "chi"
                     false -> null
                     null -> plan.preferredSubtitleLanguage
                 }

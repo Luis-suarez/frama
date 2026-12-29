@@ -18,6 +18,7 @@ import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -491,15 +492,53 @@ class MobileEndToEndInstrumentedTest {
             "Pinned exit fullscreen button must stay fully visible within viewport (right=${exitBounds.right.value}, rootW=$landRootW)",
             exitBounds.right.value <= landRootW + 1f,
         )
-        // Verify first-level aspect button cycles mode and restore FIT before bright capture
+        // Verify first-level aspect button cycles mode (including FILL/ZOOM with libass intact)
         composeRule.onNodeWithTag("btn_player_aspect").performClick()
         waitUntil(3_000L) { holder.uiState.value.aspectMode != VideoAspectMode.FIT }
+        composeRule.runOnUiThread { holder.setAspectMode(VideoAspectMode.FILL) }
+        Thread.sleep(500L)
+        assertTrue("libass must remain enabled under FILL/ZOOM", engine.state.value.assLibassEnabled)
+        assertNotNull("Video resolution must remain active under FILL/ZOOM", engine.state.value.videoResolution)
         composeRule.runOnUiThread {
             holder.setAspectMode(VideoAspectMode.FIT)
             holder.dismissToast()
         }
         Thread.sleep(300L)
         captureStage("phone_07_player_landscape_bright", settleMs = 500L)
+
+        // Ensure controls are hidden, then perform a real vertical brightness drag on left half
+        // and advance BOTH real clock & Compose test clock past doubleTapTimeoutMillis (300ms) to
+        // prove releasing the drag NEVER falls through to onTap (Seat A P1-1 regression guard),
+        // followed by a legitimate tap proving normal HUD toggle remains intact.
+        if (composeRule.onAllNodesWithTag("player_landscape_controls").fetchSemanticsNodes().isNotEmpty()) {
+            composeRule.onNodeWithTag("player_video_stage").performClick()
+            composeRule.mainClock.advanceTimeBy(450L)
+            composeRule.waitForIdle()
+            waitUntil(3_000L) {
+                composeRule.onAllNodesWithTag("player_landscape_controls").fetchSemanticsNodes().isEmpty()
+            }
+        }
+        composeRule.onNodeWithTag("player_video_stage").performTouchInput {
+            swipe(
+                start = Offset(width * 0.25f, height * 0.65f),
+                end = Offset(width * 0.25f, height * 0.30f),
+                durationMillis = 220L,
+            )
+        }
+        Thread.sleep(400L)
+        composeRule.mainClock.advanceTimeBy(500L)
+        composeRule.waitForIdle()
+        assertTrue(
+            "Releasing a vertical brightness drag MUST NOT fall through to onTap and open HUD",
+            composeRule.onAllNodesWithTag("player_landscape_controls").fetchSemanticsNodes().isEmpty(),
+        )
+        // Confirm normal single tap still toggles HUD cleanly after the post-drag guard window
+        composeRule.onNodeWithTag("player_video_stage").performClick()
+        composeRule.mainClock.advanceTimeBy(450L)
+        composeRule.waitForIdle()
+        waitUntil(3_000L) {
+            composeRule.onAllNodesWithTag("player_landscape_controls").fetchSemanticsNodes().isNotEmpty()
+        }
 
         // Open right 300dp translucent floating Episodes card (verifies ASS horizontal avoidance scaling)
         composeRule.runOnUiThread { holder.openSheet(MobileSheet.PLAYER_EPISODES) }

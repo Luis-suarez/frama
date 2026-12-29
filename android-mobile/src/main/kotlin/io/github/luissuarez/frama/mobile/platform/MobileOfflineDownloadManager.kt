@@ -79,7 +79,9 @@ class MobileOfflineDownloadManager(
     private fun isWithinBaseDirForDelete(file: File): Boolean {
         val canonical = runCatching { file.canonicalPath }.getOrNull() ?: return false
         if (!canonical.startsWith(baseDirCanonicalPrefix)) return false
-        val name = File(canonical).name.lowercase(Locale.ROOT)
+        val target = File(canonical)
+        if (target.isDirectory) return false
+        val name = target.name.lowercase(Locale.ROOT)
         if (name.endsWith(".json") || name.endsWith(".tmp")) return false
         return true
     }
@@ -190,15 +192,24 @@ class MobileOfflineDownloadManager(
             .map { it.key }
         activeKeys.forEach { key ->
             val cur = _records.value[key] ?: return@forEach
+            val partLen = File("${cur.localFilePath}.part").takeIf { it.isFile }?.length() ?: 0L
+            val nextBytes = maxOf(cur.downloadedBytes, partLen).let { b ->
+                cur.totalBytes?.takeIf { it > 0L }?.let { total -> b.coerceAtMost(total) } ?: b
+            }
             upsertRecord(
                 cur.copy(
                     status = OfflineDownloadStatus.PAUSED,
+                    downloadedBytes = nextBytes,
                     pausedByWifiPolicy = false,
                     errorMessage = reason,
                 ),
+                persist = false,
             )
             activeCalls.remove(key)?.cancel()
             activeJobs.remove(key)?.cancel()
+        }
+        if (activeKeys.isNotEmpty()) {
+            persistIndexSync()
         }
         notifyActiveDownloads()
     }
@@ -709,6 +720,11 @@ class MobileOfflineDownloadManager(
         }
     }
 
+    @Synchronized
+    private fun persistIndexSync() {
+        writeIndexSnapshot(_records.value.values.toList())
+    }
+
     private fun writeIndexSnapshot(snapshot: List<OfflineDownloadRecord>) {
         runCatching {
             val arr = JSONArray()
@@ -818,6 +834,18 @@ class MobileOfflineDownloadManager(
                             }
                         }
                     }
+                    val totalBytes = if (obj.has("totalBytes")) obj.optLong("totalBytes").takeIf { it > 0L } else null
+                    val storedBytes = obj.optLong("downloadedBytes", 0L).coerceAtLeast(0L)
+                    val restoredBytes = if (restoredStatus == OfflineDownloadStatus.COMPLETED) {
+                        val completedLen = File(localPath).takeIf { it.isFile }?.length() ?: 0L
+                        maxOf(storedBytes, completedLen)
+                    } else {
+                        // Recover actual on-disk `.part` checkpoint bytes if the app was force-killed
+                        // before periodic index persistence flushed the latest downloadedBytes.
+                        val partLen = File("$localPath.part").takeIf { it.isFile }?.length() ?: 0L
+                        val merged = maxOf(storedBytes, partLen)
+                        if (totalBytes != null) merged.coerceAtMost(totalBytes) else merged
+                    }
                     put(
                         key,
                         OfflineDownloadRecord(
@@ -833,8 +861,8 @@ class MobileOfflineDownloadManager(
                             localFilePath = localPath,
                             localSubtitlePaths = subPaths,
                             localSubtitleEntries = subEntries,
-                            downloadedBytes = obj.optLong("downloadedBytes", 0L),
-                            totalBytes = if (obj.has("totalBytes")) obj.optLong("totalBytes") else null,
+                            downloadedBytes = restoredBytes,
+                            totalBytes = totalBytes,
                             durationMs = if (obj.has("durationMs")) obj.optLong("durationMs") else null,
                             lastPositionMs = obj.optLong("lastPositionMs", 0L).coerceAtLeast(0L),
                             seasonNumber = if (obj.has("seasonNumber")) obj.optInt("seasonNumber") else null,

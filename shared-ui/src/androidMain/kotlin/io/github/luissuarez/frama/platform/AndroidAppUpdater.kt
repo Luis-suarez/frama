@@ -298,7 +298,7 @@ class AndroidAppUpdater(
         }.onFailure { err ->
             _state.value = _state.value.copy(
                 phase = UpdateInstallPhase.ERROR,
-                message = "无法打开系统安装授权页：${err.message ?: "请前往系统设置手动开启"}",
+                message = "无法打开系统安装授权页：${redactSensitiveText(err.message ?: "请前往系统设置手动开启")}",
             )
         }
     }
@@ -506,6 +506,10 @@ class AndroidAppUpdater(
                 .build()
             val call = httpClient.newCall(req)
             activeCall = call
+            if (activeGeneration.get() != generation) {
+                call.cancel()
+                throw CancellationException("OTA download cancelled concurrently")
+            }
             val resp = call.execute()
             val isRedirect = resp.code in setOf(301, 302, 303, 307, 308)
             if (!isRedirect) {
@@ -622,14 +626,26 @@ internal fun isAllowedOtaDownloadUrl(rawUrl: String): Boolean {
         authority.substringBefore(':')
     }.trim().lowercase()
     if (host.isEmpty()) return false
-    // Symmetrically block metadata / link-local literals even over HTTPS
-    if (host == "100.100.100.200" ||
-        host.startsWith("169.254.") ||
-        host.startsWith("fe80:") ||
-        host.contains("100.100.100.200")
-    ) {
+    // Symmetrically block cloud metadata & IPv6 link-local (fe80::/10) literals even over HTTPS
+    if (isBlockedOtaMetadataOrLinkLocalHost(host)) {
         return false
     }
     if (isHttps) return true
     return io.github.luissuarez.frama.domain.isAllowedPrivateLanIp(host)
+}
+
+private fun isBlockedOtaMetadataOrLinkLocalHost(normalizedHost: String): Boolean {
+    val clean = normalizedHost.trim().trim('[', ']').substringBefore('%').lowercase()
+    if (clean.isEmpty()) return true
+    if (clean == "100.100.100.200" || clean.startsWith("169.254.")) return true
+    if (clean.contains("100.100.100.200") || clean.contains("169.254.")) return true
+    if (':' in clean) {
+        val firstHextet = clean.substringBefore(':')
+        val value = firstHextet.toIntOrNull(16)
+        // IPv6 link-local fe80::/10 covers 0xfe80..0xfebf
+        if (value != null && (value and 0xFFC0) == 0xFE80) {
+            return true
+        }
+    }
+    return false
 }

@@ -589,6 +589,10 @@ class MobileAppStateHolder(
     }
 
     fun onNetworkRestored(alreadyResumedDownloads: Int = 0) {
+        // Clear session-only cellular original-quality overrides whenever returning to unmetered Wi-Fi.
+        if (!MobileNetworkHelper.isOnMeteredCellular(appContext)) {
+            sessionCellularBypassServerIds.clear()
+        }
         val resumed = if (alreadyResumedDownloads > 0) {
             alreadyResumedDownloads
         } else {
@@ -637,18 +641,24 @@ class MobileAppStateHolder(
         resolveCellularMaxBitrateBps(bypassCellularCap = false) ?: return
         val activeTransport = playerEngine.state.value.transport
         if (activeTransport == TransportState.IDLE || activeTransport == TransportState.ERROR) return
+        if (st.audioOnlyMode) {
+            showToast("已切换移动网络（仅音频低流量播放中）")
+            return
+        }
         playerEngine.pause()
         sessionController.reportPaused(true)
         _uiState.update { it.copy(meteredPlaybackPauseNotice = true) }
     }
 
     fun resumePlaybackWithCellularCap() {
-        val route = _uiState.value.route as? MobileRoute.Player ?: return
+        val st = _uiState.value
+        val route = st.route as? MobileRoute.Player ?: return
         val resumePosMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
+        val preservedSourceId = st.activePlan?.mediaSourceId?.takeIf { it.isNotBlank() } ?: route.mediaSourceId
         _uiState.update { it.copy(meteredPlaybackPauseNotice = false) }
         playItem(
             itemId = route.itemId,
-            mediaSourceId = null,
+            mediaSourceId = preservedSourceId,
             bypassCellularCap = false,
             preferOfflineCache = false,
             overrideResumePositionMs = resumePosMs,
@@ -1934,6 +1944,28 @@ class MobileAppStateHolder(
         }
     }
 
+    fun rememberDetailMediaSource(
+        itemId: String,
+        seriesId: String?,
+        source: MediaSourceSummary,
+    ) {
+        if (_uiState.value.kidsBorrowingPersonalServer || _uiState.value.activeServer == null) return
+        scope.launch {
+            runCatchingCancellable {
+                repository.savePlaybackSelection(
+                    PlaybackSelectionMemoryInput(
+                        itemId = itemId,
+                        seriesId = seriesId,
+                        updateMediaSource = true,
+                        mediaSourceId = source.id,
+                        mediaSourceName = source.name,
+                        mediaSourceBadge = source.videoBadge,
+                    ),
+                )
+            }
+        }
+    }
+
     fun startOfflineDownloadForDetail(
         episode: EpisodeItem? = null,
         selectedMediaSourceId: String? = null,
@@ -1965,13 +1997,12 @@ class MobileAppStateHolder(
             }
             else -> null
         }
-        val effectiveMediaSourceId = if (effectiveEpisode == null) {
-            selectedMediaSourceId?.takeIf { it.isNotBlank() }
-                ?: det.preferredMediaSourceId
-                ?: det.mediaSources.firstOrNull()?.id
-        } else {
-            null
-        }
+        val effectiveMediaSourceId = selectedMediaSourceId?.takeIf { it.isNotBlank() }
+            ?: if (effectiveEpisode == null) {
+                det.preferredMediaSourceId ?: det.mediaSources.firstOrNull()?.id
+            } else {
+                null
+            }
         val blockedMsg = offlineManager.startOrResumeDownload(
             profileId = activeIsolationProfileId(),
             serverId = server.id,
@@ -1995,8 +2026,13 @@ class MobileAppStateHolder(
 
     /**
      * Batch-enqueue every uncached episode in the currently selected season for one-tap trip prep.
+     * Passes explicit [selectedMediaSourceId] for [primaryEpisodeId]; sibling episodes automatically
+     * inherit the user's chosen version name/badge via Rust Core series-level track memory.
      */
-    fun startOfflineDownloadForSeason() {
+    fun startOfflineDownloadForSeason(
+        primaryEpisodeId: String? = null,
+        selectedMediaSourceId: String? = null,
+    ) {
         val det = _uiState.value.detail ?: return
         val server = _uiState.value.activeServer ?: return
         val episodes = _uiState.value.detailEpisodes
@@ -2022,12 +2058,13 @@ class MobileAppStateHolder(
             }
             val s = ep.seasonNumber ?: 1
             val e = ep.episodeNumber ?: 1
+            val epSourceId = if (ep.id == primaryEpisodeId) selectedMediaSourceId?.takeIf { it.isNotBlank() } else null
             val blocked = offlineManager.startOrResumeDownload(
                 profileId = profileId,
                 serverId = server.id,
                 itemId = seriesId,
                 episodeId = ep.id,
-                mediaSourceId = null,
+                mediaSourceId = epSourceId,
                 title = det.title,
                 subtitle = "S${s}E${e} · ${ep.title}",
                 posterUrl = ep.posterUrl ?: det.posterUrl,
@@ -2094,10 +2131,20 @@ class MobileAppStateHolder(
     ): Job? {
         val offlineRec = _uiState.value.playingOfflineRecord ?: return null
         val rawPosMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
-        val posMs = if (forceCompleted) {
-            offlineRec.durationMs?.takeIf { it > 0L } ?: rawPosMs
-        } else {
-            rawPosMs
+        val engineTransport = playerEngine.state.value.transport
+        val posMs = when {
+            forceCompleted -> offlineRec.durationMs?.takeIf { it > 0L } ?: rawPosMs
+            rawPosMs == 0L && engineTransport == TransportState.IDLE -> {
+                // Guard against overwriting an existing offline bookmark with 0L if the player
+                // engine was already released or reset to IDLE before checkpointing.
+                offlineManager.findRecord(
+                    profileId = offlineRec.profileId,
+                    serverId = offlineRec.serverId,
+                    itemId = offlineRec.itemId,
+                    episodeId = offlineRec.episodeId,
+                )?.lastPositionMs ?: offlineRec.lastPositionMs
+            }
+            else -> rawPosMs
         }
         offlineManager.updatePlaybackProgress(offlineRec.key, posMs)
         // Run on process-lived ioScope + NonCancellable so releaseSharedPlayerResources() cancelling
@@ -2182,18 +2229,21 @@ class MobileAppStateHolder(
         // When a verified completed offline cache exists for this exact item/episode (and user did
         // not pick a different media source), automatically play locally with zero cellular/Wi-Fi usage.
         val activeSrvId = _uiState.value.activeServer?.id
+        val playingOfflineSrvId = _uiState.value.playingOfflineRecord?.serverId
         if (bypassCellularCap && !activeSrvId.isNullOrBlank()) {
             sessionCellularBypassServerIds += activeSrvId
         }
-        if (preferOfflineCache && !bypassCellularCap && !activeSrvId.isNullOrBlank()) {
+        val offlineLookupServerId = playingOfflineSrvId?.takeIf { it.isNotBlank() } ?: activeSrvId
+        if (preferOfflineCache && !bypassCellularCap && !offlineLookupServerId.isNullOrBlank()) {
             val cached = offlineManager.findCompletedRecordForPlayback(
                 profileId = activeIsolationProfileId(),
-                serverId = activeSrvId,
+                serverId = offlineLookupServerId,
                 targetItemId = itemId,
                 requestedMediaSourceId = mediaSourceId,
             )
             if (cached != null) {
-                val cloudResumeMs = if (startFromBeginning) 0L else lookupCloudResumePositionMs(itemId)
+                val sameActiveSrv = activeSrvId == cached.serverId
+                val cloudResumeMs = if (startFromBeginning || !sameActiveSrv) 0L else lookupCloudResumePositionMs(itemId)
                 val mergedResumeMs = if (startFromBeginning) 0L else maxOf(cached.lastPositionMs, cloudResumeMs)
                 if (!startFromBeginning && mergedResumeMs > cached.lastPositionMs) {
                     offlineManager.updatePlaybackProgress(cached.key, mergedResumeMs)
@@ -2206,6 +2256,11 @@ class MobileAppStateHolder(
                 showToast("已从本地离线缓存直读（免流量）")
                 return
             }
+        }
+        // Guard multi-server offline playback: never send an itemId from offline server A to active server B.
+        if (!playingOfflineSrvId.isNullOrBlank() && playingOfflineSrvId != activeSrvId) {
+            showToast("该分集尚未缓存且来自其他服务器，请切回原服务器后在线播放", isError = true)
+            return
         }
 
         val current = _uiState.value.route
@@ -2606,6 +2661,12 @@ class MobileAppStateHolder(
                     playerEngine.load(updatedPlan, resumeMs, autoPlay = wasPlaying)
                 } else {
                     sessionController.startSession(updatedPlan, resumeMs, autoPlay = wasPlaying)
+                    persistSubtitleSelectionMemory(
+                        plan = updatedPlan,
+                        externalId = "local-${added.id}",
+                        label = added.label,
+                        language = LocalSubtitleStore.inferSubtitleLanguage(added.label),
+                    )
                 }
                 showToast("已导入并切换至本地字幕：${added.label}")
             }.onFailure { err ->
@@ -2697,6 +2758,14 @@ class MobileAppStateHolder(
                 }
                 _uiState.update { it.copy(activePlan = reloaded) }
                 sessionController.startSession(reloaded, resumeMs, autoPlay = wasPlaying)
+                reloaded.rememberedSelection?.let { mem ->
+                    persistSubtitleSelectionMemory(
+                        plan = reloaded,
+                        externalId = mem.subtitleExternalId,
+                        label = mem.subtitleLabel,
+                        language = mem.subtitleLanguage,
+                    )
+                }
                 showToast("已下载并切换至字幕：${candidate.name}")
             }.onFailure { err ->
                 if (playbackGen.get() == expectedGen) {
@@ -2819,6 +2888,10 @@ class MobileAppStateHolder(
     }
 
     fun saveCustomSkipPreference(introEndSec: Int?, outroDurationSec: Int?) {
+        if (_uiState.value.kidsBorrowingPersonalServer) {
+            showToast("儿童只读模式下已锁定自定义片头/片尾设置", isError = true)
+            return
+        }
         val plan = _uiState.value.activePlan ?: return
         val seriesId = plan.seriesId ?: _uiState.value.episodeContext.seriesId
         if (seriesId.isNullOrBlank()) {
@@ -3028,6 +3101,7 @@ class MobileAppStateHolder(
         // Disable auto-PiP synchronously BEFORE tearing down player so leaving the app right after
         // closing the player can never pull Detail/Home into PiP.
         onPlaybackExitSyncCallback()
+        sessionCellularBypassServerIds.clear()
         playbackGen.incrementAndGet()
         playerSeasonGen.incrementAndGet()
         subtitleOpJob?.cancel()
@@ -3189,6 +3263,9 @@ class MobileAppStateHolder(
             closeSheet()
             return
         }
+        if (_uiState.value.route is MobileRoute.Player) {
+            exitPlayer()
+        }
         val gen = serverSwitchGen.incrementAndGet()
         endpointGen.incrementAndGet()
         searchGen.incrementAndGet()
@@ -3216,6 +3293,8 @@ class MobileAppStateHolder(
                         servers = servers,
                         activeServer = active,
                         capabilities = caps,
+                        parentLibrariesForKids = emptyList(),
+                        parentServerIdForKids = null,
                         meteredPlaybackPauseNotice = false,
                         homeData = null,
                         homeError = null,
@@ -3277,6 +3356,8 @@ class MobileAppStateHolder(
                         servers = remaining,
                         activeServer = nextActive,
                         capabilities = caps,
+                        parentLibrariesForKids = emptyList(),
+                        parentServerIdForKids = null,
                         homeData = null,
                         selectedLibraryId = null,
                         libraryItems = emptyList(),
@@ -3792,6 +3873,30 @@ class MobileAppStateHolder(
         return normalized == "儿童模式" || normalized == "儿童空间" || normalized == "kids" || normalized == "kids mode"
     }
 
+    private fun persistSubtitleSelectionMemory(
+        plan: PlaybackPlan,
+        externalId: String?,
+        label: String?,
+        language: String?,
+    ) {
+        if (_uiState.value.kidsBorrowingPersonalServer || _uiState.value.activeServer == null) return
+        scope.launch {
+            runCatchingCancellable {
+                repository.savePlaybackSelection(
+                    PlaybackSelectionMemoryInput(
+                        itemId = plan.itemId,
+                        seriesId = plan.seriesId,
+                        updateSubtitle = true,
+                        subtitleMode = "track",
+                        subtitleLanguage = language,
+                        subtitleLabel = label,
+                        subtitleExternalId = externalId,
+                    ),
+                )
+            }
+        }
+    }
+
     private fun buildRememberedSelectionPreservingAudio(
         plan: PlaybackPlan,
         subtitleExternalId: String,
@@ -3847,7 +3952,13 @@ class MobileAppStateHolder(
     }.getOrNull()
 
     fun switchOfflineToOnlinePlayback() {
-        val route = _uiState.value.route as? MobileRoute.Player ?: return
+        val st = _uiState.value
+        val route = st.route as? MobileRoute.Player ?: return
+        val offlineRec = st.playingOfflineRecord
+        if (offlineRec != null && st.activeServer?.id != offlineRec.serverId) {
+            showToast("该离线影片属于其他服务器，请先切回原服务器后再在线播放", isError = true)
+            return
+        }
         val resumeMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
         if (!MobileNetworkHelper.isNetworkConnected(appContext)) {
             showToast("当前无网络连接，暂无法切换在线播放", isError = true)
@@ -3857,11 +3968,11 @@ class MobileAppStateHolder(
             itemId = route.itemId,
             mediaSourceId = null,
             startFromBeginning = false,
-            bypassCellularCap = false,
+            bypassCellularCap = true,
             preferOfflineCache = false,
             overrideResumePositionMs = resumeMs,
         )
-        showToast("正在切换在线版本，保持当前进度续播…")
+        showToast("正在切换在线高码率版本，保持当前进度续播…")
     }
 
     companion object {

@@ -289,15 +289,6 @@ fun MobilePlayerScreen(
             with(density) { barPx.toDp() }
         }
     }
-    val horizontalPillarboxDp = remember(stageSize, videoAspectRatio, uiState.aspectMode, isFullCinemaStage, density) {
-        if (!isFullCinemaStage || uiState.aspectMode == VideoAspectMode.FILL || stageSize.width <= 0 || stageSize.height <= 0) {
-            0.dp
-        } else {
-            val videoW = stageSize.height.toFloat() * videoAspectRatio
-            val barPx = ((stageSize.width.toFloat() - videoW) / 2f).coerceAtLeast(0f)
-            with(density) { barPx.toDp() }
-        }
-    }
     // Anchor full-screen player chrome strictly to real physical display safe areas (status/nav/cutout)
     // rather than boxing inside 16:9 / 4:3 pillarboxes/letterboxes:
     // - 20:9 phone landscape regains ~130dp horizontal breathing room (1.3x font & 4:3 classics never crowd).
@@ -457,89 +448,12 @@ fun MobilePlayerScreen(
 
             // Gesture surface: respects real WindowInsets.systemGestures + mutually exclusive
             // horizontal swipe seek / left brightness / right volume / double-tap ±10s / hold 2x-3x.
+            // IMPORTANT: Drag detector MUST be placed BEFORE detectTapGestures so consumed drag moves
+            // & pointer-up events never fall through to trigger an accidental onTap/onDoubleTap.
             if (!uiState.isInPipMode) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(uiState.screenLocked, activeSideSheet, stageSize) {
-                            detectTapGestures(
-                                onTap = { offset ->
-                                    if (SystemClock.uptimeMillis() < suppressTapUntilUptimeMs) return@detectTapGestures
-                                    if (uiState.screenLocked) {
-                                        unlockHintVisible = true
-                                    } else if (activeSideSheet != null) {
-                                        stateHolder.closeSheet()
-                                    } else {
-                                        // Chain consecutive 3rd/4th taps on the same side while double-tap seek
-                                        // ripple is still active (+20s / +30s) instead of accidentally toggling HUD.
-                                        val w = stageSize.width.toFloat().coerceAtLeast(1f)
-                                        val activeSide = doubleTapSide
-                                        if (activeSide == -1 && offset.x < w * 0.35f) {
-                                            seekByDelta(-10_000L)
-                                        } else if (activeSide == 1 && offset.x > w * 0.65f) {
-                                            seekByDelta(10_000L)
-                                        } else {
-                                            controlsVisible = !controlsVisible
-                                            if (controlsVisible) lastInteractionNonce += 1
-                                        }
-                                    }
-                                },
-                                onDoubleTap = { offset ->
-                                    if (SystemClock.uptimeMillis() < suppressTapUntilUptimeMs) return@detectTapGestures
-                                    if (uiState.screenLocked || activeSideSheet != null) return@detectTapGestures
-                                    val w = stageSize.width.toFloat().coerceAtLeast(1f)
-                                    when {
-                                        offset.x < w * 0.35f -> seekByDelta(-10_000L)
-                                        offset.x > w * 0.65f -> seekByDelta(10_000L)
-                                        else -> {
-                                            if (latestPlayWhenReady) {
-                                                stateHolder.playerEngine.pause()
-                                                stateHolder.sessionController.reportPaused(true)
-                                            } else {
-                                                stateHolder.playerEngine.play()
-                                                stateHolder.sessionController.reportPaused(false)
-                                            }
-                                            stateHolder.checkpointOfflineInteraction()
-                                            bumpControls()
-                                        }
-                                    }
-                                },
-                                onLongPress = {
-                                    // Non-null onLongPress prevents Compose TapGestureDetector from ever
-                                    // converting a long hold-speed release into an accidental onTap/onDoubleTap.
-                                },
-                                onPress = { offset ->
-                                    if (uiState.screenLocked || activeSideSheet != null) return@detectTapGestures
-                                    val w = stageSize.width.toFloat().coerceAtLeast(1f)
-                                    // Keep 8% side edge clearance for system gestures while letting right-hand
-                                    // thumb long-press effortlessly boost playback to 2x/3x.
-                                    val inHoldZone = offset.x in (w * 0.08f)..(w * 0.92f)
-                                    if (!inHoldZone) return@detectTapGestures
-                                    var engagedHold = false
-                                    val holdJob = gestureScope.launch {
-                                        delay(380L)
-                                        if (!holdFast2x && !activeGestureDragging && !uiState.screenLocked && latestPlayWhenReady) {
-                                            speedBeforeHold = latestPlaybackSpeed
-                                            val boostSpeed = if (latestPlaybackSpeed >= 2.0f) 3.0f else 2.0f
-                                            holdTargetSpeed = boostSpeed
-                                            holdFast2x = true
-                                            engagedHold = true
-                                            stateHolder.playerEngine.setSpeed(boostSpeed)
-                                        }
-                                    }
-                                    try {
-                                        tryAwaitRelease()
-                                    } finally {
-                                        holdJob.cancel()
-                                        if (engagedHold) {
-                                            holdFast2x = false
-                                            suppressTapUntilUptimeMs = SystemClock.uptimeMillis() + 500L
-                                            stateHolder.playerEngine.setSpeed(speedBeforeHold)
-                                        }
-                                    }
-                                },
-                            )
-                        }
                         .pointerInput(
                             uiState.screenLocked,
                             activeSideSheet,
@@ -575,6 +489,10 @@ fun MobilePlayerScreen(
                                         val event = awaitPointerEvent()
                                         val change = event.changes.firstOrNull { it.id == down.id } ?: break
                                         if (!change.pressed) {
+                                            if (axis != PlayerDragAxis.NONE) {
+                                                change.consume()
+                                                suppressTapUntilUptimeMs = SystemClock.uptimeMillis() + 350L
+                                            }
                                             if (axis == PlayerDragAxis.HORIZONTAL_SEEK && pendingSeekMs != null) {
                                                 val commitMs = pendingSeekMs!!
                                                 stateHolder.playerEngine.seekTo(commitMs)
@@ -661,12 +579,94 @@ fun MobilePlayerScreen(
                                         }
                                     }
                                 } finally {
+                                    if (axis != PlayerDragAxis.NONE) {
+                                        suppressTapUntilUptimeMs = SystemClock.uptimeMillis() + 350L
+                                    }
                                     activeGestureDragging = false
                                     hudLabel = null
                                     gestureSeekPreviewMs = null
                                     gestureSeekDeltaMs = 0L
                                 }
                             }
+                        }
+                        .pointerInput(uiState.screenLocked, activeSideSheet, stageSize) {
+                            detectTapGestures(
+                                onTap = { offset ->
+                                    if (SystemClock.uptimeMillis() < suppressTapUntilUptimeMs) return@detectTapGestures
+                                    if (uiState.screenLocked) {
+                                        unlockHintVisible = true
+                                    } else if (activeSideSheet != null) {
+                                        stateHolder.closeSheet()
+                                    } else {
+                                        // Chain consecutive 3rd/4th taps on the same side while double-tap seek
+                                        // ripple is still active (+20s / +30s) instead of accidentally toggling HUD.
+                                        val w = stageSize.width.toFloat().coerceAtLeast(1f)
+                                        val activeSide = doubleTapSide
+                                        if (activeSide == -1 && offset.x < w * 0.35f) {
+                                            seekByDelta(-10_000L)
+                                        } else if (activeSide == 1 && offset.x > w * 0.65f) {
+                                            seekByDelta(10_000L)
+                                        } else {
+                                            controlsVisible = !controlsVisible
+                                            if (controlsVisible) lastInteractionNonce += 1
+                                        }
+                                    }
+                                },
+                                onDoubleTap = { offset ->
+                                    if (SystemClock.uptimeMillis() < suppressTapUntilUptimeMs) return@detectTapGestures
+                                    if (uiState.screenLocked || activeSideSheet != null) return@detectTapGestures
+                                    val w = stageSize.width.toFloat().coerceAtLeast(1f)
+                                    when {
+                                        offset.x < w * 0.35f -> seekByDelta(-10_000L)
+                                        offset.x > w * 0.65f -> seekByDelta(10_000L)
+                                        else -> {
+                                            if (latestPlayWhenReady) {
+                                                stateHolder.playerEngine.pause()
+                                                stateHolder.sessionController.reportPaused(true)
+                                            } else {
+                                                stateHolder.playerEngine.play()
+                                                stateHolder.sessionController.reportPaused(false)
+                                            }
+                                            stateHolder.checkpointOfflineInteraction()
+                                            bumpControls()
+                                        }
+                                    }
+                                },
+                                onLongPress = {
+                                    // Non-null onLongPress prevents Compose TapGestureDetector from ever
+                                    // converting a long hold-speed release into an accidental onTap/onDoubleTap.
+                                },
+                                onPress = { offset ->
+                                    if (uiState.screenLocked || activeSideSheet != null) return@detectTapGestures
+                                    val w = stageSize.width.toFloat().coerceAtLeast(1f)
+                                    // Keep 8% side edge clearance for system gestures while letting right-hand
+                                    // thumb long-press effortlessly boost playback to 2x/3x.
+                                    val inHoldZone = offset.x in (w * 0.08f)..(w * 0.92f)
+                                    if (!inHoldZone) return@detectTapGestures
+                                    var engagedHold = false
+                                    val holdJob = gestureScope.launch {
+                                        delay(380L)
+                                        if (!holdFast2x && !activeGestureDragging && !uiState.screenLocked && latestPlayWhenReady) {
+                                            speedBeforeHold = latestPlaybackSpeed
+                                            val boostSpeed = if (latestPlaybackSpeed >= 2.0f) 3.0f else 2.0f
+                                            holdTargetSpeed = boostSpeed
+                                            holdFast2x = true
+                                            engagedHold = true
+                                            stateHolder.playerEngine.setSpeed(boostSpeed)
+                                        }
+                                    }
+                                    try {
+                                        tryAwaitRelease()
+                                    } finally {
+                                        holdJob.cancel()
+                                        if (engagedHold) {
+                                            holdFast2x = false
+                                            suppressTapUntilUptimeMs = SystemClock.uptimeMillis() + 500L
+                                            stateHolder.playerEngine.setSpeed(speedBeforeHold)
+                                        }
+                                    }
+                                },
+                            )
                         },
                 )
             }
@@ -843,7 +843,9 @@ fun MobilePlayerScreen(
                             stateHolder.playItem(nextEp.id)
                         }
                     },
-                    modifier = Modifier.align(Alignment.BottomEnd),
+                    modifier = Modifier.align(
+                        if (!isFullCinemaStage && !controlsVisible) Alignment.TopEnd else Alignment.BottomEnd,
+                    ),
                 )
             }
 
@@ -1595,14 +1597,16 @@ private fun PlayerSkipCueLeaf(
     }
 
     if (skipCue != null && visible) {
+        val portraitIdleTopAnchor = !isFullCinemaStage && !controlsVisible
         Box(
             modifier = modifier
                 .padding(
+                    top = if (portraitIdleTopAnchor) 8.dp else 0.dp,
                     end = if (isFullCinemaStage) horizontalChromeEnd else 10.dp,
-                    bottom = if (isFullCinemaStage) {
-                        if (controlsVisible) bottomChromeInset + 102.dp else maxOf(verticalLetterboxDp, navBottom) + 18.dp
-                    } else {
-                        if (controlsVisible) 56.dp else 10.dp
+                    bottom = when {
+                        portraitIdleTopAnchor -> 0.dp
+                        isFullCinemaStage -> if (controlsVisible) bottomChromeInset + 102.dp else maxOf(verticalLetterboxDp, navBottom) + 18.dp
+                        else -> 56.dp
                     },
                 )
                 .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
@@ -1901,10 +1905,18 @@ private fun PortraitPlayerCompanionPanel(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    plan?.videoBadge?.takeIf { it.isNotBlank() }?.let {
+                    val badge = plan?.videoBadge?.takeIf { it.isNotBlank() }
+                    badge?.let {
                         MobileSpecPill(text = it, textColor = MobileTokens.AccentGold, borderColor = Color(0x73F5C542))
                     }
-                    playerState.videoResolution?.let { MobileSpecPill(text = it) }
+                    val badgeHasResolution = badge != null &&
+                        (badge.contains("4K", ignoreCase = true) ||
+                            badge.contains("1080", ignoreCase = true) ||
+                            badge.contains("720", ignoreCase = true) ||
+                            badge.contains("2160", ignoreCase = true))
+                    if (!badgeHasResolution) {
+                        playerState.videoResolution?.let { MobileSpecPill(text = it) }
+                    }
                     MobileSpecPill(text = "${String.format(Locale.US, "%.2gx", playerState.playbackSpeed)}")
                 }
             }
@@ -2335,7 +2347,7 @@ private fun PlayerSideFloatingCard(
                                     title = "本地离线缓存直读（免流量）",
                                     subtitle = "点按下方按钮可保持进度切换在线版本与高码率原画",
                                     selected = true,
-                                    onClick = {},
+                                    onClick = null,
                                 )
                                 MobileTonalButton(
                                     text = "切换在线播放 / 查看在线版本",
@@ -2619,6 +2631,13 @@ private fun PlayerSideFloatingCard(
 
                     val activeSeriesId = plan?.seriesId ?: uiState.episodeContext.seriesId
                     if (!activeSeriesId.isNullOrBlank()) {
+                        if (uiState.kidsBorrowingPersonalServer) {
+                            Text(
+                                text = "儿童只读模式下已锁定自定义片头/片尾跳过时长",
+                                fontSize = 11.sp,
+                                color = MobileTokens.TextMuted,
+                            )
+                        } else {
                         val initIntroSec = ((plan?.introEndMs ?: 0L) / 1_000L).toInt().coerceIn(0, 300)
                         val initOutroSec = if (plan?.outroStartMs != null && plan.durationMs != null && plan.durationMs!! > plan.outroStartMs!!) {
                             ((plan.durationMs!! - plan.outroStartMs!!) / 1_000L).toInt().coerceIn(0, 300)
@@ -2663,6 +2682,7 @@ private fun PlayerSideFloatingCard(
                                 stateHolder.saveCustomSkipPreference(customIntroSec.takeIf { it > 0 }, customOutroSec)
                             },
                         )
+                        }
                     }
 
                     MobileTonalButton(
@@ -2860,7 +2880,7 @@ private fun SideOptionTile(
     title: String,
     subtitle: String,
     selected: Boolean,
-    onClick: () -> Unit,
+    onClick: (() -> Unit)?,
 ) {
     Row(
         modifier = Modifier
@@ -2873,11 +2893,18 @@ private fun SideOptionTile(
                 if (selected) Color(0x8CF5C542) else MobileTokens.HairlineSubtle,
                 RoundedCornerShape(11.dp),
             )
-            .clickable(onClick = onClick)
-            .semantics {
-                role = Role.RadioButton
-                this.selected = selected
-            }
+            .then(
+                if (onClick != null) {
+                    Modifier
+                        .clickable(onClick = onClick)
+                        .semantics {
+                            role = Role.RadioButton
+                            this.selected = selected
+                        }
+                } else {
+                    Modifier.semantics(mergeDescendants = true) {}
+                },
+            )
             .padding(horizontal = 10.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -2885,7 +2912,7 @@ private fun SideOptionTile(
         Column(modifier = Modifier.weight(1f)) {
             Text(title, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (subtitle.isNotBlank()) {
-                Text(subtitle, fontSize = 11.sp, color = MobileTokens.TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(subtitle, fontSize = 11.sp, color = MobileTokens.TextMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
         if (selected) {

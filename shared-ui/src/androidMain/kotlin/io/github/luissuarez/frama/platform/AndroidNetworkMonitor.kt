@@ -63,12 +63,9 @@ class AndroidNetworkMonitor(
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            // Android SDK contract: never synchronously poll getNetworkCapabilities(network) inside
-            // onAvailable() as capabilities may be null/transient during Wi-Fi roam or VPN handoff.
-            // Defer metered/unmetered & INTERNET decisions exclusively to onCapabilitiesChanged().
-            if (hadLostNetwork.get()) {
-                notifyRecoveredIfDebounced(force = false)
-            }
+            // Android SDK contract: never synchronously poll getNetworkCapabilities(network) or
+            // fire premature recovery callbacks inside onAvailable() before NET_CAPABILITY_INTERNET
+            // is confirmed by onCapabilitiesChanged().
         }
 
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {

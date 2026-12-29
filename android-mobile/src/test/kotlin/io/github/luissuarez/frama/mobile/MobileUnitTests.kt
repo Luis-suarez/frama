@@ -25,6 +25,7 @@ import io.github.luissuarez.frama.mobile.ui.computeGestureBrightnessFraction
 import io.github.luissuarez.frama.mobile.ui.computeGestureVolumeIndex
 import io.github.luissuarez.frama.mobile.ui.formatDurationBadge
 import io.github.luissuarez.frama.mobile.ui.formatMobileTimeMs
+import io.github.luissuarez.frama.mobile.ui.isValidTvPairQrUrl
 import io.github.luissuarez.frama.player.SubtitleTrackResolution
 import io.github.luissuarez.frama.player.TrackInfo
 import io.github.luissuarez.frama.player.resolveInitialSubtitleTrack
@@ -368,5 +369,16 @@ class MobileUnitTests {
         val genres = MobileAppStateHolder.extractAvailableGenres(cards)
         assertEquals("科幻", genres.first())
         assertTrue(genres.containsAll(listOf("科幻", "动作", "悬疑")))
+    }
+
+    @Test
+    fun tvPairQrUrlValidatorAcceptsLanPairLinksAndRejectsUnrelatedQr() {
+        assertTrue(isValidTvPairQrUrl("http://192.168.1.25:8080/pair/abcd1234"))
+        assertTrue(isValidTvPairQrUrl("https://tv.home.local:8443/pair/tok_9988"))
+        assertFalse(isValidTvPairQrUrl("https://example.com/menu"))
+        assertFalse(isValidTvPairQrUrl("WIFI:T:WPA;S:HomeWifi;P:secret;;"))
+        assertFalse(isValidTvPairQrUrl("http://192.168.1.25:8080/pair/ab"))
+        assertFalse(isValidTvPairQrUrl("http://192.168.1.25:8080/pair/abc/extra"))
+        assertFalse(isValidTvPairQrUrl("not a url /pair/123456"))
     }
 }

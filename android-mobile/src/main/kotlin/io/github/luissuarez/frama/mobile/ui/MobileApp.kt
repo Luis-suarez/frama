@@ -147,12 +147,12 @@ fun FramaMobileApp(
                                     modifier = Modifier
                                         .align(Alignment.BottomCenter)
                                         .fillMaxWidth()
-                                        .height(tabletNavBottom + 28.dp)
+                                        .height(tabletNavBottom + 12.dp)
                                         .background(
                                             Brush.verticalGradient(
                                                 0.0f to Color.Transparent,
-                                                0.24f to Color(0xCC070709),
-                                                0.36f to MobileTokens.Bg,
+                                                0.35f to Color(0xBF070709),
+                                                0.58f to MobileTokens.Bg,
                                                 1.0f to MobileTokens.Bg,
                                             ),
                                         ),
@@ -466,7 +466,10 @@ private fun MobileRouteContent(
             onToggleFavorite = stateHolder::toggleDetailFavorite,
             onTogglePlayed = stateHolder::toggleDetailPlayed,
             onDownloadItem = { ep, sourceId -> stateHolder.startOfflineDownloadForDetail(ep, sourceId) },
-            onDownloadSeason = stateHolder::startOfflineDownloadForSeason,
+            onDownloadSeason = { primaryEpId, sourceId ->
+                stateHolder.startOfflineDownloadForSeason(primaryEpId, sourceId)
+            },
+            onRememberSource = stateHolder::rememberDetailMediaSource,
             onOpenOfflineManager = { stateHolder.openSheet(MobileSheet.OFFLINE_MANAGER) },
             onSelectSeason = stateHolder::selectDetailSeason,
             onRetryDetail = { stateHolder.loadDetail(route.itemId) },

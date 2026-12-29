@@ -90,7 +90,8 @@ fun MobileDetailScreen(
     onToggleFavorite: () -> Unit,
     onTogglePlayed: () -> Unit,
     onDownloadItem: (EpisodeItem?, String?) -> Unit,
-    onDownloadSeason: () -> Unit,
+    onDownloadSeason: (primaryEpisodeId: String?, selectedMediaSourceId: String?) -> Unit,
+    onRememberSource: (itemId: String, seriesId: String?, source: MediaSourceSummary) -> Unit = { _, _, _ -> },
     onOpenOfflineManager: () -> Unit,
     onSelectSeason: (seriesId: String, seasonId: String) -> Unit,
     onRetryDetail: () -> Unit,
@@ -210,6 +211,26 @@ fun MobileDetailScreen(
         selectedSourceId = src.id
         userExplicitlySelectedSource = true
         showSourcePicker = false
+        onRememberSource(primaryPlayTargetId, if (isSeries) seriesId else null, src)
+    }
+    val handlePlayEpisode: (EpisodeItem) -> Unit = { ep ->
+        val epSourceId = if (userExplicitlySelectedSource && ep.id == primaryEpisode?.id) selectedSourceId else null
+        onPlay(ep.id, epSourceId)
+    }
+    val handleDownloadEpisode: (EpisodeItem) -> Unit = { ep ->
+        val epKey = offlineIsolationKey(profileId, serverId, seriesId.orEmpty(), ep.id)
+        val epSourceId = if (userExplicitlySelectedSource && ep.id == primaryEpisode?.id) selectedSourceId else null
+        val epRec = offlineRecords[epKey]
+        val epCachedSameSource = epRec?.status == OfflineDownloadStatus.COMPLETED &&
+            (epSourceId == null || epRec.mediaSourceId == epSourceId)
+        if (epCachedSameSource) {
+            onOpenOfflineManager()
+        } else {
+            onDownloadItem(ep, epSourceId)
+        }
+    }
+    val handleDownloadSeason: () -> Unit = {
+        onDownloadSeason(primaryEpisode?.id, if (userExplicitlySelectedSource) selectedSourceId else null)
     }
 
     Box(
@@ -372,7 +393,7 @@ fun MobileDetailScreen(
                     }
 
                     item(key = "overview") {
-                        DetailOverviewSection(detail)
+                        DetailOverviewSection(detail, showGenres = false)
                     }
 
                     if (isSeries && !seriesId.isNullOrBlank()) {
@@ -389,16 +410,9 @@ fun MobileDetailScreen(
                                 loading = uiState.detailEpisodesLoading,
                                 errorMessage = uiState.detailEpisodesError,
                                 onSelectSeason = onSelectSeason,
-                                onPlayEpisode = { ep -> onPlay(ep.id, null) },
-                                onDownloadEpisode = { ep ->
-                                    val epKey = offlineIsolationKey(profileId, serverId, seriesId, ep.id)
-                                    if (offlineRecords[epKey]?.status == OfflineDownloadStatus.COMPLETED) {
-                                        onOpenOfflineManager()
-                                    } else {
-                                        onDownloadItem(ep, null)
-                                    }
-                                },
-                                onDownloadSeason = onDownloadSeason,
+                                onPlayEpisode = handlePlayEpisode,
+                                onDownloadEpisode = handleDownloadEpisode,
+                                onDownloadSeason = handleDownloadSeason,
                             )
                         }
                     }
@@ -411,7 +425,7 @@ fun MobileDetailScreen(
 
                     if (activeSource != null) {
                         item(key = "tech_spec") {
-                            DetailTechSpecBand(detail, activeSource)
+                            DetailTechSpecBand(activeSource, totalSources = effectiveSources.size)
                         }
                     }
                 }
@@ -521,16 +535,9 @@ fun MobileDetailScreen(
                                 loading = uiState.detailEpisodesLoading,
                                 errorMessage = uiState.detailEpisodesError,
                                 onSelectSeason = onSelectSeason,
-                                onPlayEpisode = { ep -> onPlay(ep.id, null) },
-                                onDownloadEpisode = { ep ->
-                                    val epKey = offlineIsolationKey(profileId, serverId, seriesId, ep.id)
-                                    if (offlineRecords[epKey]?.status == OfflineDownloadStatus.COMPLETED) {
-                                        onOpenOfflineManager()
-                                    } else {
-                                        onDownloadItem(ep, null)
-                                    }
-                                },
-                                onDownloadSeason = onDownloadSeason,
+                                onPlayEpisode = handlePlayEpisode,
+                                onDownloadEpisode = handleDownloadEpisode,
+                                onDownloadSeason = handleDownloadSeason,
                             )
                         }
 
@@ -539,7 +546,7 @@ fun MobileDetailScreen(
                         }
 
                         if (activeSource != null) {
-                            DetailTechSpecBand(detail, activeSource)
+                            DetailTechSpecBand(activeSource, totalSources = effectiveSources.size)
                         }
                     }
                 }
@@ -872,7 +879,10 @@ private fun SourceSummaryCard(
 }
 
 @Composable
-private fun DetailOverviewSection(detail: ItemDetail) {
+private fun DetailOverviewSection(
+    detail: ItemDetail,
+    showGenres: Boolean = true,
+) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("剧情简介", style = MaterialTheme.typography.titleMedium, color = MobileTokens.TextPrimary)
         Text(
@@ -880,7 +890,7 @@ private fun DetailOverviewSection(detail: ItemDetail) {
             style = MaterialTheme.typography.bodyLarge,
             color = MobileTokens.TextSecondary,
         )
-        if (detail.genres.isNotEmpty()) {
+        if (showGenres && detail.genres.isNotEmpty()) {
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1248,7 +1258,7 @@ private fun DetailCastSection(
 }
 
 @Composable
-private fun DetailTechSpecBand(detail: ItemDetail, source: MediaSourceSummary) {
+private fun DetailTechSpecBand(source: MediaSourceSummary, totalSources: Int) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1267,8 +1277,8 @@ private fun DetailTechSpecBand(detail: ItemDetail, source: MediaSourceSummary) {
             TechSpecLine("平均码率", String.format(Locale.US, "%.1f Mbps", it / 1_000_000.0))
         }
         source.sizeBytes?.takeIf { it > 0L }?.let { TechSpecLine("文件体积", formatByteSize(it)) }
-        if (detail.mediaSources.size > 1) {
-            TechSpecLine("可选版本", "共 ${detail.mediaSources.size} 个版本源")
+        if (totalSources > 1) {
+            TechSpecLine("可选版本", "共 $totalSources 个版本源")
         }
     }
 }

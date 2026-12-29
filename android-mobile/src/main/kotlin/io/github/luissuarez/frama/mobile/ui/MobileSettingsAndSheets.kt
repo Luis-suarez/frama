@@ -1602,6 +1602,7 @@ private fun AddServerSheetContent(
                 },
                 testTagName = "input_plex_token",
             )
+            FeedbackBanner(feedback)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1901,9 +1902,9 @@ private fun OfflineManagerSheetContent(
                             modifier = Modifier.weight(1f),
                         )
                     }
-                    OfflineDownloadStatus.DOWNLOADING -> {
+                    OfflineDownloadStatus.DOWNLOADING, OfflineDownloadStatus.QUEUED -> {
                         MobileTonalButton(
-                            text = "暂停",
+                            text = if (rec.status == OfflineDownloadStatus.QUEUED) "暂停排队" else "暂停",
                             icon = MobileIcon.PAUSE,
                             onClick = { stateHolder.offlineManager.pauseDownload(rec.key) },
                             modifier = Modifier.weight(1f),
@@ -2096,12 +2097,23 @@ private fun PushToTvSheetLayout(
                     }
                 }
 
+                if (isLoopbackServer) {
+                    FeedbackBanner(false to "当前地址仅限本机访问，客厅电视无法连接，请点上方「编辑」改填 NAS 局域网或外网地址")
+                }
+
                 if (showScanner) {
                     TvQrScannerView(
                         onQrScanned = { scanned ->
-                            tvPairUrl = scanned.trim()
-                            showScanner = false
-                            feedback = true to "已识别客厅 Android TV 配服二维码"
+                            val clean = scanned.trim()
+                            if (isValidTvPairQrUrl(clean)) {
+                                tvPairUrl = clean
+                                showScanner = false
+                                feedback = true to "已识别客厅 Android TV 配服二维码"
+                                true
+                            } else {
+                                feedback = false to "未识别到客厅 Android TV 配服二维码，请对准电视端「扫码配服」页面"
+                                false
+                            }
                         },
                     )
                 } else {
@@ -2158,10 +2170,6 @@ private fun PushToTvSheetLayout(
                             )
                         }
                     }
-                }
-
-                if (isLoopbackServer) {
-                    FeedbackBanner(false to "当前地址仅限本机访问，客厅电视无法连接，请点上方「编辑」改填 NAS 局域网或外网地址")
                 }
 
                 if (showAdvancedFields) {
@@ -2250,6 +2258,7 @@ private fun PushToTvSheetLayout(
             )
             val ctaLabel = when {
                 pushing -> "正在推送至客厅电视…"
+                isLoopbackServer -> "请先改填局域网/外网地址（不可推本机地址）"
                 tvPairUrl.isBlank() -> "请先扫描或粘贴电视配服地址"
                 needsPasswordBeforePush -> "请先填写上方登录密码或勾选无密码"
                 else -> "一键推送配置给客厅电视"
@@ -2258,7 +2267,7 @@ private fun PushToTvSheetLayout(
             MobilePrimaryCtaButton(
                 text = ctaLabel,
                 icon = MobileIcon.SHARE,
-                enabled = !pushing && tvPairUrl.isNotBlank() && serverUrl.isNotBlank() &&
+                enabled = !pushing && !isLoopbackServer && tvPairUrl.isNotBlank() && serverUrl.isNotBlank() &&
                     (username.isNotBlank() || canReuseActivePlexToken) &&
                     !needsPasswordBeforePush,
                 onClick = {
@@ -2844,4 +2853,20 @@ private fun KidsLibraryAuthSheetContent(
                 .testTag("btn_save_parental_pin"),
         )
     }
+}
+
+/**
+ * Validates that a scanned QR payload looks like a Frama Android TV LAN pairing URL
+ * (`http(s)://<lan-host>:<port>/pair/<token>`), rejecting unrelated QR codes so the
+ * scanner stays open instead of closing with garbage input.
+ */
+internal fun isValidTvPairQrUrl(raw: String): Boolean {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() }) return false
+    val low = trimmed.lowercase(java.util.Locale.ROOT)
+    if (!low.startsWith("http://") && !low.startsWith("https://")) return false
+    val pairIdx = low.indexOf("/pair/")
+    if (pairIdx < 0) return false
+    val token = trimmed.substring(pairIdx + "/pair/".length)
+    return token.length >= 4 && !token.contains('/')
 }

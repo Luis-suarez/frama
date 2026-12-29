@@ -94,6 +94,7 @@ class FramaMobileApplication : Application() {
             frameRateController = null,
             followSystemProxy = true,
             externalMediaSessionManaged = true,
+            isMobileDevice = true,
         ).also { engine ->
             engine.setExoPlayerListener { exo ->
                 MobilePlaybackServiceBridge.attachPlayer(applicationContext, exo)
