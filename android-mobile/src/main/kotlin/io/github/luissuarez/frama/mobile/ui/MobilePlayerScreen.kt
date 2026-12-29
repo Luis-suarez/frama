@@ -113,6 +113,8 @@ import io.github.luissuarez.frama.player.SubtitleStylePreset
 import io.github.luissuarez.frama.player.TransportState
 import io.github.luissuarez.frama.player.formatNetworkSpeed
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -1398,7 +1400,7 @@ fun MobilePlayerScreen(
                                         val isFailed = dockStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.FAILED
                                         val offlineDockLabel = when {
                                             isCachedSameSource -> "已缓存"
-                                            isCachedOtherSource -> "他版已存"
+                                            isCachedOtherSource -> "他版缓存"
                                             isDownloading -> "${(currentDockOfflineRec!!.progressFraction * 100).toInt()}%"
                                             isQueued -> "排队中"
                                             isPaused -> "已暂停"
@@ -1416,12 +1418,12 @@ fun MobilePlayerScreen(
                                             contentDesc = when {
                                                 isOfflinePlaying -> "当前为本地离线播放，点按打开离线缓存浮卡"
                                                 isCachedSameSource -> "当前版本已离线缓存，点按打开离线缓存浮卡"
-                                                isCachedOtherSource -> "本地已缓存其他片源版本，点按可切换播放或替换为当前版本"
-                                                isDownloading -> "正在离线缓存，点按查看进度"
-                                                isQueued -> "正在排队等待离线缓存，点按查看"
-                                                isPaused -> "离线缓存已暂停，点按继续下载"
-                                                isFailed -> "离线缓存失败，点按重试"
-                                                else -> "离线缓存当前内容"
+                                                isCachedOtherSource -> "本地已缓存其他片源版本，点按打开离线缓存浮卡"
+                                                isDownloading -> "正在离线缓存，点按打开离线缓存浮卡"
+                                                isQueued -> "正在排队等待离线缓存，点按打开离线缓存浮卡"
+                                                isPaused -> "离线缓存已暂停，点按打开离线缓存浮卡"
+                                                isFailed -> "离线缓存失败，点按打开离线缓存浮卡"
+                                                else -> "离线缓存当前内容，点按打开离线缓存浮卡"
                                             },
                                             highlighted = isCachedSameSource || isCachedOtherSource || isDownloading || isQueued || isPaused || isFailed,
                                             highlightColor = offlineDockColor,
@@ -1792,29 +1794,42 @@ private fun PlayerSkipCueLeaf(
     onPlayNextEpisode: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val progress by stateHolder.playerEngine.progress.collectAsState()
-    val dur = progress.durationMs.takeIf { it > 0L } ?: effectiveDurationMs
-    val skipCue = computeSkipCueState(
-        positionMs = progress.positionMs,
-        durationMs = dur,
-        introStartMs = plan.introStartMs,
-        introEndMs = plan.introEndMs,
-        outroStartMs = plan.outroStartMs,
-        hasNextEpisode = hasNextEpisode,
-    )
+    val skipCue by remember(
+        stateHolder.playerEngine,
+        effectiveDurationMs,
+        plan.introStartMs,
+        plan.introEndMs,
+        plan.outroStartMs,
+        hasNextEpisode,
+    ) {
+        stateHolder.playerEngine.progress
+            .map { p ->
+                val dur = p.durationMs.takeIf { it > 0L } ?: effectiveDurationMs
+                computeSkipCueState(
+                    positionMs = p.positionMs,
+                    durationMs = dur,
+                    introStartMs = plan.introStartMs,
+                    introEndMs = plan.introEndMs,
+                    outroStartMs = plan.outroStartMs,
+                    hasNextEpisode = hasNextEpisode,
+                )
+            }
+            .distinctUntilChanged()
+    }.collectAsState(initial = null)
+    val cue = skipCue
 
-    LaunchedEffect(skipCue?.kind, plan.playSessionId, autoSkipIntro) {
+    LaunchedEffect(cue?.kind, plan.playSessionId, autoSkipIntro) {
         if (autoSkipIntro &&
-            skipCue != null &&
-            skipCue.kind == io.github.luissuarez.frama.domain.SkipCueKind.INTRO &&
+            cue != null &&
+            cue.kind == io.github.luissuarez.frama.domain.SkipCueKind.INTRO &&
             autoSkippedPlanId != plan.playSessionId
         ) {
             onMarkAutoSkipped(plan.playSessionId)
-            stateHolder.triggerIntroSkip(skipCue.targetPositionMs, isAutomatic = true)
+            stateHolder.triggerIntroSkip(cue.targetPositionMs, isAutomatic = true)
         }
     }
 
-    if (skipCue != null && visible) {
+    if (cue != null && visible) {
         Box(
             modifier = modifier
                 .padding(
@@ -1823,8 +1838,8 @@ private fun PlayerSkipCueLeaf(
                 )
                 .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
                 .clickable(role = Role.Button) {
-                    if (skipCue.kind == io.github.luissuarez.frama.domain.SkipCueKind.INTRO) {
-                        stateHolder.triggerIntroSkip(skipCue.targetPositionMs, isAutomatic = false)
+                    if (cue.kind == io.github.luissuarez.frama.domain.SkipCueKind.INTRO) {
+                        stateHolder.triggerIntroSkip(cue.targetPositionMs, isAutomatic = false)
                     } else {
                         onPlayNextEpisode()
                     }
@@ -1845,7 +1860,7 @@ private fun PlayerSkipCueLeaf(
             ) {
                 MobileVectorIcon(MobileIcon.SKIP_FORWARD, MobileTokens.AccentGold, size = 14.dp)
                 Text(
-                    text = skipCue.label,
+                    text = cue.label,
                     fontSize = if (isFullCinemaStage) 13.sp else 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = MobileTokens.TextPrimary,
@@ -2516,7 +2531,7 @@ private fun PortraitPlayerCompanionPanel(
                             movieDetail.people.take(10).forEach { person ->
                                 Column(
                                     modifier = Modifier
-                                        .width(64.dp)
+                                        .width(74.dp)
                                         .clip(RoundedCornerShape(10.dp))
                                         .clickable(role = Role.Button) { stateHolder.openPerson(person.id, person.name) }
                                         .padding(vertical = 2.dp),
@@ -2623,23 +2638,36 @@ private fun PortraitHeaderSkipPillLeaf(
     stateHolder: MobileAppStateHolder,
     onPlayNextEpisode: () -> Unit,
 ) {
-    val progress by stateHolder.playerEngine.progress.collectAsState()
-    val dur = progress.durationMs.takeIf { it > 0L } ?: fallbackDurationMs
-    val skipCue = computeSkipCueState(
-        positionMs = progress.positionMs,
-        durationMs = dur,
-        introStartMs = plan.introStartMs,
-        introEndMs = plan.introEndMs,
-        outroStartMs = plan.outroStartMs,
-        hasNextEpisode = hasNextEpisode,
-    ) ?: return
+    val skipCue by remember(
+        stateHolder.playerEngine,
+        fallbackDurationMs,
+        plan.introStartMs,
+        plan.introEndMs,
+        plan.outroStartMs,
+        hasNextEpisode,
+    ) {
+        stateHolder.playerEngine.progress
+            .map { p ->
+                val dur = p.durationMs.takeIf { it > 0L } ?: fallbackDurationMs
+                computeSkipCueState(
+                    positionMs = p.positionMs,
+                    durationMs = dur,
+                    introStartMs = plan.introStartMs,
+                    introEndMs = plan.introEndMs,
+                    outroStartMs = plan.outroStartMs,
+                    hasNextEpisode = hasNextEpisode,
+                )
+            }
+            .distinctUntilChanged()
+    }.collectAsState(initial = null)
+    val cue = skipCue ?: return
 
     Box(
         modifier = Modifier
             .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
             .clickable(role = Role.Button) {
-                if (skipCue.kind == io.github.luissuarez.frama.domain.SkipCueKind.INTRO) {
-                    stateHolder.triggerIntroSkip(skipCue.targetPositionMs, isAutomatic = false)
+                if (cue.kind == io.github.luissuarez.frama.domain.SkipCueKind.INTRO) {
+                    stateHolder.triggerIntroSkip(cue.targetPositionMs, isAutomatic = false)
                 } else {
                     onPlayNextEpisode()
                 }
@@ -2657,7 +2685,7 @@ private fun PortraitHeaderSkipPillLeaf(
         ) {
             MobileVectorIcon(MobileIcon.SKIP_FORWARD, MobileTokens.AccentGold, size = 13.dp)
             Text(
-                text = skipCue.label,
+                text = cue.label,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = MobileTokens.TextPrimary,
@@ -3740,7 +3768,7 @@ private fun PlayerSideFloatingCard(
                     }
 
                     MobileTonalButton(
-                        text = "暂停并管理全部缓存（$profileCachedCount）",
+                        text = "管理全部离线缓存（$profileCachedCount）",
                         icon = MobileIcon.FOLDER_OPEN,
                         onClick = { stateHolder.openSheet(MobileSheet.OFFLINE_MANAGER) },
                         modifier = Modifier.fillMaxWidth(),

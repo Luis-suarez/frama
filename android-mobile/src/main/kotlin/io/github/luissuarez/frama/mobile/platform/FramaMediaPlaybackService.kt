@@ -136,6 +136,7 @@ class FramaMediaPlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private var boundPlayer: ExoPlayer? = null
+    private var fallbackForegroundActive: Boolean = false
 
     private val sessionCallback = object : MediaSession.Callback {
         override fun onConnect(
@@ -209,13 +210,24 @@ class FramaMediaPlaybackService : MediaSessionService() {
             } else {
                 startForeground(FALLBACK_NOTIFICATION_ID, n)
             }
+            fallbackForegroundActive = true
         }
     }
 
     private fun cancelFallbackNotification() {
+        fallbackForegroundActive = false
         runCatching {
             val nm = getSystemService(android.app.NotificationManager::class.java)
             nm?.cancel(FALLBACK_NOTIFICATION_ID)
+        }
+    }
+
+    override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+        super.onUpdateNotification(session, startInForegroundRequired)
+        // Only dismiss the temporary fallback FGS notification AFTER Media3 posts/updates
+        // its official media notification so there is zero gap in foreground status.
+        if (fallbackForegroundActive) {
+            cancelFallbackNotification()
         }
     }
 
@@ -227,7 +239,9 @@ class FramaMediaPlaybackService : MediaSessionService() {
 
     fun bindPlayer(player: ExoPlayer) {
         if (boundPlayer === player && mediaSession != null) {
-            cancelFallbackNotification()
+            if (fallbackForegroundActive) {
+                mediaSession?.let { onUpdateNotification(it, player.playWhenReady) }
+            }
             return
         }
         val existingSession = mediaSession
@@ -240,7 +254,9 @@ class FramaMediaPlaybackService : MediaSessionService() {
                 true
             }.getOrDefault(false)
             if (swapped) {
-                cancelFallbackNotification()
+                if (fallbackForegroundActive) {
+                    onUpdateNotification(existingSession, player.playWhenReady)
+                }
                 return
             }
             runCatching { removeSession(existingSession) }
@@ -261,12 +277,18 @@ class FramaMediaPlaybackService : MediaSessionService() {
                 .setId("frama-mobile-session")
                 .setSessionActivity(pendingIntent)
                 .setCallback(sessionCallback)
+                .setBitmapLoader(
+                    io.github.luissuarez.frama.platform.FramaImageLoader
+                        .createAuthenticatedMediaSessionBitmapLoader(followSystemProxy = true),
+                )
                 .build()
         }.getOrNull()
         mediaSession = session
         if (session != null) {
             runCatching { addSession(session) }
-            cancelFallbackNotification()
+            if (fallbackForegroundActive) {
+                onUpdateNotification(session, player.playWhenReady)
+            }
         }
     }
 

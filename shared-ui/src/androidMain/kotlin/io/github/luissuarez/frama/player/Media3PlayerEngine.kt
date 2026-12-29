@@ -356,7 +356,7 @@ class Media3PlayerEngine(
             if (internalPlayWhenReadyMutationDepth == 0 &&
                 currentPlan != null &&
                 p.playbackState != Player.STATE_IDLE &&
-                p.playbackState != Player.STATE_ENDED
+                (p.playbackState != Player.STATE_ENDED || playWhenReady)
             ) {
                 _externalControlEvents.tryEmit(
                     ExternalPlayerControlEvent.PlayPauseChanged(

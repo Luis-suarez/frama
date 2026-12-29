@@ -138,6 +138,8 @@ class MobileOfflineDownloadManager(
         serverId: String,
         targetItemId: String,
         requestedMediaSourceId: String? = null,
+        preferredSourceName: String? = null,
+        preferredSourceBadge: String? = null,
     ): OfflineDownloadRecord? {
         val cleanSource = requestedMediaSourceId?.trim()?.takeIf { it.isNotEmpty() }
         return _records.value.values.firstOrNull { rec ->
@@ -146,7 +148,13 @@ class MobileOfflineDownloadManager(
             val matchesTarget = (rec.episodeId != null && rec.episodeId == targetItemId) ||
                 (rec.episodeId == null && rec.itemId == targetItemId)
             if (!matchesTarget) return@firstOrNull false
-            if (cleanSource != null && rec.mediaSourceId.isNotBlank() && rec.mediaSourceId != cleanSource) {
+            if (isSwitchingOfflinePreferredVersion(
+                    existing = rec,
+                    requestedSourceId = cleanSource,
+                    preferredSourceName = preferredSourceName,
+                    preferredSourceBadge = preferredSourceBadge,
+                )
+            ) {
                 return@firstOrNull false
             }
             val file = File(rec.localFilePath)
@@ -191,6 +199,8 @@ class MobileOfflineDownloadManager(
                     durationMs = rec.durationMs,
                     seasonNumber = rec.seasonNumber,
                     episodeNumber = rec.episodeNumber,
+                    preferredSourceName = rec.mediaSourceName,
+                    preferredSourceBadge = rec.videoBadge,
                 )
                 if (blocked == null) resumed += 1
             }
@@ -457,16 +467,19 @@ class MobileOfflineDownloadManager(
         val safeInitialResume = initialResumePositionMs.coerceAtLeast(0L)
 
         val cleanPreferredSourceName = preferredSourceName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: if (!switchingSource) existing?.mediaSourceName?.trim()?.takeIf { it.isNotEmpty() } else null
+        val cleanPreferredSourceBadge = preferredSourceBadge?.trim()?.takeIf { it.isNotEmpty() }
+            ?: if (!switchingSource) existing?.videoBadge?.trim()?.takeIf { it.isNotEmpty() } else null
         val initialRecord = existing?.copy(
             mediaSourceId = if (switchingSource) requestedSourceId.orEmpty() else (requestedSourceId ?: existing.mediaSourceId),
-            mediaSourceName = cleanPreferredSourceName ?: if (switchingSource) null else existing.mediaSourceName,
+            mediaSourceName = cleanPreferredSourceName,
             status = OfflineDownloadStatus.QUEUED,
             downloadedBytes = existingPartBytes,
             totalBytes = if (switchingSource) null else existing.totalBytes,
             lastPositionMs = maxOf(existing.lastPositionMs, safeInitialResume),
             seasonNumber = seasonNumber ?: existing.seasonNumber,
             episodeNumber = episodeNumber ?: existing.episodeNumber,
-            videoBadge = preferredSourceBadge?.takeIf { it.isNotBlank() } ?: if (switchingSource) null else existing.videoBadge,
+            videoBadge = cleanPreferredSourceBadge,
             localSubtitlePaths = if (switchingSource) emptyList() else existing.localSubtitlePaths,
             localSubtitleEntries = if (switchingSource) emptyList() else existing.localSubtitleEntries,
             pausedByWifiPolicy = false,
@@ -488,7 +501,7 @@ class MobileOfflineDownloadManager(
             lastPositionMs = safeInitialResume,
             seasonNumber = seasonNumber,
             episodeNumber = episodeNumber,
-            videoBadge = preferredSourceBadge?.takeIf { it.isNotBlank() },
+            videoBadge = cleanPreferredSourceBadge,
             status = OfflineDownloadStatus.QUEUED,
             createdAtMs = System.currentTimeMillis(),
         )
@@ -550,14 +563,14 @@ class MobileOfflineDownloadManager(
                 // "Cache Season" / multi-version episodes immediately inherit the user's chosen
                 // lightweight edition with zero SQLite write/read race AND full Kids Readonly Borrow support.
                 val effectiveMediaSourceId = requestedSourceId
-                    ?: if (!preferredSourceName.isNullOrBlank() || !preferredSourceBadge.isNullOrBlank()) {
+                    ?: if (!cleanPreferredSourceName.isNullOrBlank() || !cleanPreferredSourceBadge.isNullOrBlank()) {
                         val candidateSources = runCatching {
                             repository.getItemDetail(targetItemId).mediaSources
                         }.getOrDefault(emptyList())
                         matchPreferredOfflineMediaSourceId(
                             sources = candidateSources,
-                            preferredName = preferredSourceName,
-                            preferredBadge = preferredSourceBadge,
+                            preferredName = cleanPreferredSourceName,
+                            preferredBadge = cleanPreferredSourceBadge,
                         )
                     } else {
                         null

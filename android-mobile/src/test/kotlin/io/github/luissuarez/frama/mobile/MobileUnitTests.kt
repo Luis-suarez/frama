@@ -1203,5 +1203,70 @@ class MobileUnitTests {
                 preferredSourceBadge = "4K HDR10 · HEVC",
             ),
         )
+        // Single-version or unspecified preference does not falsely block local offline hit
+        assertFalse(
+            io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager.isSwitchingOfflinePreferredVersion(
+                existing = existing4k,
+                requestedSourceId = null,
+                preferredSourceName = null,
+                preferredSourceBadge = null,
+            ),
+        )
+    }
+
+    @Test
+    fun pickBestEpisodeFromListPrefersOfflineProgressAheadOfCloud() {
+        val ep1 = io.github.luissuarez.frama.domain.EpisodeItem(
+            id = "ep-1",
+            title = "第一集",
+            seasonNumber = 1,
+            episodeNumber = 1,
+            overview = null,
+            posterUrl = null,
+            durationMs = 1_000_000L,
+            resumePositionMs = 0L,
+            playedPercentage = 0.0,
+        )
+        val ep2 = io.github.luissuarez.frama.domain.EpisodeItem(
+            id = "ep-2",
+            title = "第二集",
+            seasonNumber = 1,
+            episodeNumber = 2,
+            overview = null,
+            posterUrl = null,
+            durationMs = 1_000_000L,
+            resumePositionMs = 0L,
+            playedPercentage = 0.0,
+        )
+        val ep3 = io.github.luissuarez.frama.domain.EpisodeItem(
+            id = "ep-3",
+            title = "第三集",
+            seasonNumber = 1,
+            episodeNumber = 3,
+            overview = null,
+            posterUrl = null,
+            durationMs = 1_000_000L,
+            resumePositionMs = 0L,
+            playedPercentage = 0.0,
+        )
+        // Offline subway watch completed ep-1 (>=95%) and progressed mid-way into ep-2 before sync
+        val pickedInProgress = MobileAppStateHolder.pickBestEpisodeFromList(
+            episodes = listOf(ep1, ep2, ep3),
+            offlineResumeByEpisodeId = mapOf(
+                "ep-1" to 970_000L,
+                "ep-2" to 420_000L,
+            ),
+        )
+        assertEquals("ep-2", pickedInProgress?.id)
+
+        // When both ep-1 and ep-2 are completed offline, advance directly to unplayed ep-3
+        val pickedNextUnplayed = MobileAppStateHolder.pickBestEpisodeFromList(
+            episodes = listOf(ep1, ep2, ep3),
+            offlineResumeByEpisodeId = mapOf(
+                "ep-1" to 980_000L,
+                "ep-2" to 960_000L,
+            ),
+        )
+        assertEquals("ep-3", pickedNextUnplayed?.id)
     }
 }

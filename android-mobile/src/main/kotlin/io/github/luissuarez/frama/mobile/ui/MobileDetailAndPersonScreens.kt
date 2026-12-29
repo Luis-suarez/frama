@@ -88,7 +88,13 @@ fun MobileDetailScreen(
     offlineRecords: Map<String, OfflineDownloadRecord>,
     isTablet: Boolean,
     onBack: () -> Unit,
-    onPlay: (itemId: String, mediaSourceId: String?, startFromBeginning: Boolean) -> Unit,
+    onPlay: (
+        itemId: String,
+        mediaSourceId: String?,
+        startFromBeginning: Boolean,
+        preferredSourceName: String?,
+        preferredSourceBadge: String?,
+    ) -> Unit,
     onToggleFavorite: () -> Unit,
     onTogglePlayed: () -> Unit,
     onDownloadItem: (EpisodeItem?, String?, String?, String?) -> Unit,
@@ -133,8 +139,14 @@ fun MobileDetailScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .background(MobileTokens.Bg)
-                .padding(top = statusTop + 16.dp),
+                .padding(top = statusTop + 16.dp, start = 16.dp, end = 16.dp),
         ) {
+            MobileCircleIconButton(
+                icon = MobileIcon.BACK,
+                contentDescription = "返回",
+                onClick = onBack,
+                modifier = Modifier.align(Alignment.TopStart),
+            )
             MobileEmptyState(
                 icon = MobileIcon.WARNING,
                 title = "无法加载影片详情",
@@ -204,23 +216,37 @@ fun MobileDetailScreen(
     )
     val itemOfflineRec = offlineRecords[exactOfflineKey]
     val hasMultiSources = effectiveSources.size > 1
-    // When multi-version selection (explicit or remembered) differs from the cached mediaSourceId,
+    // Only bind selectedSourceId directly when effectiveSources actually belong to primaryEpisode
+    // (or non-series detail). If local offline progress shifted primaryEpisode away from the episode
+    // whose specs were loaded (`detailPrimaryEpisodeId`), fall back to name/badge matching so we
+    // never leak one episode's MediaSourceId into a sibling episode.
+    val sourceBelongsToPrimary = !isSeriesObject ||
+        (primaryEpisode != null && primaryEpisode.id == uiState.detailPrimaryEpisodeId)
+    val primarySelectedSourceId = if (sourceBelongsToPrimary) selectedSourceId else null
+    // When multi-version selection (explicit or remembered) differs from the cached edition,
     // don't mislabel the Download button as "已缓存" — let users replace/cache the selected version.
     val effectiveOfflineRecForAction = itemOfflineRec?.takeIf { rec ->
         !hasMultiSources ||
-            selectedSourceId.isNullOrBlank() ||
-            rec.mediaSourceId.isBlank() ||
-            rec.mediaSourceId == selectedSourceId
+            !io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager
+                .isSwitchingOfflinePreferredVersion(
+                    existing = rec,
+                    requestedSourceId = primarySelectedSourceId,
+                    preferredSourceName = activeSource?.name,
+                    preferredSourceBadge = activeSource?.videoBadge,
+                )
     }
 
     // Unified play / download / source-selection lambdas shared by Tablet & Phone layouts
     // so dual-layout action semantics can NEVER drift (eliminates mobile source selection bug).
     val handlePrimaryPlay: () -> Unit = {
         val restartWatchedStandalone = !isSeries && detail.isPlayed
+        val useSelectedSource = userExplicitlySelectedSource || hasMultiSources
         onPlay(
             primaryPlayTargetId,
-            if (!userExplicitlySelectedSource) null else selectedSourceId,
+            if (useSelectedSource) primarySelectedSourceId else null,
             restartWatchedStandalone,
+            if (useSelectedSource) activeSource?.name else null,
+            if (useSelectedSource) activeSource?.videoBadge else null,
         )
     }
     val handlePrimaryDownload: () -> Unit = {
@@ -234,7 +260,7 @@ fun MobileDetailScreen(
             val useSelectedSource = userExplicitlySelectedSource || hasMultiSources
             onDownloadItem(
                 primaryEpisode,
-                if (useSelectedSource) selectedSourceId else null,
+                if (useSelectedSource) primarySelectedSourceId else null,
                 if (useSelectedSource) activeSource?.name else null,
                 if (useSelectedSource) activeSource?.videoBadge else null,
             )
@@ -244,16 +270,28 @@ fun MobileDetailScreen(
         selectedSourceId = src.id
         userExplicitlySelectedSource = true
         showSourcePicker = false
-        onRememberSource(primaryPlayTargetId, if (isSeries) seriesId else null, src)
+        val rememberTargetId = if (isSeriesObject) {
+            uiState.detailPrimaryEpisodeId ?: primaryPlayTargetId
+        } else {
+            primaryPlayTargetId
+        }
+        onRememberSource(rememberTargetId, if (isSeries) seriesId else null, src)
     }
     val handlePlayEpisode: (EpisodeItem) -> Unit = { ep ->
-        val epSourceId = if (userExplicitlySelectedSource && ep.id == primaryEpisode?.id) selectedSourceId else null
-        onPlay(ep.id, epSourceId, false)
+        val useSelectedSource = userExplicitlySelectedSource || hasMultiSources
+        val epSourceId = if (useSelectedSource && ep.id == uiState.detailPrimaryEpisodeId) selectedSourceId else null
+        onPlay(
+            ep.id,
+            epSourceId,
+            false,
+            if (useSelectedSource) activeSource?.name else null,
+            if (useSelectedSource) activeSource?.videoBadge else null,
+        )
     }
     val handleDownloadEpisode: (EpisodeItem) -> Unit = { ep ->
         val epKey = offlineIsolationKey(profileId, serverId, seriesId.orEmpty(), ep.id)
         val useSelectedSource = userExplicitlySelectedSource || hasMultiSources
-        val epSourceId = if (useSelectedSource && ep.id == primaryEpisode?.id) selectedSourceId else null
+        val epSourceId = if (useSelectedSource && ep.id == uiState.detailPrimaryEpisodeId) selectedSourceId else null
         val prefName = if (useSelectedSource) activeSource?.name else null
         val prefBadge = if (useSelectedSource) activeSource?.videoBadge else null
         val epRec = offlineRecords[epKey]
@@ -282,9 +320,10 @@ fun MobileDetailScreen(
     }
     val handleDownloadSeason: () -> Unit = {
         val useSelectedSource = userExplicitlySelectedSource || hasMultiSources
+        val specOwnerEpId = uiState.detailPrimaryEpisodeId
         onDownloadSeason(
-            primaryEpisode?.id,
-            if (useSelectedSource) selectedSourceId else null,
+            specOwnerEpId,
+            if (useSelectedSource && !specOwnerEpId.isNullOrBlank()) selectedSourceId else null,
             if (useSelectedSource) activeSource?.name else null,
             if (useSelectedSource) activeSource?.videoBadge else null,
         )
@@ -839,7 +878,7 @@ private fun DetailCoreActions(
                 OfflineDownloadStatus.COMPLETED -> "已缓存"
                 OfflineDownloadStatus.DOWNLOADING -> "${(offlineRecord.progressFraction * 100).toInt()}%"
                 OfflineDownloadStatus.QUEUED -> "排队中"
-                OfflineDownloadStatus.PAUSED -> "已暂停"
+                OfflineDownloadStatus.PAUSED -> "继续缓存"
                 OfflineDownloadStatus.FAILED -> "重试缓存"
                 null -> if (isSeriesContext) "缓存本集" else "离线缓存"
             }
@@ -853,7 +892,6 @@ private fun DetailCoreActions(
             }
             val dlIcon = when (dlStatus) {
                 OfflineDownloadStatus.COMPLETED -> MobileIcon.CHECK
-                OfflineDownloadStatus.PAUSED -> MobileIcon.PAUSE
                 else -> MobileIcon.DOWNLOAD
             }
             val dlActiveColor = when (dlStatus) {

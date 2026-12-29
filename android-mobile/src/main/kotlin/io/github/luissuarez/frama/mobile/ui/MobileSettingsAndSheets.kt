@@ -2114,6 +2114,8 @@ private fun OfflineManagerSheetContent(
                                     seasonNumber = rec.seasonNumber,
                                     episodeNumber = rec.episodeNumber,
                                     initialResumePositionMs = rec.lastPositionMs,
+                                    preferredSourceName = rec.mediaSourceName,
+                                    preferredSourceBadge = rec.videoBadge,
                                 )
                                 if (blocked != null) stateHolder.showToast(blocked, isError = true)
                             },

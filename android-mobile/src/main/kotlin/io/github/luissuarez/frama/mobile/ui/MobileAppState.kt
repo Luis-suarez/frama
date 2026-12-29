@@ -188,6 +188,7 @@ data class MobileUiState(
     val detailLoading: Boolean = false,
     val detail: ItemDetail? = null,
     val detailError: String? = null,
+    val detailPrimaryEpisodeId: String? = null,
     val detailPrimaryEpisodeSources: List<MediaSourceSummary> = emptyList(),
     val detailPrimaryEpisodePreferredSourceId: String? = null,
     val detailSeasons: List<SeasonInfo> = emptyList(),
@@ -419,7 +420,8 @@ class MobileAppStateHolder(
                         val isOffline = stNow.playingOfflineRecord != null
                         if (!evt.isPaused) {
                             lastHandledEndedSessionId = null
-                            if (shouldRebuildOnlineSessionOnSeekOrResume(
+                            if (!stNow.playerLoading &&
+                                shouldRebuildOnlineSessionOnSeekOrResume(
                                     isOffline = isOffline,
                                     isSessionTerminated = sessionController.isSessionTerminated(),
                                     transport = playerEngine.state.value.transport,
@@ -449,7 +451,8 @@ class MobileAppStateHolder(
                         val stNow = _uiState.value
                         val isOffline = stNow.playingOfflineRecord != null
                         lastHandledEndedSessionId = null
-                        if (shouldRebuildOnlineSessionOnSeekOrResume(
+                        if (!stNow.playerLoading &&
+                            shouldRebuildOnlineSessionOnSeekOrResume(
                                 isOffline = isOffline,
                                 isSessionTerminated = sessionController.isSessionTerminated(),
                                 transport = playerEngine.state.value.transport,
@@ -1821,35 +1824,80 @@ class MobileAppStateHolder(
         val targetEpisode: EpisodeItem?,
     )
 
+    private fun buildSeriesOfflineResumeMap(
+        seriesId: String,
+        episodes: List<EpisodeItem>,
+    ): Map<String, Long> {
+        val serverId = _uiState.value.activeServer?.id.orEmpty()
+        if (seriesId.isBlank() || serverId.isBlank() || episodes.isEmpty()) return emptyMap()
+        val profileId = activeIsolationProfileId()
+        val records = offlineManager.records.value
+        return episodes.associate { ep ->
+            val key = io.github.luissuarez.frama.domain.offlineIsolationKey(
+                profileId = profileId,
+                serverId = serverId,
+                itemId = seriesId,
+                episodeId = ep.id,
+            )
+            ep.id to resolveEffectiveEpisodeResumeMs(0L, records[key])
+        }
+    }
+
     private suspend fun resolveBestSeriesTarget(
         seriesId: String,
         seasons: List<SeasonInfo>,
         preferredSeasonId: String? = null,
+        borrowingKids: Boolean = false,
     ): ResolvedSeriesTarget {
         if (seasons.isEmpty()) return ResolvedSeriesTarget(null, emptyList(), null)
+        fun normalizeForMode(raw: List<EpisodeItem>): List<EpisodeItem> =
+            if (borrowingKids) raw.map(::sanitizeEpisodeForKidsBorrow) else raw
+
         if (!preferredSeasonId.isNullOrBlank() && seasons.any { it.id == preferredSeasonId }) {
-            val eps = runCatchingCancellable { repository.getEpisodes(seriesId, preferredSeasonId) }
-                .getOrDefault(emptyList())
-            return ResolvedSeriesTarget(preferredSeasonId, eps, pickBestEpisodeFromList(eps))
+            val eps = normalizeForMode(
+                runCatchingCancellable { repository.getEpisodes(seriesId, preferredSeasonId) }
+                    .getOrDefault(emptyList()),
+            )
+            val offlineMap = buildSeriesOfflineResumeMap(seriesId, eps)
+            return ResolvedSeriesTarget(preferredSeasonId, eps, pickBestEpisodeFromList(eps, offlineMap))
         }
         val ordered = orderSeasonsForResume(seasons)
         var firstFallback: ResolvedSeriesTarget? = null
         var firstUnplayed: ResolvedSeriesTarget? = null
         for (season in ordered.take(12)) {
-            val eps = runCatchingCancellable { repository.getEpisodes(seriesId, season.id) }
-                .getOrDefault(emptyList())
+            val eps = normalizeForMode(
+                runCatchingCancellable { repository.getEpisodes(seriesId, season.id) }
+                    .getOrDefault(emptyList()),
+            )
             if (eps.isEmpty()) continue
+            val offlineMap = buildSeriesOfflineResumeMap(seriesId, eps)
+            fun effResume(ep: EpisodeItem): Long =
+                maxOf(ep.resumePositionMs.coerceAtLeast(0L), (offlineMap[ep.id] ?: 0L).coerceAtLeast(0L))
+
+            fun effPct(ep: EpisodeItem): Double {
+                val cloudPct = ep.playedPercentage?.coerceIn(0.0, 100.0)
+                val dur = ep.durationMs
+                val er = effResume(ep)
+                val resumePct = if (dur != null && dur > 0L && er > 0L) {
+                    (er.toDouble() / dur.toDouble() * 100.0).coerceIn(0.0, 100.0)
+                } else {
+                    null
+                }
+                return maxOf(cloudPct ?: 0.0, resumePct ?: 0.0)
+            }
             if (firstFallback == null) {
-                firstFallback = ResolvedSeriesTarget(season.id, eps, eps.firstOrNull())
+                firstFallback = ResolvedSeriesTarget(
+                    season.id,
+                    eps,
+                    pickBestEpisodeFromList(eps, offlineMap) ?: eps.firstOrNull(),
+                )
             }
-            val inProgress = eps.firstOrNull {
-                it.resumePositionMs > 5_000L && (it.playedPercentage ?: 0.0) < 95.0
-            }
+            val inProgress = eps.firstOrNull { effResume(it) > 5_000L && effPct(it) < 95.0 }
             if (inProgress != null) {
                 return ResolvedSeriesTarget(season.id, eps, inProgress)
             }
             if (firstUnplayed == null) {
-                val unplayed = eps.firstOrNull { (it.playedPercentage ?: 0.0) < 95.0 }
+                val unplayed = eps.firstOrNull { effPct(it) < 95.0 }
                 if (unplayed != null) {
                     firstUnplayed = ResolvedSeriesTarget(season.id, eps, unplayed)
                 }
@@ -1868,6 +1916,7 @@ class MobileAppStateHolder(
                 it.copy(
                     detailLoading = true,
                     detailError = null,
+                    detailPrimaryEpisodeId = null,
                     detailPrimaryEpisodeSources = emptyList(),
                     detailPrimaryEpisodePreferredSourceId = null,
                     detailSeasons = emptyList(),
@@ -1876,6 +1925,7 @@ class MobileAppStateHolder(
                 )
             }
             runCatchingCancellable {
+                val borrowingKidsAtLoad = _uiState.value.kidsModeActive && _uiState.value.kidsBorrowingPersonalServer
                 val item = repository.getItemDetail(itemId)
                 val seriesId = if (item.itemType.equals("Series", ignoreCase = true)) {
                     item.id
@@ -1892,6 +1942,7 @@ class MobileAppStateHolder(
                         seriesId = seriesId,
                         seasons = seasons,
                         preferredSeasonId = item.seasonId,
+                        borrowingKids = borrowingKidsAtLoad,
                     )
                 } else {
                     null
@@ -1926,6 +1977,11 @@ class MobileAppStateHolder(
                     it.copy(
                         detailLoading = false,
                         detail = item,
+                        detailPrimaryEpisodeId = if (item.itemType.equals("Series", ignoreCase = true)) {
+                            resolved?.targetEpisode?.id
+                        } else {
+                            null
+                        },
                         detailPrimaryEpisodeSources = primaryEpSources,
                         detailPrimaryEpisodePreferredSourceId = primaryEpPreferredSourceId,
                         detailSeasons = orderedSeasons,
@@ -1955,6 +2011,7 @@ class MobileAppStateHolder(
                 selectedSeasonId = seasonId,
                 // Immediately clear prior season's episode media sources so a cross-season switch
                 // can NEVER pass Season 1's mediaSourceId into Season 2 playback or offline cache.
+                detailPrimaryEpisodeId = null,
                 detailPrimaryEpisodeSources = emptyList(),
                 detailPrimaryEpisodePreferredSourceId = null,
                 detailEpisodes = emptyList(),
@@ -1966,7 +2023,7 @@ class MobileAppStateHolder(
             runCatchingCancellable {
                 val rawEps = repository.getEpisodes(seriesId, seasonId)
                 val eps = if (borrowingKids) rawEps.map(::sanitizeEpisodeForKidsBorrow) else rawEps
-                val primaryEp = pickBestEpisodeFromList(eps)
+                val primaryEp = pickBestEpisodeFromList(eps, buildSeriesOfflineResumeMap(seriesId, eps))
                 val primarySpec: Pair<List<MediaSourceSummary>, String?> = if (primaryEp != null) {
                     runCatchingCancellable {
                         val epDet = repository.getItemDetail(primaryEp.id)
@@ -1975,14 +2032,15 @@ class MobileAppStateHolder(
                 } else {
                     emptyList<MediaSourceSummary>() to null
                 }
-                eps to primarySpec
-            }.onSuccess { (eps, primarySpec) ->
+                Triple(eps, primaryEp?.id, primarySpec)
+            }.onSuccess { (eps, primaryEpId, primarySpec) ->
                 val (primarySources, primaryPreferredId) = primarySpec
                 if (seasonGen.get() == gen) {
                     _uiState.update {
                         it.copy(
                             detailEpisodesLoading = false,
                             detailEpisodes = eps,
+                            detailPrimaryEpisodeId = primaryEpId,
                             detailPrimaryEpisodeSources = primarySources,
                             detailPrimaryEpisodePreferredSourceId = primaryPreferredId,
                             detailEpisodesError = null,
@@ -2495,7 +2553,10 @@ class MobileAppStateHolder(
         val det = _uiState.value.detail ?: return
         val server = _uiState.value.activeServer ?: return
         val effectiveEpisode = episode ?: if (det.itemType.equals("Series", ignoreCase = true)) {
-            pickBestEpisodeFromList(_uiState.value.detailEpisodes)
+            pickBestEpisodeFromList(
+                _uiState.value.detailEpisodes,
+                buildSeriesOfflineResumeMap(det.id, _uiState.value.detailEpisodes),
+            )
         } else {
             null
         }
@@ -2782,10 +2843,15 @@ class MobileAppStateHolder(
         val expectedServerId = _uiState.value.activeServer?.id
         val expectedProfileGen = profileGen.get()
         val expectedPlaybackGen = playbackGen.incrementAndGet()
+        val expectedBorrowingKids = _uiState.value.kidsModeActive && _uiState.value.kidsBorrowingPersonalServer
         scope.launch {
             val targetEpId = runCatchingCancellable {
                 val seasons = repository.getSeasons(itemId)
-                resolveBestSeriesTarget(itemId, seasons).targetEpisode?.id
+                resolveBestSeriesTarget(
+                    seriesId = itemId,
+                    seasons = seasons,
+                    borrowingKids = expectedBorrowingKids,
+                ).targetEpisode?.id
             }.getOrNull()
             if (_uiState.value.activeServer?.id != expectedServerId ||
                 profileGen.get() != expectedProfileGen ||
@@ -2825,10 +2891,12 @@ class MobileAppStateHolder(
         bypassCellularCap: Boolean = false,
         preferOfflineCache: Boolean = true,
         overrideResumePositionMs: Long? = null,
+        preferredSourceName: String? = null,
+        preferredSourceBadge: String? = null,
     ) {
         parentalGateGraceUntilMs = 0L
-        // When a verified completed offline cache exists for this exact item/episode (and user did
-        // not pick a different media source), automatically play locally with zero cellular/Wi-Fi usage.
+        // When a verified completed offline cache exists for this exact item/episode (and matches
+        // the active or remembered multi-version preference), automatically play locally with zero data usage.
         val activeSrvId = _uiState.value.activeServer?.id
         val playingOfflineSrvId = _uiState.value.playingOfflineRecord?.serverId
         if (bypassCellularCap && !activeSrvId.isNullOrBlank()) {
@@ -2841,6 +2909,8 @@ class MobileAppStateHolder(
                 serverId = offlineLookupServerId,
                 targetItemId = itemId,
                 requestedMediaSourceId = mediaSourceId,
+                preferredSourceName = preferredSourceName,
+                preferredSourceBadge = preferredSourceBadge,
             )
             if (cached != null) {
                 val sameActiveSrv = activeSrvId == cached.serverId
@@ -3317,9 +3387,6 @@ class MobileAppStateHolder(
     fun switchPlaybackSource(mediaSourceId: String, bypassCellularCap: Boolean = false) {
         val plan = _uiState.value.activePlan ?: return
         if (_uiState.value.playingOfflineRecord == null && plan.mediaSourceId == mediaSourceId && !bypassCellularCap) return
-        if (_uiState.value.playingOfflineRecord != null) {
-            checkpointActiveOfflineProgress(markStopped = true, flushIfOnline = true)
-        }
         if (bypassCellularCap) {
             _uiState.value.activeServer?.id?.let { sessionCellularBypassServerIds += it }
         }
@@ -3328,7 +3395,9 @@ class MobileAppStateHolder(
         lastHandledEndedSessionId = null
         subtitleOpJob?.cancel()
         subtitleOpJob = null
-        _uiState.update { it.copy(playerLoading = true, activeSheet = null, playingOfflineRecord = null) }
+        // Keep `playingOfflineRecord` intact until online resolution succeeds so a network failure
+        // NEVER orphans an active offline session's progress checkpoints.
+        _uiState.update { it.copy(playerLoading = true, activeSheet = null) }
         scope.launch {
             runCatchingCancellable {
                 val next = sessionController.resolvePlaybackManaged(
@@ -3336,11 +3405,17 @@ class MobileAppStateHolder(
                     mediaSourceId = mediaSourceId,
                     maxBitrateBps = resolveCellularMaxBitrateBps(bypassCellularCap),
                 )
-                attachIsolatedLocalSubtitles(next)
+                val poster = next.posterUrl ?: plan.posterUrl ?: lookupPosterUrlForItem(next.itemId, next.seriesId)
+                attachIsolatedLocalSubtitles(next).let { p ->
+                    if (poster != null && p.posterUrl == null) p.copy(posterUrl = poster) else p
+                }
             }.onSuccess { nextPlan ->
                 if (playbackGen.get() != gen || _uiState.value.route !is MobileRoute.Player) {
                     sessionController.revokeDiscardedPlan(nextPlan)
                     return@launch
+                }
+                if (_uiState.value.playingOfflineRecord != null) {
+                    checkpointActiveOfflineProgress(markStopped = true, flushIfOnline = true)
                 }
                 val localSubs = queryLocalSubtitlesForPlan(nextPlan)
                 _uiState.update {
@@ -4508,6 +4583,7 @@ class MobileAppStateHolder(
                         searchResults = emptyList(),
                         searchError = null,
                         detail = null,
+                        detailPrimaryEpisodeId = null,
                         detailPrimaryEpisodeSources = emptyList(),
                         detailPrimaryEpisodePreferredSourceId = null,
                         detailSeasons = emptyList(),

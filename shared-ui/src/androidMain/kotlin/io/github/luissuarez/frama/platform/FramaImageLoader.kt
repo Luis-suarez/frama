@@ -3,6 +3,12 @@ package io.github.luissuarez.frama.platform
 import android.app.ActivityManager
 import android.content.Context
 import android.os.Process
+import androidx.annotation.OptIn
+import androidx.media3.common.util.BitmapLoader
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSourceBitmapLoader
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.session.CacheBitmapLoader
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import coil3.disk.DiskCache
@@ -39,6 +45,23 @@ object FramaImageLoader {
     }
 
     fun currentAuthContext(): ServerAuthContext? = activeAuthRef.get()
+
+    /**
+     * MediaSession artwork loader backed by [EmbyOriginSafeHttp] so lockscreen, notification, and
+     * Bluetooth/Auto controls fetch posters with same-origin auth headers (`X-Emby-Token`,
+     * `X-Plex-Token`, fnOS `authx`) without ever putting credentials in URLs.
+     */
+    @OptIn(UnstableApi::class)
+    fun createAuthenticatedMediaSessionBitmapLoader(
+        followSystemProxy: Boolean = false,
+    ): BitmapLoader {
+        val imageCallFactory = EmbyOriginSafeHttp.createImageCallFactory(
+            followSystemProxy = followSystemProxy,
+        ) { activeAuthRef.get() }
+        val upstreamFactory = OkHttpDataSource.Factory(imageCallFactory)
+        val executor = requireNotNull(DataSourceBitmapLoader.DEFAULT_EXECUTOR_SERVICE.get())
+        return CacheBitmapLoader(DataSourceBitmapLoader(executor, upstreamFactory))
+    }
 
     fun install(context: Context, followSystemProxy: Boolean = false) {
         val appContext = context.applicationContext
