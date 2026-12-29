@@ -1022,12 +1022,18 @@ class MobileAppStateHolder(
                         resumePositionMs = 0L,
                         playedPercentage = 100.0,
                     ),
+                    detailEpisodes = if (isSeries) {
+                        it.detailEpisodes.map { ep -> ep.copy(playedPercentage = 100.0, resumePositionMs = 0L) }
+                    } else {
+                        it.detailEpisodes
+                    },
                 )
             }
         } else {
             val restored = prefsStore.takeWatchedRestoreSnapshot(profileId, serverId, det.id)
             seriesSnapshotsToRestore = lastSeriesPlayedSnapshots[snapshotKey]
             lastSeriesPlayedSnapshots = lastSeriesPlayedSnapshots - snapshotKey
+            val optimisticSnaps = seriesSnapshotsToRestore?.associateBy { it.episodeId }.orEmpty()
             _uiState.update {
                 it.copy(
                     detail = det.copy(
@@ -1035,6 +1041,21 @@ class MobileAppStateHolder(
                         resumePositionMs = restored?.previousResumeMs ?: 0L,
                         playedPercentage = restored?.previousPlayedPercentage ?: 0.0,
                     ),
+                    detailEpisodes = if (isSeries) {
+                        it.detailEpisodes.map { ep ->
+                            val snap = optimisticSnaps[ep.id]
+                            if (snap != null) {
+                                ep.copy(
+                                    playedPercentage = snap.playedPercentage,
+                                    resumePositionMs = snap.resumePositionMs,
+                                )
+                            } else {
+                                ep.copy(playedPercentage = 0.0)
+                            }
+                        }
+                    } else {
+                        it.detailEpisodes
+                    },
                 )
             }
         }

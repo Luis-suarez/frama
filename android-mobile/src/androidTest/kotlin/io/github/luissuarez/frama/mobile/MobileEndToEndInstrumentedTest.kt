@@ -307,7 +307,10 @@ class MobileEndToEndInstrumentedTest {
         waitUntil(5_000L) { holder.uiState.value.toastActionLabel == "撤销" }
         assertMinTouchTarget48dp("btn_toast_action")
         composeRule.onNodeWithTag("btn_toast_action").performClick()
-        waitUntil(5_000L) { holder.uiState.value.detail?.isPlayed == false }
+        waitUntil(8_000L) {
+            holder.uiState.value.detail?.isPlayed == false &&
+                holder.uiState.value.toastMessage?.contains("已撤销") == true
+        }
         val restoredS1E1 = holder.uiState.value.detailEpisodes.firstOrNull { it.id == "neon-s1e1" }
         val restoredS1E2 = holder.uiState.value.detailEpisodes.firstOrNull { it.id == "neon-s1e2" }
         assertTrue(
