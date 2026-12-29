@@ -48,6 +48,9 @@ class LanServerDiscoveryManager(
 
     private val activeListeners = mutableListOf<NsdManager.DiscoveryListener>()
     private val activeInfoCallbacks = mutableListOf<Any>()
+    private val legacyResolveLock = Any()
+    private val legacyResolveQueue = ArrayDeque<Triple<NsdServiceInfo, ServerKind, Long>>()
+    private var legacyResolveInFlight: Boolean = false
     private var scanJob: Job? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private val scanGen = java.util.concurrent.atomic.AtomicLong(0L)
@@ -95,6 +98,10 @@ class LanServerDiscoveryManager(
                 }
                 activeInfoCallbacks.clear()
             }
+        }
+        synchronized(legacyResolveLock) {
+            legacyResolveQueue.clear()
+            legacyResolveInFlight = false
         }
         runCatching {
             if (multicastLock?.isHeld == true) {
@@ -191,27 +198,71 @@ class LanServerDiscoveryManager(
                 manager.registerServiceInfoCallback(serviceInfo, callbackExecutor, callback)
             }
         } else {
-            runCatching {
+            // Android 9–13 (API 28–33) NsdManager only permits one active resolveService() call at a time;
+            // concurrent calls fail with FAILURE_ALREADY_ACTIVE (3). Serialize resolutions via an explicit queue.
+            synchronized(legacyResolveLock) {
+                val duplicate = legacyResolveQueue.any { (queued, _, queuedGen) ->
+                    queuedGen == gen &&
+                        queued.serviceName == serviceInfo.serviceName &&
+                        queued.serviceType == serviceInfo.serviceType
+                }
+                if (!duplicate) {
+                    legacyResolveQueue.addLast(Triple(serviceInfo, kind, gen))
+                }
+                if (!legacyResolveInFlight) {
+                    legacyResolveInFlight = true
+                    drainNextLegacyResolveLocked(manager)
+                }
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun drainNextLegacyResolveLocked(manager: NsdManager) {
+        while (legacyResolveQueue.isNotEmpty()) {
+            val (nextInfo, nextKind, nextGen) = legacyResolveQueue.removeFirst()
+            if (scanGen.get() != nextGen) {
+                continue
+            }
+            val dispatched = runCatching {
                 manager.resolveService(
-                    serviceInfo,
+                    nextInfo,
                     object : NsdManager.ResolveListener {
-                        override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) = Unit
+                        override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
+                            onLegacyResolveFinished(manager)
+                        }
+
                         override fun onServiceResolved(info: NsdServiceInfo) {
-                            if (scanGen.get() != gen) return
-                            val ip = info.host?.hostAddress?.takeIf(::isAllowedPrivateLanIp) ?: return
-                            val port = info.port.takeIf { it in 1..65_535 } ?: return
-                            publishDiscovered(
-                                name = info.serviceName?.takeIf { it.isNotBlank() } ?: kind.displayLabel,
-                                kind = kind,
-                                hostIp = ip,
-                                port = port,
-                                source = "局域网发现",
-                                gen = gen,
-                            )
+                            if (scanGen.get() == nextGen) {
+                                val ip = info.host?.hostAddress?.takeIf(::isAllowedPrivateLanIp)
+                                val port = info.port.takeIf { it in 1..65_535 }
+                                if (ip != null && port != null) {
+                                    publishDiscovered(
+                                        name = info.serviceName?.takeIf { it.isNotBlank() } ?: nextKind.displayLabel,
+                                        kind = nextKind,
+                                        hostIp = ip,
+                                        port = port,
+                                        source = "局域网发现",
+                                        gen = nextGen,
+                                    )
+                                }
+                            }
+                            onLegacyResolveFinished(manager)
                         }
                     },
                 )
+                true
+            }.getOrDefault(false)
+            if (dispatched) {
+                return
             }
+        }
+        legacyResolveInFlight = false
+    }
+
+    private fun onLegacyResolveFinished(manager: NsdManager) {
+        synchronized(legacyResolveLock) {
+            drainNextLegacyResolveLocked(manager)
         }
     }
 

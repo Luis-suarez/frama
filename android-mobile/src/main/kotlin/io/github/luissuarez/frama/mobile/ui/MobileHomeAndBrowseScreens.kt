@@ -524,6 +524,11 @@ private fun HomeHeroStage(
     val pageCount = heroes.size.coerceAtLeast(1)
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { pageCount })
     val pagerScope = rememberCoroutineScope()
+    LaunchedEffect(server?.id) {
+        if (pagerState.currentPage != 0) {
+            pagerState.scrollToPage(0)
+        }
+    }
     val hero = heroes.getOrNull(pagerState.currentPage.coerceIn(0, (heroes.size - 1).coerceAtLeast(0)))
 
     Box(

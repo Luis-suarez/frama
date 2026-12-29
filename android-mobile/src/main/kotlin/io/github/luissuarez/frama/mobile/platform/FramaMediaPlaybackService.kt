@@ -6,6 +6,7 @@ import android.content.Intent
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import io.github.luissuarez.frama.mobile.FramaMobileApplication
@@ -136,7 +137,6 @@ class FramaMediaPlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private var boundPlayer: ExoPlayer? = null
-    private var fallbackForegroundActive: Boolean = false
 
     private val sessionCallback = object : MediaSession.Callback {
         override fun onConnect(
@@ -183,24 +183,29 @@ class FramaMediaPlaybackService : MediaSessionService() {
 
     private fun ensureImmediateForegroundFallback() {
         runCatching {
+            val channelId = DefaultMediaNotificationProvider.DEFAULT_CHANNEL_ID
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                 val nm = getSystemService(android.app.NotificationManager::class.java)
-                if (nm != null && nm.getNotificationChannel(FALLBACK_CHANNEL_ID) == null) {
+                if (nm != null && nm.getNotificationChannel(channelId) == null) {
                     nm.createNotificationChannel(
                         android.app.NotificationChannel(
-                            FALLBACK_CHANNEL_ID,
+                            channelId,
                             "后台播放控制",
                             android.app.NotificationManager.IMPORTANCE_LOW,
                         ),
                     )
                 }
             }
-            val n = androidx.core.app.NotificationCompat.Builder(this, FALLBACK_CHANNEL_ID)
+            val n = androidx.core.app.NotificationCompat.Builder(this, channelId)
                 .setSmallIcon(android.R.drawable.ic_media_play)
                 .setContentTitle("Frama 帧影")
                 .setContentText("后台音频播放恢复中")
                 .setOngoing(true)
                 .build()
+            // Reuse Media3's exact DEFAULT_NOTIFICATION_ID (1001) so when Media3 asynchronously
+            // finishes loading artwork/controller and posts its official MediaNotification via
+            // startForeground(1001, ...), Android atomically replaces this placeholder in-place
+            // with zero foreground gap and zero orphaned zombie notification.
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                 startForeground(
                     FALLBACK_NOTIFICATION_ID,
@@ -210,38 +215,23 @@ class FramaMediaPlaybackService : MediaSessionService() {
             } else {
                 startForeground(FALLBACK_NOTIFICATION_ID, n)
             }
-            fallbackForegroundActive = true
         }
     }
 
     private fun cancelFallbackNotification() {
-        fallbackForegroundActive = false
         runCatching {
             val nm = getSystemService(android.app.NotificationManager::class.java)
             nm?.cancel(FALLBACK_NOTIFICATION_ID)
         }
     }
 
-    override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
-        super.onUpdateNotification(session, startInForegroundRequired)
-        // Only dismiss the temporary fallback FGS notification AFTER Media3 posts/updates
-        // its official media notification so there is zero gap in foreground status.
-        if (fallbackForegroundActive) {
-            cancelFallbackNotification()
-        }
-    }
-
     companion object {
         internal const val EXTRA_ENSURE_FOREGROUND = "ensure_foreground"
-        private const val FALLBACK_CHANNEL_ID = "frama_media_playback_fallback"
-        private const val FALLBACK_NOTIFICATION_ID = 2043
+        private const val FALLBACK_NOTIFICATION_ID = DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID
     }
 
     fun bindPlayer(player: ExoPlayer) {
         if (boundPlayer === player && mediaSession != null) {
-            if (fallbackForegroundActive) {
-                mediaSession?.let { onUpdateNotification(it, player.playWhenReady) }
-            }
             return
         }
         val existingSession = mediaSession
@@ -254,9 +244,6 @@ class FramaMediaPlaybackService : MediaSessionService() {
                 true
             }.getOrDefault(false)
             if (swapped) {
-                if (fallbackForegroundActive) {
-                    onUpdateNotification(existingSession, player.playWhenReady)
-                }
                 return
             }
             runCatching { removeSession(existingSession) }
@@ -279,16 +266,13 @@ class FramaMediaPlaybackService : MediaSessionService() {
                 .setCallback(sessionCallback)
                 .setBitmapLoader(
                     io.github.luissuarez.frama.platform.FramaImageLoader
-                        .createAuthenticatedMediaSessionBitmapLoader(followSystemProxy = true),
+                        .createAuthenticatedMediaSessionBitmapLoader(this, followSystemProxy = true),
                 )
                 .build()
         }.getOrNull()
         mediaSession = session
         if (session != null) {
             runCatching { addSession(session) }
-            if (fallbackForegroundActive) {
-                onUpdateNotification(session, player.playWhenReady)
-            }
         }
     }
 

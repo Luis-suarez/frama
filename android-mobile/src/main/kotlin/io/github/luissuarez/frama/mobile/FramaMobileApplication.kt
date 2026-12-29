@@ -75,12 +75,6 @@ class FramaMobileApplication : Application() {
     @Volatile
     private var sharedStateHolderScope: CoroutineScope? = null
 
-    @Volatile
-    var uiNetworkRestoredListener: ((resumedDownloads: Int) -> Unit)? = null
-
-    @Volatile
-    var uiMeteredNetworkEnteredListener: (() -> Unit)? = null
-
     override fun onCreate() {
         super.onCreate()
         prefsStore = MobilePreferencesStore(applicationContext)
@@ -274,7 +268,7 @@ class FramaMobileApplication : Application() {
                             0
                         }
                         applicationMainScope.launch {
-                            uiNetworkRestoredListener?.invoke(resumed)
+                            sharedStateHolder?.onNetworkRestored(alreadyResumedDownloads = resumed)
                         }
                     },
                     onUnmeteredNetworkAvailable = {
@@ -295,7 +289,7 @@ class FramaMobileApplication : Application() {
                         }
                         if (resumed > 0) {
                             applicationMainScope.launch {
-                                uiNetworkRestoredListener?.invoke(resumed)
+                                sharedStateHolder?.onNetworkRestored(alreadyResumedDownloads = resumed)
                             }
                         }
                     },
@@ -304,7 +298,7 @@ class FramaMobileApplication : Application() {
                             offline.pauseDownloadsForWifiPolicy()
                         }
                         applicationMainScope.launch {
-                            uiMeteredNetworkEnteredListener?.invoke()
+                            sharedStateHolder?.onMeteredNetworkEntered()
                         }
                     },
                 ).also { it.start() }

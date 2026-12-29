@@ -61,9 +61,18 @@ class MobileOfflineDownloadManager(
     private val baseDirCanonicalPrefix: String =
         runCatching { baseDir.canonicalPath }.getOrDefault(baseDir.absolutePath) + File.separator
     private val indexFile = File(baseDir, "index.json")
+    private val indexBackupFile = File(baseDir, "index.json.bak")
+    private val indexFileLock = Any()
 
     private val _records = MutableStateFlow<Map<String, OfflineDownloadRecord>>(
-        loadIndex().also(::sweepOrphanedDiskFiles),
+        loadIndex().let { (loaded, corrupted) ->
+            // If index files exist on disk yet both primary & backup are unreadable, NEVER sweep
+            // media files — preserving user gigabytes of cached movies against catastrophic wipe.
+            if (!corrupted) {
+                sweepOrphanedDiskFiles(loaded)
+            }
+            loaded
+        },
     )
     val records: StateFlow<Map<String, OfflineDownloadRecord>> = _records.asStateFlow()
 
@@ -1213,179 +1222,142 @@ class MobileOfflineDownloadManager(
         return updated
     }
 
-    @Synchronized
     private fun persistIndex() {
-        val snapshot = _records.value.values.toList()
         scope.launch(indexPersistDispatcher) {
-            writeIndexSnapshot(snapshot)
+            writeCurrentIndexLocked()
         }
     }
 
-    @Synchronized
     private fun persistIndexSync() {
-        writeIndexSnapshot(_records.value.values.toList())
+        writeCurrentIndexLocked()
     }
 
-    private fun writeIndexSnapshot(snapshot: List<OfflineDownloadRecord>) {
-        runCatching {
-            val arr = JSONArray()
-            snapshot.forEach { rec ->
-                arr.put(
-                    JSONObject().apply {
-                        put("key", rec.key)
-                        put("profileId", rec.profileId)
-                        put("serverId", rec.serverId)
-                        put("itemId", rec.itemId)
-                        rec.episodeId?.let { put("episodeId", it) }
-                        put("mediaSourceId", rec.mediaSourceId)
-                        rec.mediaSourceName?.let { put("mediaSourceName", it) }
-                        put("title", rec.title)
-                        rec.subtitle?.let { put("subtitle", it) }
-                        rec.posterUrl?.let { put("posterUrl", it) }
-                        put("localFilePath", rec.localFilePath)
-                        put("localSubtitlePaths", JSONArray(rec.localSubtitlePaths))
-                        put(
-                            "localSubtitleEntries",
-                            JSONArray().apply {
-                                rec.localSubtitleEntries.forEach { entry ->
-                                    put(
-                                        JSONObject().apply {
-                                            put("localFilePath", entry.localFilePath)
-                                            put("label", entry.label)
-                                            put("language", entry.language)
-                                            put("format", entry.format)
-                                        },
-                                    )
-                                }
-                            },
-                        )
-                        put("downloadedBytes", rec.downloadedBytes)
-                        rec.totalBytes?.let { put("totalBytes", it) }
-                        rec.durationMs?.let { put("durationMs", it) }
-                        put("lastPositionMs", rec.lastPositionMs)
-                        rec.seasonNumber?.let { put("seasonNumber", it) }
-                        rec.episodeNumber?.let { put("episodeNumber", it) }
-                        rec.introStartMs?.let { put("introStartMs", it) }
-                        rec.introEndMs?.let { put("introEndMs", it) }
-                        rec.outroStartMs?.let { put("outroStartMs", it) }
-                        rec.outroEndMs?.let { put("outroEndMs", it) }
-                        rec.videoBadge?.let { put("videoBadge", it) }
-                        put("status", rec.status.name)
-                        put("pausedByWifiPolicy", rec.pausedByWifiPolicy)
-                        rec.errorMessage?.let { put("errorMessage", it) }
-                        put("createdAtMs", rec.createdAtMs)
-                        rec.completedAtMs?.let { put("completedAtMs", it) }
-                    },
+    private fun writeCurrentIndexLocked() {
+        synchronized(indexFileLock) {
+            val snapshot = _records.value.values.toList()
+            runCatching {
+                val payload = serializeIndexRecords(snapshot)
+                writeIndexPayloadAtomically(
+                    indexFile = indexFile,
+                    backupFile = indexBackupFile,
+                    payload = payload,
                 )
             }
-            val tmp = File(baseDir, "index.json.tmp")
-            tmp.writeText(arr.toString(), Charsets.UTF_8)
-            if (!tmp.renameTo(indexFile)) {
-                tmp.copyTo(indexFile, overwrite = true)
-                tmp.delete()
-            }
         }
     }
 
-    private fun loadIndex(): Map<String, OfflineDownloadRecord> {
-        if (!indexFile.isFile) return emptyMap()
-        return runCatching {
-            val arr = JSONArray(indexFile.readText(Charsets.UTF_8))
-            buildMap {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val key = obj.optString("key").takeIf { it.isNotBlank() } ?: continue
-                    val localPath = obj.optString("localFilePath", "")
-                    if (localPath.isBlank() || !isWithinBaseDirForDelete(File(localPath))) continue
-                    val rawStatus = obj.optString("status", OfflineDownloadStatus.PAUSED.name)
-                    val parsedStatus = runCatching { OfflineDownloadStatus.valueOf(rawStatus) }
-                        .getOrDefault(OfflineDownloadStatus.PAUSED)
-                    if (parsedStatus == OfflineDownloadStatus.COMPLETED && !isWithinBaseDirForRead(File(localPath))) continue
-                    // Interrupted downloads across app restart resume as PAUSED with partial bytes intact.
-                    val restoredStatus = if (parsedStatus == OfflineDownloadStatus.DOWNLOADING ||
-                        parsedStatus == OfflineDownloadStatus.QUEUED
-                    ) {
-                        OfflineDownloadStatus.PAUSED
-                    } else {
-                        parsedStatus
-                    }
-                    val subsArr = obj.optJSONArray("localSubtitlePaths")
-                    val subPaths = buildList {
-                        if (subsArr != null) {
-                            for (sIdx in 0 until subsArr.length()) {
-                                subsArr.optString(sIdx)
-                                    .takeIf { it.isNotBlank() && isWithinBaseDirForRead(File(it)) }
-                                    ?.let(::add)
-                            }
+    private fun loadIndex(): Pair<Map<String, OfflineDownloadRecord>, Boolean> {
+        val loaded = readIndexPayloadWithBackupFallback(indexFile, indexBackupFile) { JSONArray(it) }
+        if (loaded.corrupted) {
+            return emptyMap<String, OfflineDownloadRecord>() to true
+        }
+        val arr = loaded.value ?: return emptyMap<String, OfflineDownloadRecord>() to false
+        val records = buildMap {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val key = obj.optString("key").takeIf { it.isNotBlank() } ?: continue
+                val localPath = obj.optString("localFilePath", "")
+                if (localPath.isBlank() || !isWithinBaseDirForDelete(File(localPath))) continue
+                val rawStatus = obj.optString("status", OfflineDownloadStatus.PAUSED.name)
+                val parsedStatus = runCatching { OfflineDownloadStatus.valueOf(rawStatus) }
+                    .getOrDefault(OfflineDownloadStatus.PAUSED)
+                if (parsedStatus == OfflineDownloadStatus.COMPLETED && !isWithinBaseDirForRead(File(localPath))) continue
+                // Interrupted downloads across app restart resume as PAUSED with partial bytes intact.
+                val restoredStatus = if (parsedStatus == OfflineDownloadStatus.DOWNLOADING ||
+                    parsedStatus == OfflineDownloadStatus.QUEUED
+                ) {
+                    OfflineDownloadStatus.PAUSED
+                } else {
+                    parsedStatus
+                }
+                val subsArr = obj.optJSONArray("localSubtitlePaths")
+                val subPaths = buildList {
+                    if (subsArr != null) {
+                        for (sIdx in 0 until subsArr.length()) {
+                            subsArr.optString(sIdx)
+                                .takeIf { it.isNotBlank() && isWithinBaseDirForRead(File(it)) }
+                                ?.let(::add)
                         }
                     }
-                    val entriesArr = obj.optJSONArray("localSubtitleEntries")
-                    val subEntries = buildList {
-                        if (entriesArr != null) {
-                            for (eIdx in 0 until entriesArr.length()) {
-                                val eObj = entriesArr.optJSONObject(eIdx) ?: continue
-                                val p = eObj.optString("localFilePath")
-                                if (p.isBlank() || !isWithinBaseDirForRead(File(p))) continue
-                                add(
-                                    OfflineSubtitleEntry(
-                                        localFilePath = p,
-                                        label = eObj.optString("label", "离线字幕"),
-                                        language = eObj.optString("language", "und"),
-                                        format = eObj.optString("format", "SRT"),
-                                    ),
-                                )
-                            }
+                }
+                val entriesArr = obj.optJSONArray("localSubtitleEntries")
+                val subEntries = buildList {
+                    if (entriesArr != null) {
+                        for (eIdx in 0 until entriesArr.length()) {
+                            val eObj = entriesArr.optJSONObject(eIdx) ?: continue
+                            val p = eObj.optString("localFilePath")
+                            if (p.isBlank() || !isWithinBaseDirForRead(File(p))) continue
+                            add(
+                                OfflineSubtitleEntry(
+                                    localFilePath = p,
+                                    label = eObj.optString("label", "离线字幕"),
+                                    language = eObj.optString("language", "und"),
+                                    format = eObj.optString("format", "SRT"),
+                                ),
+                            )
                         }
                     }
-                    val totalBytes = if (obj.has("totalBytes")) obj.optLong("totalBytes").takeIf { it > 0L } else null
-                    val storedBytes = obj.optLong("downloadedBytes", 0L).coerceAtLeast(0L)
-                    val restoredBytes = if (restoredStatus == OfflineDownloadStatus.COMPLETED) {
-                        val completedLen = File(localPath).takeIf { it.isFile }?.length() ?: 0L
-                        maxOf(storedBytes, completedLen)
-                    } else {
-                        // Recover actual on-disk `.part` checkpoint bytes if the app was force-killed
-                        // before periodic index persistence flushed the latest downloadedBytes.
-                        val partLen = File("$localPath.part").takeIf { it.isFile }?.length() ?: 0L
-                        val merged = maxOf(storedBytes, partLen)
-                        if (totalBytes != null) merged.coerceAtMost(totalBytes) else merged
-                    }
-                    put(
-                        key,
-                        OfflineDownloadRecord(
-                            key = key,
-                            profileId = obj.optString("profileId", "default"),
-                            serverId = obj.optString("serverId", ""),
-                            itemId = obj.optString("itemId", ""),
-                            episodeId = obj.optString("episodeId").takeIf { it.isNotBlank() },
-                            mediaSourceId = obj.optString("mediaSourceId", ""),
-                            mediaSourceName = obj.optString("mediaSourceName").takeIf { it.isNotBlank() },
-                            title = obj.optString("title", ""),
-                            subtitle = obj.optString("subtitle").takeIf { it.isNotBlank() },
-                            posterUrl = obj.optString("posterUrl").takeIf { it.isNotBlank() },
-                            localFilePath = localPath,
-                            localSubtitlePaths = subPaths,
-                            localSubtitleEntries = subEntries,
-                            downloadedBytes = restoredBytes,
-                            totalBytes = totalBytes,
-                            durationMs = if (obj.has("durationMs")) obj.optLong("durationMs") else null,
-                            lastPositionMs = obj.optLong("lastPositionMs", 0L).coerceAtLeast(0L),
-                            seasonNumber = if (obj.has("seasonNumber")) obj.optInt("seasonNumber") else null,
-                            episodeNumber = if (obj.has("episodeNumber")) obj.optInt("episodeNumber") else null,
-                            introStartMs = if (obj.has("introStartMs")) obj.optLong("introStartMs") else null,
-                            introEndMs = if (obj.has("introEndMs")) obj.optLong("introEndMs") else null,
-                            outroStartMs = if (obj.has("outroStartMs")) obj.optLong("outroStartMs") else null,
-                            outroEndMs = if (obj.has("outroEndMs")) obj.optLong("outroEndMs") else null,
-                            videoBadge = obj.optString("videoBadge").takeIf { it.isNotBlank() },
-                            status = restoredStatus,
-                            pausedByWifiPolicy = obj.optBoolean("pausedByWifiPolicy", false),
-                            errorMessage = obj.optString("errorMessage").takeIf { it.isNotBlank() },
-                            createdAtMs = obj.optLong("createdAtMs", 0L),
-                            completedAtMs = if (obj.has("completedAtMs")) obj.optLong("completedAtMs") else null,
-                        ),
+                }
+                val totalBytes = if (obj.has("totalBytes")) obj.optLong("totalBytes").takeIf { it > 0L } else null
+                val storedBytes = obj.optLong("downloadedBytes", 0L).coerceAtLeast(0L)
+                val restoredBytes = if (restoredStatus == OfflineDownloadStatus.COMPLETED) {
+                    val completedLen = File(localPath).takeIf { it.isFile }?.length() ?: 0L
+                    maxOf(storedBytes, completedLen)
+                } else {
+                    // Recover actual on-disk `.part` checkpoint bytes if the app was force-killed
+                    // before periodic index persistence flushed the latest downloadedBytes.
+                    val partLen = File("$localPath.part").takeIf { it.isFile }?.length() ?: 0L
+                    val merged = maxOf(storedBytes, partLen)
+                    if (totalBytes != null) merged.coerceAtMost(totalBytes) else merged
+                }
+                put(
+                    key,
+                    OfflineDownloadRecord(
+                        key = key,
+                        profileId = obj.optString("profileId", "default"),
+                        serverId = obj.optString("serverId", ""),
+                        itemId = obj.optString("itemId", ""),
+                        episodeId = obj.optString("episodeId").takeIf { it.isNotBlank() },
+                        mediaSourceId = obj.optString("mediaSourceId", ""),
+                        mediaSourceName = obj.optString("mediaSourceName").takeIf { it.isNotBlank() },
+                        title = obj.optString("title", ""),
+                        subtitle = obj.optString("subtitle").takeIf { it.isNotBlank() },
+                        posterUrl = obj.optString("posterUrl").takeIf { it.isNotBlank() },
+                        localFilePath = localPath,
+                        localSubtitlePaths = subPaths,
+                        localSubtitleEntries = subEntries,
+                        downloadedBytes = restoredBytes,
+                        totalBytes = totalBytes,
+                        durationMs = if (obj.has("durationMs")) obj.optLong("durationMs") else null,
+                        lastPositionMs = obj.optLong("lastPositionMs", 0L).coerceAtLeast(0L),
+                        seasonNumber = if (obj.has("seasonNumber")) obj.optInt("seasonNumber") else null,
+                        episodeNumber = if (obj.has("episodeNumber")) obj.optInt("episodeNumber") else null,
+                        introStartMs = if (obj.has("introStartMs")) obj.optLong("introStartMs") else null,
+                        introEndMs = if (obj.has("introEndMs")) obj.optLong("introEndMs") else null,
+                        outroStartMs = if (obj.has("outroStartMs")) obj.optLong("outroStartMs") else null,
+                        outroEndMs = if (obj.has("outroEndMs")) obj.optLong("outroEndMs") else null,
+                        videoBadge = obj.optString("videoBadge").takeIf { it.isNotBlank() },
+                        status = restoredStatus,
+                        pausedByWifiPolicy = obj.optBoolean("pausedByWifiPolicy", false),
+                        errorMessage = obj.optString("errorMessage").takeIf { it.isNotBlank() },
+                        createdAtMs = obj.optLong("createdAtMs", 0L),
+                        completedAtMs = if (obj.has("completedAtMs")) obj.optLong("completedAtMs") else null,
+                    ),
+                )
+            }
+        }
+        if (loaded.recoveredFromBackup) {
+            runCatching {
+                synchronized(indexFileLock) {
+                    writeIndexPayloadAtomically(
+                        indexFile = indexFile,
+                        backupFile = indexBackupFile,
+                        payload = serializeIndexRecords(records.values.toList()),
                     )
                 }
             }
-        }.getOrDefault(emptyMap())
+        }
+        return records to false
     }
 
     private fun parseContentRangeTotal(header: String?): Long? {
@@ -1560,6 +1532,130 @@ class MobileOfflineDownloadManager(
                 return writtenBytes == expectedTotalBytes
             }
             return true
+        }
+
+        internal data class IndexLoadOutcome<T>(
+            val value: T?,
+            val recoveredFromBackup: Boolean,
+            val corrupted: Boolean,
+        )
+
+        internal fun serializeIndexRecords(snapshot: List<OfflineDownloadRecord>): String {
+            val arr = JSONArray()
+            snapshot.forEach { rec ->
+                arr.put(
+                    JSONObject().apply {
+                        put("key", rec.key)
+                        put("profileId", rec.profileId)
+                        put("serverId", rec.serverId)
+                        put("itemId", rec.itemId)
+                        rec.episodeId?.let { put("episodeId", it) }
+                        put("mediaSourceId", rec.mediaSourceId)
+                        rec.mediaSourceName?.let { put("mediaSourceName", it) }
+                        put("title", rec.title)
+                        rec.subtitle?.let { put("subtitle", it) }
+                        rec.posterUrl?.let { put("posterUrl", it) }
+                        put("localFilePath", rec.localFilePath)
+                        put("localSubtitlePaths", JSONArray(rec.localSubtitlePaths))
+                        put(
+                            "localSubtitleEntries",
+                            JSONArray().apply {
+                                rec.localSubtitleEntries.forEach { entry ->
+                                    put(
+                                        JSONObject().apply {
+                                            put("localFilePath", entry.localFilePath)
+                                            put("label", entry.label)
+                                            put("language", entry.language)
+                                            put("format", entry.format)
+                                        },
+                                    )
+                                }
+                            },
+                        )
+                        put("downloadedBytes", rec.downloadedBytes)
+                        rec.totalBytes?.let { put("totalBytes", it) }
+                        rec.durationMs?.let { put("durationMs", it) }
+                        put("lastPositionMs", rec.lastPositionMs)
+                        rec.seasonNumber?.let { put("seasonNumber", it) }
+                        rec.episodeNumber?.let { put("episodeNumber", it) }
+                        rec.introStartMs?.let { put("introStartMs", it) }
+                        rec.introEndMs?.let { put("introEndMs", it) }
+                        rec.outroStartMs?.let { put("outroStartMs", it) }
+                        rec.outroEndMs?.let { put("outroEndMs", it) }
+                        rec.videoBadge?.let { put("videoBadge", it) }
+                        put("status", rec.status.name)
+                        put("pausedByWifiPolicy", rec.pausedByWifiPolicy)
+                        rec.errorMessage?.let { put("errorMessage", it) }
+                        put("createdAtMs", rec.createdAtMs)
+                        rec.completedAtMs?.let { put("completedAtMs", it) }
+                    },
+                )
+            }
+            return arr.toString()
+        }
+
+        private fun writeSyncedAtomicFile(target: File, content: String) {
+            val tmp = File(target.parentFile, "${target.name}.tmp")
+            java.io.FileOutputStream(tmp).use { fos ->
+                fos.write(content.toByteArray(Charsets.UTF_8))
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            val moved = runCatching {
+                java.nio.file.Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                )
+                true
+            }.getOrDefault(false)
+            if (!moved && !tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                runCatching { tmp.delete() }
+            }
+        }
+
+        internal fun writeIndexPayloadAtomically(
+            indexFile: File,
+            backupFile: File,
+            payload: String,
+            isValidPayload: (String) -> Boolean = { raw -> runCatching { JSONArray(raw) }.isSuccess },
+        ) {
+            // Preserve the last verified index snapshot into `index.json.bak` BEFORE replacing
+            // `index.json`, and fsync both so abrupt kills or power loss always retain a valid copy.
+            if (indexFile.isFile) {
+                val prevContent = runCatching { indexFile.readText(Charsets.UTF_8) }.getOrNull()
+                if (!prevContent.isNullOrBlank() && isValidPayload(prevContent)) {
+                    runCatching { writeSyncedAtomicFile(backupFile, prevContent) }
+                }
+            }
+            writeSyncedAtomicFile(indexFile, payload)
+        }
+
+        internal fun <T> readIndexPayloadWithBackupFallback(
+            indexFile: File,
+            backupFile: File,
+            parse: (String) -> T,
+        ): IndexLoadOutcome<T> {
+            val primaryExists = indexFile.isFile
+            val backupExists = backupFile.isFile
+            if (!primaryExists && !backupExists) {
+                return IndexLoadOutcome(value = null, recoveredFromBackup = false, corrupted = false)
+            }
+            if (primaryExists) {
+                val primaryVal = runCatching { parse(indexFile.readText(Charsets.UTF_8)) }.getOrNull()
+                if (primaryVal != null) {
+                    return IndexLoadOutcome(value = primaryVal, recoveredFromBackup = false, corrupted = false)
+                }
+            }
+            if (backupExists) {
+                val backupVal = runCatching { parse(backupFile.readText(Charsets.UTF_8)) }.getOrNull()
+                if (backupVal != null) {
+                    return IndexLoadOutcome(value = backupVal, recoveredFromBackup = true, corrupted = false)
+                }
+            }
+            return IndexLoadOutcome(value = null, recoveredFromBackup = false, corrupted = true)
         }
     }
 }

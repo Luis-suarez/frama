@@ -418,6 +418,7 @@ fun MobileDetailScreen(
                         canFavorite = !uiState.kidsBorrowingPersonalServer && uiState.capabilities.supportsFavoriteToggle,
                         canMarkPlayed = !uiState.kidsBorrowingPersonalServer && uiState.capabilities.supportsPlayedToggle,
                         offlineRecord = effectiveOfflineRecForAction,
+                        progressOfflineRecord = itemOfflineRec,
                         onPlay = handlePrimaryPlay,
                         onToggleFavorite = onToggleFavorite,
                         onTogglePlayed = onTogglePlayed,
@@ -499,6 +500,7 @@ fun MobileDetailScreen(
                                 profileId = profileId,
                                 serverId = serverId,
                                 primaryEpisodeId = primaryEpisode?.id,
+                                specOwnerEpisodeId = uiState.detailPrimaryEpisodeId,
                                 selectedPrimarySourceId = if (userExplicitlySelectedSource || hasMultiSources) selectedSourceId else null,
                                 preferredSourceName = if (userExplicitlySelectedSource || hasMultiSources) activeSource?.name else null,
                                 preferredSourceBadge = if (userExplicitlySelectedSource || hasMultiSources) activeSource?.videoBadge else null,
@@ -595,6 +597,7 @@ fun MobileDetailScreen(
                             canFavorite = !uiState.kidsBorrowingPersonalServer && uiState.capabilities.supportsFavoriteToggle,
                             canMarkPlayed = !uiState.kidsBorrowingPersonalServer && uiState.capabilities.supportsPlayedToggle,
                             offlineRecord = effectiveOfflineRecForAction,
+                            progressOfflineRecord = itemOfflineRec,
                             onPlay = handlePrimaryPlay,
                             onToggleFavorite = onToggleFavorite,
                             onTogglePlayed = onTogglePlayed,
@@ -620,6 +623,7 @@ fun MobileDetailScreen(
                                 profileId = profileId,
                                 serverId = serverId,
                                 primaryEpisodeId = primaryEpisode?.id,
+                                specOwnerEpisodeId = uiState.detailPrimaryEpisodeId,
                                 selectedPrimarySourceId = if (userExplicitlySelectedSource || hasMultiSources) selectedSourceId else null,
                                 preferredSourceName = if (userExplicitlySelectedSource || hasMultiSources) activeSource?.name else null,
                                 preferredSourceBadge = if (userExplicitlySelectedSource || hasMultiSources) activeSource?.videoBadge else null,
@@ -785,6 +789,7 @@ private fun DetailCoreActions(
     canFavorite: Boolean,
     canMarkPlayed: Boolean,
     offlineRecord: OfflineDownloadRecord?,
+    progressOfflineRecord: OfflineDownloadRecord? = offlineRecord,
     onPlay: () -> Unit,
     onToggleFavorite: () -> Unit,
     onTogglePlayed: () -> Unit,
@@ -792,7 +797,7 @@ private fun DetailCoreActions(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         val isSeriesContext = primaryEpisode != null
-        val offlineResumeMs = offlineRecord
+        val offlineResumeMs = progressOfflineRecord
             ?.takeIf { it.status == OfflineDownloadStatus.COMPLETED }
             ?.lastPositionMs
             ?: 0L
@@ -1081,6 +1086,7 @@ private fun DetailSeasonsSection(
     profileId: String,
     serverId: String,
     primaryEpisodeId: String? = null,
+    specOwnerEpisodeId: String? = primaryEpisodeId,
     selectedPrimarySourceId: String? = null,
     preferredSourceName: String? = null,
     preferredSourceBadge: String? = null,
@@ -1205,8 +1211,8 @@ private fun DetailSeasonsSection(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 episodes.forEach { ep ->
                     val rawEpOffline = offlineRecords[offlineIsolationKey(profileId, serverId, seriesId, ep.id)]
-                    val epSourceId = if (ep.id == primaryEpisodeId) selectedPrimarySourceId else null
-                    val epOffline = rawEpOffline?.takeUnless { rec ->
+                    val epSourceId = if (ep.id == specOwnerEpisodeId) selectedPrimarySourceId else null
+                    val epOfflineForAction = rawEpOffline?.takeUnless { rec ->
                         io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager
                             .isSwitchingOfflinePreferredVersion(
                                 existing = rec,
@@ -1218,7 +1224,8 @@ private fun DetailSeasonsSection(
                     EpisodeRowCard(
                         episode = ep,
                         isPrimaryNext = ep.id == primaryEpisodeId,
-                        offlineRecord = epOffline,
+                        offlineRecord = epOfflineForAction,
+                        progressOfflineRecord = rawEpOffline,
                         onPlay = { onPlayEpisode(ep) },
                         onDownload = { onDownloadEpisode(ep) },
                     )
@@ -1233,14 +1240,15 @@ private fun EpisodeRowCard(
     episode: EpisodeItem,
     isPrimaryNext: Boolean = false,
     offlineRecord: OfflineDownloadRecord?,
+    progressOfflineRecord: OfflineDownloadRecord? = offlineRecord,
     onPlay: () -> Unit,
     onDownload: () -> Unit,
 ) {
     val effectiveResumeMs = MobileAppStateHolder.resolveEffectiveEpisodeResumeMs(
         cloudResumeMs = episode.resumePositionMs,
-        offlineRecord = offlineRecord,
+        offlineRecord = progressOfflineRecord,
     )
-    val effectiveDurationMs = episode.durationMs?.takeIf { it > 0L } ?: offlineRecord?.durationMs?.takeIf { it > 0L }
+    val effectiveDurationMs = episode.durationMs?.takeIf { it > 0L } ?: progressOfflineRecord?.durationMs?.takeIf { it > 0L }
     val resumePct = if (effectiveDurationMs != null && effectiveDurationMs > 0L && effectiveResumeMs > 0L) {
         (effectiveResumeMs.toDouble() / effectiveDurationMs.toDouble() * 100.0).coerceIn(0.0, 100.0)
     } else {
@@ -1451,6 +1459,7 @@ private fun DetailCastSection(
                                 fontSize = 18.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = MobileTokens.TextSecondary,
+                                modifier = Modifier.clearAndSetSemantics {},
                             )
                         }
                     }

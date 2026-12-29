@@ -1269,4 +1269,119 @@ class MobileUnitTests {
         )
         assertEquals("ep-3", pickedNextUnplayed?.id)
     }
+
+    @Test
+    fun offlineIndexAtomicWriteCreatesBackupAndPreventsSweepOnDoubleCorruption() {
+        val dir = java.nio.file.Files.createTempDirectory("frama-offline-idx-test").toFile()
+        try {
+            val primary = java.io.File(dir, "index.json")
+            val backup = java.io.File(dir, "index.json.bak")
+
+            val strictArrayParser: (String) -> List<String> = { raw ->
+                val trimmed = raw.trim()
+                require(trimmed.startsWith("[") && trimmed.endsWith("]")) { "Invalid JSON array" }
+                Regex("\"key\":\"([^\"]+)\"").findAll(trimmed).map { it.groupValues[1] }.toList()
+            }
+
+            // Fresh install: no index files -> neither corrupted nor recovered
+            val fresh = io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager
+                .readIndexPayloadWithBackupFallback(primary, backup, strictArrayParser)
+            assertFalse(fresh.corrupted)
+            assertFalse(fresh.recoveredFromBackup)
+            assertNull(fresh.value)
+
+            // Write snapshot v1 then v2 -> v1 is preserved in index.json.bak
+            io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager
+                .writeIndexPayloadAtomically(
+                    primary,
+                    backup,
+                    """[{"key":"k1"}]""",
+                    isValidPayload = { runCatching { strictArrayParser(it) }.isSuccess },
+                )
+            io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager
+                .writeIndexPayloadAtomically(
+                    primary,
+                    backup,
+                    """[{"key":"k1"},{"key":"k2"}]""",
+                    isValidPayload = { runCatching { strictArrayParser(it) }.isSuccess },
+                )
+            assertTrue(primary.isFile)
+            assertTrue(backup.isFile)
+
+            // Corrupt primary index.json -> automatically falls back to valid index.json.bak
+            primary.writeText("{truncated-json", Charsets.UTF_8)
+            val recovered = io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager
+                .readIndexPayloadWithBackupFallback(primary, backup, strictArrayParser)
+            assertFalse(recovered.corrupted)
+            assertTrue(recovered.recoveredFromBackup)
+            assertEquals(listOf("k1"), recovered.value)
+
+            // Corrupt BOTH primary and backup -> signals corrupted=true so startup NEVER wipes media files
+            backup.writeText("{also-broken", Charsets.UTF_8)
+            val broken = io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager
+                .readIndexPayloadWithBackupFallback(primary, backup, strictArrayParser)
+            assertTrue(broken.corrupted)
+            assertNull(broken.value)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resolveCellularResumeMediaSourceIdReleasesHighBitratePinWhenLighterEditionExists() {
+        val src4k = io.github.luissuarez.frama.domain.MediaSourceSummary(
+            id = "src-4k",
+            name = "4K Remux",
+            container = "mkv",
+            sizeBytes = null,
+            bitrate = 25_000_000L,
+            videoBadge = "4K HDR10",
+            supportsDirectPlay = true,
+            supportsDirectStream = true,
+        )
+        val src720 = io.github.luissuarez.frama.domain.MediaSourceSummary(
+            id = "src-720p",
+            name = "移动轻量版",
+            container = "mkv",
+            sizeBytes = null,
+            bitrate = 2_500_000L,
+            videoBadge = "720p H264",
+            supportsDirectPlay = true,
+            supportsDirectStream = true,
+        )
+        val multiPlan = io.github.luissuarez.frama.player.PlaybackPlan(
+            itemId = "m1",
+            title = "Test",
+            streamUrl = "https://media.example/stream",
+            playSessionId = "ps1",
+            mediaSourceId = "src-4k",
+            mediaSources = listOf(src4k, src720),
+        )
+        // Multi-edition exceeding 8 Mbps cap -> return null so Rust Core auto-downscales to 720p direct play
+        assertNull(
+            MobileAppStateHolder.resolveCellularResumeMediaSourceId(
+                plan = multiPlan,
+                fallbackSourceId = "src-4k",
+                cellularCapBps = 8_000_000L,
+            ),
+        )
+        // Already playing the lightweight edition within cap -> keep pinned
+        assertEquals(
+            "src-720p",
+            MobileAppStateHolder.resolveCellularResumeMediaSourceId(
+                plan = multiPlan.copy(mediaSourceId = "src-720p"),
+                fallbackSourceId = "src-720p",
+                cellularCapBps = 8_000_000L,
+            ),
+        )
+        // Single-edition video -> preserve source ID for server transcode negotiation
+        assertEquals(
+            "src-4k",
+            MobileAppStateHolder.resolveCellularResumeMediaSourceId(
+                plan = multiPlan.copy(mediaSources = listOf(src4k)),
+                fallbackSourceId = "src-4k",
+                cellularCapBps = 8_000_000L,
+            ),
+        )
+    }
 }

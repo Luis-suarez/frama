@@ -255,12 +255,6 @@ class MobileMainActivity : ComponentActivity() {
                 try {
                     val (repo, offlineManager) = app.getOrCreateCoreServices()
                     repository = repo
-                    app.uiNetworkRestoredListener = { resumedDownloads ->
-                        stateHolder?.onNetworkRestored(alreadyResumedDownloads = resumedDownloads)
-                    }
-                    app.uiMeteredNetworkEnteredListener = {
-                        stateHolder?.onMeteredNetworkEntered()
-                    }
                     val controller = app.getOrCreateSessionController(repo, engine)
                         .also { sessionController = it }
                     val (holder, isFreshHolder) = app.getOrCreateStateHolder(
@@ -579,8 +573,6 @@ class MobileMainActivity : ComponentActivity() {
         clearPortraitHoldOrientationListener()
         runCatching { unregisterReceiver(pipActionReceiver) }
         val app = application as FramaMobileApplication
-        app.uiNetworkRestoredListener = null
-        app.uiMeteredNetworkEnteredListener = null
         lanDiscovery?.close()
         lanDiscovery = null
 

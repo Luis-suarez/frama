@@ -1713,15 +1713,19 @@ fun MobilePlayerScreen(
                         MobileTonalButton(text = "返回", onClick = stateHolder::exitPlayer, modifier = Modifier.weight(1f))
                         val retryOnClick: () -> Unit = {
                             val route = uiState.route as? MobileRoute.Player
-                            if (route != null) {
-                                val offlineRec = route.offlineRecordKey?.let {
-                                    stateHolder.offlineManager.records.value[it]
-                                }
-                                if (offlineRec != null) {
-                                    stateHolder.playOfflineRecord(offlineRec)
-                                } else {
-                                    stateHolder.playItem(route.itemId, route.mediaSourceId)
-                                }
+                            val activeOfflineRec = uiState.playingOfflineRecord
+                            if (activeOfflineRec != null) {
+                                stateHolder.playOfflineRecord(activeOfflineRec)
+                            } else if (route != null) {
+                                val targetItemId = uiState.activePlan?.itemId?.takeIf { it.isNotBlank() } ?: route.itemId
+                                val targetSourceId = uiState.activePlan?.mediaSourceId?.takeIf { it.isNotBlank() } ?: route.mediaSourceId
+                                val resumePosMs = stateHolder.playerEngine.currentPositionMs().takeIf { it > 0L }
+                                stateHolder.playItem(
+                                    itemId = targetItemId,
+                                    mediaSourceId = targetSourceId,
+                                    preferOfflineCache = false,
+                                    overrideResumePositionMs = resumePosMs,
+                                )
                             }
                         }
                         if (uiState.playerErrorCanBypassCellularCap) {
@@ -2338,9 +2342,24 @@ private fun PortraitPlayerCompanionPanel(
                             MobileTokens.Error -> Color(0x66FF6B6B)
                             else -> null
                         }
+                        val offlineA11yDesc = when {
+                            isPlayingOfflineNow -> "当前为本地离线播放，点按打开离线缓存浮卡"
+                            isCachedSameSource -> "当前版本已离线缓存，点按打开离线缓存浮卡"
+                            isCachedOtherSource -> "本地已缓存其他片源版本，点按打开离线缓存浮卡"
+                            curStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.DOWNLOADING ->
+                                "正在离线缓存，点按打开离线缓存浮卡"
+                            curStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.QUEUED ->
+                                "正在排队等待离线缓存，点按打开离线缓存浮卡"
+                            curStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.PAUSED ->
+                                "离线缓存已暂停，点按打开离线缓存浮卡"
+                            curStatus == io.github.luissuarez.frama.domain.OfflineDownloadStatus.FAILED ->
+                                "离线缓存失败，点按打开离线缓存浮卡"
+                            else -> "离线缓存当前内容，点按打开离线缓存浮卡"
+                        }
                         PortraitActionGridTile(
                             text = offlineLabel,
                             icon = if (isCachedSameSource) MobileIcon.CHECK else MobileIcon.DOWNLOAD,
+                            contentDesc = offlineA11yDesc,
                             activeColor = offlineHighlight,
                             activeBg = offlineBg,
                             activeBorder = offlineBorder,
@@ -2444,7 +2463,7 @@ private fun PortraitPlayerCompanionPanel(
                             episode = ep,
                             isCurrent = isCurrent,
                             offlineRecord = offlineByEpisodeId[ep.id],
-                            onClick = { if (!isCurrent) stateHolder.playItem(ep.id) },
+                            onClick = { if (!isCurrent) stateHolder.playEpisodePreservingOnlineEdition(ep.id) },
                         )
                     }
                 }
@@ -2559,6 +2578,7 @@ private fun PortraitPlayerCompanionPanel(
                                                 fontSize = 14.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 color = MobileTokens.TextSecondary,
+                                                modifier = Modifier.clearAndSetSemantics {},
                                             )
                                         }
                                     }
@@ -2699,6 +2719,7 @@ private fun PortraitActionGridTile(
     text: String,
     icon: MobileIcon,
     onClick: () -> Unit,
+    contentDesc: String? = null,
     activeColor: Color? = null,
     activeBg: Color? = null,
     activeBorder: Color? = null,
@@ -2714,6 +2735,13 @@ private fun PortraitActionGridTile(
             .background(bg)
             .border(1.dp, border, RoundedCornerShape(12.dp))
             .clickable(role = Role.Button, onClick = onClick)
+            .then(
+                if (contentDesc != null) {
+                    Modifier.semantics(mergeDescendants = true) { contentDescription = contentDesc }
+                } else {
+                    Modifier
+                },
+            )
             .padding(horizontal = 6.dp, vertical = 7.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
@@ -2990,7 +3018,7 @@ private fun PlayerSideFloatingCard(
                                         onClick = {
                                             if (!isCurrent) {
                                                 onClose()
-                                                stateHolder.playItem(ep.id)
+                                                stateHolder.playEpisodePreservingOnlineEdition(ep.id)
                                             }
                                         },
                                     )
@@ -3376,17 +3404,19 @@ private fun PlayerSideFloatingCard(
                                 color = MobileTokens.TextMuted,
                             )
                         } else {
-                        val initIntroSec = ((plan?.introEndMs ?: 0L) / 1_000L).toInt().coerceIn(0, 300)
-                        val initOutroSec = if (plan?.outroStartMs != null && plan.durationMs != null && plan.durationMs!! > plan.outroStartMs!!) {
-                            ((plan.durationMs!! - plan.outroStartMs!!) / 1_000L).toInt().coerceIn(0, 300)
-                        } else {
-                            0
-                        }
+                        val initIntroSec = ((plan?.customIntroEndMs ?: 0L) / 1_000L).toInt().coerceIn(0, 300)
+                        val initOutroSec = ((plan?.customOutroDurationMs ?: 0L) / 1_000L).toInt().coerceIn(0, 300)
+                        val hasChapterIntro = plan?.chapterIntroEndMs != null && plan.chapterIntroEndMs!! > 0L
+                        val hasChapterOutro = plan?.chapterOutroStartMs != null && plan.chapterOutroStartMs!! > 0L
                         var customIntroSec by remember(activeSeriesId, initIntroSec) { mutableIntStateOf(initIntroSec) }
                         var customOutroSec by remember(activeSeriesId, initOutroSec) { mutableIntStateOf(initOutroSec) }
                         OffsetStepperCard(
                             title = "自定义片头跳过",
-                            valueLabel = if (customIntroSec > 0) "${customIntroSec} 秒" else "关",
+                            valueLabel = when {
+                                customIntroSec > 0 -> "${customIntroSec} 秒"
+                                hasChapterIntro -> "跟随章节"
+                                else -> "关"
+                            },
                             leftLabel = "-15s",
                             rightLabel = "+15s",
                             onLeft = {
@@ -3404,7 +3434,11 @@ private fun PlayerSideFloatingCard(
                         )
                         OffsetStepperCard(
                             title = "自定义片尾提前",
-                            valueLabel = if (customOutroSec > 0) "剩 ${customOutroSec} 秒" else "关",
+                            valueLabel = when {
+                                customOutroSec > 0 -> "剩 ${customOutroSec} 秒"
+                                hasChapterOutro -> "跟随章节"
+                                else -> "关"
+                            },
                             leftLabel = "-15s",
                             rightLabel = "+15s",
                             onLeft = {
