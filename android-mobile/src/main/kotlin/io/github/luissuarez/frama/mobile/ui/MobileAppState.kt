@@ -2453,7 +2453,22 @@ class MobileAppStateHolder(
             }
         val profileId = activeIsolationProfileId()
         val enqueueWithTitle: (String) -> Unit = { resolvedTitle ->
-            val blockedMsg = offlineManager.startOrResumeDownload(
+            val targetKey = io.github.luissuarez.frama.domain.offlineIsolationKey(
+                profileId,
+                server.id,
+                normalizedItemId,
+                normalizedEpisodeId,
+            )
+            val existingRec = offlineManager.findRecord(profileId, server.id, normalizedItemId, normalizedEpisodeId)
+            if (_uiState.value.playingOfflineRecord?.key == targetKey &&
+                MobileOfflineDownloadManager.isSwitchingOfflineMediaSource(
+                    existingRec?.mediaSourceId,
+                    effectiveMediaSourceId,
+                )
+            ) {
+                exitPlayer()
+            }
+            val outcome = offlineManager.enqueueOrResumeDownload(
                 profileId = profileId,
                 serverId = server.id,
                 itemId = normalizedItemId,
@@ -2469,10 +2484,17 @@ class MobileAppStateHolder(
                 preferredSourceName = preferredSourceName,
                 preferredSourceBadge = preferredSourceBadge,
             )
-            if (blockedMsg != null) {
-                showToast(blockedMsg, isError = true)
-            } else {
-                showToast("已加入离线缓存队列")
+            when (outcome.status) {
+                MobileOfflineDownloadManager.OfflineEnqueueStatus.BLOCKED ->
+                    showToast(outcome.message ?: "无法加入离线缓存队列", isError = true)
+                MobileOfflineDownloadManager.OfflineEnqueueStatus.REPLACED_SOURCE_ENQUEUED ->
+                    showToast("已切换片源版本并重新加入离线缓存队列")
+                MobileOfflineDownloadManager.OfflineEnqueueStatus.ALREADY_COMPLETED ->
+                    showToast(outcome.message ?: "当前版本已完成离线缓存")
+                MobileOfflineDownloadManager.OfflineEnqueueStatus.ALREADY_ACTIVE ->
+                    showToast(outcome.message ?: "该条目已在离线缓存队列中")
+                MobileOfflineDownloadManager.OfflineEnqueueStatus.ENQUEUED ->
+                    showToast("已加入离线缓存队列")
             }
         }
         if (isDetailAnEpisode) {
@@ -2519,16 +2541,21 @@ class MobileAppStateHolder(
             var queued = 0
             var firstBlocked: String? = null
             for (ep in episodes) {
-                val existing = offlineManager.findRecord(profileId, server.id, seriesId, ep.id)
-                if (existing?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED ||
-                    existing?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.DOWNLOADING
-                ) {
-                    continue
-                }
                 val s = ep.seasonNumber ?: 1
                 val e = ep.episodeNumber ?: 1
                 val epSourceId = if (ep.id == primaryEpisodeId) selectedMediaSourceId?.takeIf { it.isNotBlank() } else null
-                val blocked = offlineManager.startOrResumeDownload(
+                val existing = offlineManager.findRecord(profileId, server.id, seriesId, ep.id)
+                val sameSourceOrUnspecified = epSourceId == null ||
+                    !MobileOfflineDownloadManager.isSwitchingOfflineMediaSource(existing?.mediaSourceId, epSourceId)
+                if (sameSourceOrUnspecified && (
+                        existing?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED ||
+                            existing?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.DOWNLOADING ||
+                            existing?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.QUEUED
+                        )
+                ) {
+                    continue
+                }
+                val outcome = offlineManager.enqueueOrResumeDownload(
                     profileId = profileId,
                     serverId = server.id,
                     itemId = seriesId,
@@ -2544,11 +2571,18 @@ class MobileAppStateHolder(
                     preferredSourceName = preferredSourceName,
                     preferredSourceBadge = preferredSourceBadge,
                 )
-                if (blocked != null) {
-                    firstBlocked = blocked
-                    break
+                when (outcome.status) {
+                    MobileOfflineDownloadManager.OfflineEnqueueStatus.BLOCKED -> {
+                        firstBlocked = outcome.message
+                        break
+                    }
+                    MobileOfflineDownloadManager.OfflineEnqueueStatus.ENQUEUED,
+                    MobileOfflineDownloadManager.OfflineEnqueueStatus.REPLACED_SOURCE_ENQUEUED -> {
+                        queued += 1
+                    }
+                    MobileOfflineDownloadManager.OfflineEnqueueStatus.ALREADY_COMPLETED,
+                    MobileOfflineDownloadManager.OfflineEnqueueStatus.ALREADY_ACTIVE -> Unit
                 }
-                queued += 1
             }
             when {
                 firstBlocked != null -> showToast(firstBlocked, isError = true)
@@ -3161,11 +3195,6 @@ class MobileAppStateHolder(
         } else {
             null
         }
-        val existing = offlineManager.findRecord(profileId, srvId, itemId, episodeId)
-        if (existing?.status == io.github.luissuarez.frama.domain.OfflineDownloadStatus.COMPLETED) {
-            showToast("当前内容已完成离线缓存")
-            return
-        }
         val title = if (isEpisode) {
             st.detail?.takeIf { it.id == itemId }?.title ?: plan.title.substringBefore(" · ")
         } else {
@@ -3175,7 +3204,7 @@ class MobileAppStateHolder(
             "${formatSeasonEpisodeCode(it.seasonNumber, it.episodeNumber)} · ${it.title}"
         }
         onRequestNotificationPermissionCallback()
-        val blocked = offlineManager.startOrResumeDownload(
+        val outcome = offlineManager.enqueueOrResumeDownload(
             profileId = profileId,
             serverId = srvId,
             itemId = itemId,
@@ -3188,11 +3217,19 @@ class MobileAppStateHolder(
             seasonNumber = curEp?.seasonNumber,
             episodeNumber = curEp?.episodeNumber,
             initialResumePositionMs = playerEngine.currentPositionMs().coerceAtLeast(0L),
+            preferredSourceBadge = plan.videoBadge,
         )
-        if (blocked != null) {
-            showToast(blocked, isError = true)
-        } else {
-            showToast(if (isEpisode) "已加入本集离线缓存队列" else "已加入影片离线缓存队列")
+        when (outcome.status) {
+            MobileOfflineDownloadManager.OfflineEnqueueStatus.BLOCKED ->
+                showToast(outcome.message ?: "无法加入离线缓存队列", isError = true)
+            MobileOfflineDownloadManager.OfflineEnqueueStatus.REPLACED_SOURCE_ENQUEUED ->
+                showToast("已切换片源版本并重新加入离线缓存队列")
+            MobileOfflineDownloadManager.OfflineEnqueueStatus.ALREADY_COMPLETED ->
+                showToast(outcome.message ?: "当前内容已完成离线缓存")
+            MobileOfflineDownloadManager.OfflineEnqueueStatus.ALREADY_ACTIVE ->
+                showToast(outcome.message ?: "该条目已在离线缓存队列中")
+            MobileOfflineDownloadManager.OfflineEnqueueStatus.ENQUEUED ->
+                showToast(if (isEpisode) "已加入本集离线缓存队列" else "已加入影片离线缓存队列")
         }
     }
 
@@ -3572,12 +3609,34 @@ class MobileAppStateHolder(
     fun toggleOrResumeActivePlayback() {
         val pState = playerEngine.state.value
         if (pState.transport == TransportState.ENDED) {
-            // One-tap replay from 00:00 when naturally ended in video mode.
+            // One-tap replay from 00:00 when naturally ended.
             lastHandledEndedSessionId = null
+            val st = _uiState.value
+            val offlineRec = st.playingOfflineRecord
+            if (offlineRec != null) {
+                playerEngine.seekTo(0L)
+                playerEngine.play()
+                checkpointOfflineInteraction(0L)
+                return
+            }
+            if (sessionController.isSessionTerminated()) {
+                val targetItemId = st.activePlan?.itemId ?: (st.route as? MobileRoute.Player)?.itemId
+                val targetSourceId = st.activePlan?.mediaSourceId ?: (st.route as? MobileRoute.Player)?.mediaSourceId
+                if (!targetItemId.isNullOrBlank()) {
+                    // Re-register a fresh clientSessionId / PlaySessionId so replay heartbeats,
+                    // pause/seek reports, exit STOPPED checkpoints, and HLS transcode sessions work.
+                    playItem(
+                        itemId = targetItemId,
+                        mediaSourceId = targetSourceId,
+                        startFromBeginning = true,
+                        preferOfflineCache = false,
+                    )
+                    return
+                }
+            }
             playerEngine.seekTo(0L)
             playerEngine.play()
             sessionController.reportSeeked(0L, isPaused = false)
-            checkpointOfflineInteraction(0L)
             return
         }
         if (pState.playWhenReady && pState.transport != TransportState.IDLE) {
@@ -4176,6 +4235,7 @@ class MobileAppStateHolder(
                 detailGen.incrementAndGet()
                 seasonGen.incrementAndGet()
                 searchGen.incrementAndGet()
+                personGen.incrementAndGet()
                 _uiState.update {
                     it.copy(
                         route = MobileRoute.Tab(MobileTopTab.HOME),
@@ -4243,6 +4303,9 @@ class MobileAppStateHolder(
         sessionCellularBypassServerIds.remove(serverId)
         serverSwitchGen.incrementAndGet()
         endpointGen.incrementAndGet()
+        searchGen.incrementAndGet()
+        searchDebounceJob?.cancel()
+        searchDebounceJob = null
         scope.launch {
             runCatchingCancellable {
                 repository.removeServer(serverId)
@@ -4261,12 +4324,18 @@ class MobileAppStateHolder(
                     }
                     prefsStore.clearParentLibrariesSnapshot()
                 }
+                if (prefsStore.getPreKidsPersonalServerId() == serverId) {
+                    prefsStore.setPreKidsPersonalServerId(null)
+                }
                 val nextActive = remaining.firstOrNull { it.isActive } ?: remaining.firstOrNull()
                 val caps = nextActive?.let { repository.getBackendCapabilities(it.serverKind) }
                     ?: BackendCapabilities()
                 homeGen.incrementAndGet()
                 libraryGen.incrementAndGet()
                 detailGen.incrementAndGet()
+                seasonGen.incrementAndGet()
+                searchGen.incrementAndGet()
+                personGen.incrementAndGet()
                 val shouldResetRoute = remaining.isEmpty() || wasActiveServer
                 _uiState.update {
                     it.copy(
@@ -4289,11 +4358,16 @@ class MobileAppStateHolder(
                         libraryAvailableGenres = emptyList(),
                         libraryError = null,
                         searchQuery = "",
+                        searchLoading = false,
                         searchResults = emptyList(),
+                        searchError = null,
                         detail = null,
                         detailSeasons = emptyList(),
                         selectedSeasonId = null,
                         detailEpisodes = emptyList(),
+                        personName = "",
+                        personLoading = false,
+                        personItems = emptyList(),
                         serverEndpoints = emptyList(),
                         routeProbeResults = emptyList(),
                         activeSheet = if (remaining.isEmpty()) MobileSheet.ADD_SERVER else it.activeSheet,
@@ -4331,6 +4405,11 @@ class MobileAppStateHolder(
         val cachedPersonalLibs = _uiState.value.parentLibrariesForKids.ifEmpty {
             if (!_uiState.value.kidsModeActive) _uiState.value.homeData?.libraries.orEmpty() else emptyList()
         }
+        val personalActiveServerBeforeKids = if (enableKids && !_uiState.value.kidsModeActive) {
+            _uiState.value.activeServer?.id
+        } else {
+            null
+        }
         scope.launch {
             runCatchingCancellable {
                 val all = repository.listProfiles().map(::normalizeDisplayProfile)
@@ -4345,6 +4424,13 @@ class MobileAppStateHolder(
                     val allowedLibs = prefsStore.settings.value.kidsAllowedLibraryIds
                     val authSrvId = prefsStore.settings.value.kidsAuthorizedServerId
                     if (kidsOutcome.servers.isEmpty() && allowedLibs.isNotEmpty() && !authSrvId.isNullOrBlank()) {
+                        // Remember parent's previously active personal server so exiting Kids Mode
+                        // restores their exact workspace when multi-server personal profiles exist.
+                        if (!personalActiveServerBeforeKids.isNullOrBlank() && personalActiveServerBeforeKids != authSrvId) {
+                            prefsStore.setPreKidsPersonalServerId(personalActiveServerBeforeKids)
+                        } else {
+                            prefsStore.setPreKidsPersonalServerId(null)
+                        }
                         // Atomically arm read-only borrow lock, switch to personal profile, and
                         // activate ONLY `authSrvId` inside Rust Core (zero race window, zero self-lock).
                         val borrowedServers = runCatchingCancellable {
@@ -4369,15 +4455,34 @@ class MobileAppStateHolder(
                             prefsStore.updateSettings {
                                 it.copy(kidsAllowedLibraryIds = emptySet(), kidsAuthorizedServerId = null)
                             }
+                            prefsStore.setPreKidsPersonalServerId(null)
                             prefsStore.clearParentLibrariesSnapshot()
                             Triple(kidsOutcome, false, kidsProfile.id)
                         }
                     } else {
+                        prefsStore.setPreKidsPersonalServerId(null)
                         Triple(kidsOutcome, false, kidsProfile.id)
                     }
                 } else {
                     repository.exitKidsReadonlyBorrow(personalProfile.id)
-                    val personalOutcome = profileCoordinator.switchAndLoadProfile(personalProfile.id)
+                    val baseOutcome = profileCoordinator.switchAndLoadProfile(personalProfile.id)
+                    val prevPersonalSrvId = prefsStore.getPreKidsPersonalServerId()
+                    prefsStore.setPreKidsPersonalServerId(null)
+                    val personalOutcome = if (!prevPersonalSrvId.isNullOrBlank() &&
+                        baseOutcome.servers.any { it.id == prevPersonalSrvId && !it.isActive }
+                    ) {
+                        val restoredServers = runCatchingCancellable {
+                            repository.switchActiveServer(prevPersonalSrvId)
+                            repository.listServers()
+                        }.getOrNull()
+                        if (!restoredServers.isNullOrEmpty()) {
+                            baseOutcome.copy(servers = restoredServers)
+                        } else {
+                            baseOutcome
+                        }
+                    } else {
+                        baseOutcome
+                    }
                     Triple(personalOutcome, false, personalProfile.id)
                 }
             }.onSuccess { (outcome, borrowing, displayProfileId) ->

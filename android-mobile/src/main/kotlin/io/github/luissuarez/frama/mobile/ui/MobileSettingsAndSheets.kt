@@ -291,7 +291,7 @@ private fun SettingsActionRow(
                 .fillMaxWidth()
                 .then(if (testTagName != null) Modifier.testTag(testTagName) else Modifier)
                 .defaultMinSize(minHeight = 60.dp)
-                .clickable(enabled = enabled, onClick = onClick)
+                .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
                 .padding(horizontal = 16.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -453,7 +453,7 @@ private fun SettingsRoutesCard(
                     Box(
                         modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                            .clickable { showAddRoute = !showAddRoute }
+                            .clickable(role = Role.Button) { showAddRoute = !showAddRoute }
                             .padding(horizontal = 8.dp),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -468,7 +468,7 @@ private fun SettingsRoutesCard(
                     Box(
                         modifier = Modifier
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                            .clickable(enabled = !uiState.routeProbing) { stateHolder.probeActiveServerEndpoints() }
+                            .clickable(enabled = !uiState.routeProbing, role = Role.Button) { stateHolder.probeActiveServerEndpoints() }
                             .padding(horizontal = 8.dp),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -1033,7 +1033,7 @@ fun MobileSheetHost(
                     modifier = Modifier
                         .size(48.dp)
                         .clip(CircleShape)
-                        .clickable(onClick = stateHolder::closeSheet)
+                        .clickable(role = Role.Button, onClick = stateHolder::closeSheet)
                         .semantics { contentDescription = "关闭弹窗" },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -1250,7 +1250,7 @@ private fun ServerSwitcherSheetContent(
                             .clip(RoundedCornerShape(12.dp))
                             .background(Color(0x1EFF6B6B))
                             .border(1.dp, Color(0x55FF6B6B), RoundedCornerShape(12.dp))
-                            .clickable { pendingDeleteServerId = if (confirmingDelete) null else srv.id }
+                            .clickable(role = Role.Button) { pendingDeleteServerId = if (confirmingDelete) null else srv.id }
                             .semantics { contentDescription = "删除服务器 ${srv.name}" },
                         contentAlignment = Alignment.Center,
                     ) {
@@ -1415,7 +1415,7 @@ private fun AddServerSheetContent(
                 Box(
                     modifier = Modifier
                         .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                        .clickable { lanDiscovery.startScan() },
+                        .clickable(role = Role.Button) { lanDiscovery.startScan() },
                     contentAlignment = Alignment.CenterStart,
                 ) {
                     Text("重扫", fontSize = 12.sp, color = MobileTokens.AccentGold)
@@ -1425,7 +1425,7 @@ private fun AddServerSheetContent(
         Row(
             modifier = Modifier
                 .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
-                .clickable {
+                .clickable(role = Role.Button) {
                     val clip = MobileNetworkHelper.readClipboardText(context)
                     if (clip?.trim()?.startsWith("FRAMA-CFG-V1:", ignoreCase = true) == true) {
                         stateHolder.openConfigTransferWithPayload(clip)
@@ -1473,7 +1473,7 @@ private fun AddServerSheetContent(
                 .clip(RoundedCornerShape(12.dp))
                 .background(MobileTokens.SurfaceElevated)
                 .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(12.dp))
-                .clickable { stateHolder.openSheet(MobileSheet.CONFIG_TRANSFER) }
+                .clickable(role = Role.Button) { stateHolder.openSheet(MobileSheet.CONFIG_TRANSFER) }
                 .testTag("btn_add_server_import_config")
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1738,7 +1738,7 @@ private fun AddServerSheetContent(
                     Box(
                         modifier = Modifier
                             .size(48.dp)
-                            .clickable { showPassword = !showPassword }
+                            .clickable(role = Role.Button) { showPassword = !showPassword }
                             .semantics { contentDescription = if (showPassword) "隐藏令牌" else "显示令牌" },
                         contentAlignment = Alignment.Center,
                     ) {
@@ -1844,7 +1844,7 @@ private fun AddServerSheetContent(
                 Box(
                     modifier = Modifier
                         .size(48.dp)
-                        .clickable { showPassword = !showPassword }
+                        .clickable(role = Role.Button) { showPassword = !showPassword }
                         .semantics { contentDescription = if (showPassword) "隐藏密码" else "显示密码" },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -2236,7 +2236,7 @@ private fun PushToTvSheetLayout(
                             Box(
                                 modifier = Modifier
                                     .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                                    .clickable { showAdvancedFields = !showAdvancedFields },
+                                    .clickable(role = Role.Button) { showAdvancedFields = !showAdvancedFields },
                                 contentAlignment = Alignment.CenterEnd,
                             ) {
                                 Text(
@@ -2339,7 +2339,7 @@ private fun PushToTvSheetLayout(
                             Box(
                                 modifier = Modifier
                                     .size(48.dp)
-                                    .clickable { showPushPassword = !showPushPassword }
+                                    .clickable(role = Role.Button) { showPushPassword = !showPushPassword }
                                     .semantics { contentDescription = if (showPushPassword) "隐藏密码" else "显示密码" },
                                 contentAlignment = Alignment.Center,
                             ) {

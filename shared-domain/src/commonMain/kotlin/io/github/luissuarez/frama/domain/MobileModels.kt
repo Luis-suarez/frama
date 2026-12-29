@@ -359,9 +359,12 @@ private fun parseStrictIpv6Bytes(raw: String): ByteArray? {
     return out
 }
 
-private val CLIPBOARD_URL_REGEX = Regex("https?://[^\\s\"'<>\\u4e00-\\u9fff]+", RegexOption.IGNORE_CASE)
+private val CLIPBOARD_URL_REGEX = Regex(
+    "https?://[^\\s\"'<>\\u4e00-\\u9fff\\u3000-\\u303f\\uff00-\\uffef]+",
+    RegexOption.IGNORE_CASE,
+)
 private val CLIPBOARD_BARE_HOST_PORT_REGEX = Regex(
-    "(?:^|[\\s,;，；(（])((?:\\[[0-9a-fA-F:]+\\]|(?:\\d{1,3}\\.){3}\\d{1,3}|[a-zA-Z0-9-]+(?:\\.[a-zA-Z0-9-]+)+):\\d{2,5}(?:/[^\\s\"'<>\\u4e00-\\u9fff]*)?)",
+    "(?:^|[\\s,;，；(（:=：\\[【])((?:\\[[0-9a-fA-F:]+\\](?::\\d{2,5})?|(?:(?:\\d{1,3}\\.){3}\\d{1,3}|[a-zA-Z0-9-]+(?:\\.[a-zA-Z0-9-]+)+):\\d{2,5})(?:/[^\\s\"'<>\\u4e00-\\u9fff\\u3000-\\u303f\\uff00-\\uffef]*)?)",
 )
 private val CLIPBOARD_USER_REGEX = Regex(
     "(?:账号|账户|用户名|user(?:name)?)\\s*[:=：]\\s*([^\\s,，;；\\n]{1,48})",
@@ -377,7 +380,7 @@ private fun trimClipboardUrlTrailingPunctuation(raw: String): String {
     while (s.isNotEmpty()) {
         val last = s.last()
         val shouldTrim = when (last) {
-            ',', ';', '.', '，', '。' -> true
+            ',', ';', '.', '，', '。', '；', '、', '）', '】', '》', '”', '’', '"', '\'' -> true
             ')' -> s.count { it == ')' } > s.count { it == '(' }
             ']' -> s.count { it == ']' } > s.count { it == '[' }
             else -> false
@@ -392,9 +395,10 @@ private fun trimClipboardUrlTrailingPunctuation(raw: String): String {
  * Smart clipboard parser for native Add-Server sheet: extracts media server URL, guesses protocol
  * (Emby / Jellyfin / Plex / fnOS), and extracts optional username/password. Supports explicit
  * `http(s)://` URLs (including portless IPv6 literals like `https://[2001:db8::10]`) as well as
- * bare `host:port` / `IPv4:port` / `[IPv6]:port` addresses. When the clipboard URL embeds
- * credentials (`http://user:pass@host:port`), userinfo is cleanly stripped from `serverUrl`
- * and moved into `username` / `password` so credentials never leak into URL fields or logs.
+ * bare `host:port` / `IPv4:port` / `[IPv6]:port` / portless `[IPv6]` addresses even when prefixed
+ * directly by Chinese labels (`地址：192.168.1.10:8096`) or wrapped in CJK punctuation. When the
+ * clipboard URL embeds credentials (`http://user:pass@host:port`), userinfo is cleanly stripped
+ * from `serverUrl` and moved into `username` / `password` so credentials never leak into URL fields or logs.
  */
 fun parseClipboardServerText(raw: String?): ParsedClipboardServer? {
     val text = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
@@ -403,7 +407,11 @@ fun parseClipboardServerText(raw: String?): ParsedClipboardServer? {
             ?.let(::trimClipboardUrlTrailingPunctuation)
             ?.let { bare ->
                 val authority = bare.substringBefore('/')
-                val port = authority.substringAfterLast(':').toIntOrNull()
+                val port = if (authority.startsWith("[")) {
+                    authority.substringAfter(']', "").removePrefix(":").toIntOrNull()
+                } else {
+                    authority.substringAfterLast(':').toIntOrNull()
+                }
                 val inferredScheme = if (port == 443 || port == 8920 || port == 5667) "https" else "http"
                 "$inferredScheme://$bare"
             }

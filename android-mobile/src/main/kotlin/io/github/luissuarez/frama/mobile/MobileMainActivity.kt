@@ -135,14 +135,16 @@ class MobileMainActivity : ComponentActivity() {
             val engine = playerEngine ?: return
             when (intent?.action) {
                 ACTION_PIP_TOGGLE_PLAY -> {
-                    if (engine.state.value.playWhenReady) {
+                    val holder = stateHolder
+                    if (holder != null) {
+                        holder.toggleOrResumeActivePlayback()
+                    } else if (engine.state.value.playWhenReady) {
                         engine.pause()
                         sessionController?.reportPaused(true)
                     } else {
                         engine.play()
                         sessionController?.reportPaused(false)
                     }
-                    stateHolder?.checkpointOfflineInteraction()
                     updatePipParams()
                 }
                 ACTION_PIP_REWIND_10 -> {

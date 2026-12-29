@@ -300,7 +300,7 @@ fun MobileContinueWatchingCard(
         modifier = modifier
             .width(232.dp)
             .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick),
+            .clickable(role = Role.Button, onClick = onClick),
     ) {
         Box(
             modifier = Modifier
@@ -324,7 +324,7 @@ fun MobileContinueWatchingCard(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .size(48.dp)
-                    .clickable(onClick = onQuickPlay)
+                    .clickable(role = Role.Button, onClick = onQuickPlay)
                     .semantics { contentDescription = "继续播放 ${item.title}" },
                 contentAlignment = Alignment.Center,
             ) {

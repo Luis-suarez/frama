@@ -163,7 +163,7 @@ fun MobileHomeScreen(
                                 minHeight = MobileTokens.MinTouchTarget,
                             )
                             .clip(RoundedCornerShape(999.dp))
-                            .clickable(onClick = onExitKidsMode)
+                            .clickable(role = Role.Button, onClick = onExitKidsMode)
                             .padding(horizontal = 12.dp),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -266,7 +266,7 @@ fun MobileHomeScreen(
                             modifier = Modifier
                                 .defaultMinSize(minWidth = 48.dp, minHeight = MobileTokens.MinTouchTarget)
                                 .clip(RoundedCornerShape(999.dp))
-                                .clickable(onClick = onExitKidsMode)
+                                .clickable(role = Role.Button, onClick = onExitKidsMode)
                                 .padding(horizontal = 10.dp),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -430,7 +430,7 @@ fun MobileHomeScreen(
                                         .clip(RoundedCornerShape(14.dp))
                                         .background(MobileTokens.Surface)
                                         .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(14.dp))
-                                        .clickable { onOpenLibrary(lib.id) }
+                                        .clickable(role = Role.Button) { onOpenLibrary(lib.id) }
                                         .padding(horizontal = 16.dp, vertical = 12.dp),
                                     contentAlignment = Alignment.Center,
                                 ) {
@@ -810,7 +810,7 @@ private fun HomeHeroStage(
                                         minWidth = MobileTokens.MinTouchTarget,
                                         minHeight = MobileTokens.MinTouchTarget,
                                     )
-                                    .clickable {
+                                    .clickable(role = Role.Button) {
                                         pagerScope.launch { pagerState.animateScrollToPage(idx) }
                                     }
                                     .semantics { contentDescription = "切换到第 ${idx + 1} 张推荐海报" },
@@ -862,7 +862,7 @@ private fun SectionHeaderRow(
                         minWidth = MobileTokens.MinTouchTarget,
                         minHeight = MobileTokens.MinTouchTarget,
                     )
-                    .clickable(onClick = onActionClick)
+                    .clickable(role = Role.Button, onClick = onActionClick)
                     .padding(horizontal = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -1467,7 +1467,7 @@ fun MobileSearchScreen(
                     modifier = Modifier
                         .size(48.dp)
                         .clip(CircleShape)
-                        .clickable { onQueryChange("") }
+                        .clickable(role = Role.Button) { onQueryChange("") }
                         .semantics { contentDescription = "清空搜索词" },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -1502,7 +1502,7 @@ fun MobileSearchScreen(
                         Box(
                             modifier = Modifier
                                 .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                                .clickable(onClick = onClearRecent),
+                                .clickable(role = Role.Button, onClick = onClearRecent),
                             contentAlignment = Alignment.CenterEnd,
                         ) {
                             Text("清空", fontSize = 12.5.sp, color = MobileTokens.TextMuted)

@@ -300,6 +300,26 @@ class MobileOfflineDownloadManager(
         notifyActiveDownloads()
     }
 
+    internal enum class ExistingOfflineDisposition {
+        ALREADY_COMPLETED,
+        ALREADY_ACTIVE,
+        REPLACE_SOURCE_AND_DOWNLOAD,
+        START_OR_RESUME,
+    }
+
+    enum class OfflineEnqueueStatus {
+        ENQUEUED,
+        REPLACED_SOURCE_ENQUEUED,
+        ALREADY_COMPLETED,
+        ALREADY_ACTIVE,
+        BLOCKED,
+    }
+
+    data class OfflineEnqueueResult(
+        val status: OfflineEnqueueStatus,
+        val message: String? = null,
+    )
+
     fun startOrResumeDownload(
         profileId: String,
         serverId: String,
@@ -316,43 +336,130 @@ class MobileOfflineDownloadManager(
         preferredSourceName: String? = null,
         preferredSourceBadge: String? = null,
     ): String? {
+        val result = enqueueOrResumeDownload(
+            profileId = profileId,
+            serverId = serverId,
+            itemId = itemId,
+            episodeId = episodeId,
+            mediaSourceId = mediaSourceId,
+            title = title,
+            subtitle = subtitle,
+            posterUrl = posterUrl,
+            durationMs = durationMs,
+            seasonNumber = seasonNumber,
+            episodeNumber = episodeNumber,
+            initialResumePositionMs = initialResumePositionMs,
+            preferredSourceName = preferredSourceName,
+            preferredSourceBadge = preferredSourceBadge,
+        )
+        return if (result.status == OfflineEnqueueStatus.BLOCKED) result.message else null
+    }
+
+    fun enqueueOrResumeDownload(
+        profileId: String,
+        serverId: String,
+        itemId: String,
+        episodeId: String?,
+        mediaSourceId: String?,
+        title: String,
+        subtitle: String?,
+        posterUrl: String?,
+        durationMs: Long?,
+        seasonNumber: Int? = null,
+        episodeNumber: Int? = null,
+        initialResumePositionMs: Long = 0L,
+        preferredSourceName: String? = null,
+        preferredSourceBadge: String? = null,
+    ): OfflineEnqueueResult {
         val wifiOnly = prefsStore.settings.value.wifiOnlyDownload
         if (wifiOnly && MobileNetworkHelper.isOnMeteredCellular(appContext)) {
-            return "当前为移动蜂窝网络，已开启「仅 Wi-Fi 缓存」保护"
+            return OfflineEnqueueResult(
+                OfflineEnqueueStatus.BLOCKED,
+                "当前为移动蜂窝网络，已开启「仅 Wi-Fi 缓存」保护",
+            )
         }
         if (baseDir.usableSpace < MIN_FREE_STORAGE_BYTES) {
-            return "本机可用存储空间不足（需至少预留 200 MB），请先清理缓存"
+            return OfflineEnqueueResult(
+                OfflineEnqueueStatus.BLOCKED,
+                "本机可用存储空间不足（需至少预留 200 MB），请先清理缓存",
+            )
         }
 
         val key = offlineIsolationKey(profileId, serverId, itemId, episodeId)
         val existing = _records.value[key]
         val existingFile = existing?.localFilePath?.let(::File)
-        if (existing?.status == OfflineDownloadStatus.COMPLETED &&
+        val existingCompletedReadable = existing?.status == OfflineDownloadStatus.COMPLETED &&
             existingFile != null &&
             isWithinBaseDirForRead(existingFile)
-        ) {
-            if (initialResumePositionMs > existing.lastPositionMs) {
-                updatePlaybackProgress(key, initialResumePositionMs)
+        val requestedSourceId = mediaSourceId?.trim()?.takeIf { it.isNotEmpty() }
+        val priorSourceId = existing?.mediaSourceId?.trim()?.takeIf { it.isNotEmpty() }
+        val disposition = resolveExistingOfflineDownloadDisposition(
+            existingStatus = existing?.status,
+            existingCompletedReadable = existingCompletedReadable,
+            existingActiveJob = activeJobs[key]?.isActive == true,
+            existingSourceId = priorSourceId,
+            requestedSourceId = requestedSourceId,
+        )
+        when (disposition) {
+            ExistingOfflineDisposition.ALREADY_COMPLETED -> {
+                if (existing != null && initialResumePositionMs > existing.lastPositionMs) {
+                    updatePlaybackProgress(key, initialResumePositionMs)
+                }
+                return OfflineEnqueueResult(
+                    OfflineEnqueueStatus.ALREADY_COMPLETED,
+                    "当前版本已完成离线缓存",
+                )
             }
-            return null
-        }
-        if (activeJobs[key]?.isActive == true) {
-            return null
+            ExistingOfflineDisposition.ALREADY_ACTIVE -> {
+                return OfflineEnqueueResult(
+                    OfflineEnqueueStatus.ALREADY_ACTIVE,
+                    "该条目已在离线缓存队列中",
+                )
+            }
+            ExistingOfflineDisposition.REPLACE_SOURCE_AND_DOWNLOAD,
+            ExistingOfflineDisposition.START_OR_RESUME -> Unit
         }
 
+        val switchingSource = disposition == ExistingOfflineDisposition.REPLACE_SOURCE_AND_DOWNLOAD
         val fileSlug = sha256Hex(key).take(24)
         val finalFile = File(baseDir, "$fileSlug.media")
         val partFile = File(baseDir, "$fileSlug.media.part")
-        val existingPartBytes = partFile.takeIf { it.isFile }?.length() ?: 0L
+
+        if (switchingSource) {
+            // Cancel any in-flight job on the previous mediaSourceId and discard old files so we
+            // NEVER stitch bytes from two distinct encodes via HTTP Range resume.
+            activeAttemptIds.remove(key)
+            activeCalls.remove(key)?.cancel()
+            activeJobs.remove(key)?.let { oldJob ->
+                drainingJobs[key] = oldJob
+                oldJob.cancel()
+            }
+            if (isWithinBaseDirForDelete(finalFile)) runCatching { finalFile.delete() }
+            if (isWithinBaseDirForDelete(partFile)) runCatching { partFile.delete() }
+            if (existing != null) {
+                val oldSubPaths = (existing.localSubtitlePaths + existing.localSubtitleEntries.map { it.localFilePath }).distinct()
+                oldSubPaths.forEach { path ->
+                    val subFile = File(path)
+                    if (isWithinBaseDirForDelete(subFile)) runCatching { subFile.delete() }
+                }
+            }
+            prefsStore.clearOfflineTrackSelection(key)
+        }
+
+        val existingPartBytes = if (switchingSource) 0L else (partFile.takeIf { it.isFile }?.length() ?: 0L)
         val safeInitialResume = initialResumePositionMs.coerceAtLeast(0L)
 
         val initialRecord = existing?.copy(
+            mediaSourceId = if (switchingSource) requestedSourceId.orEmpty() else (requestedSourceId ?: existing.mediaSourceId),
             status = OfflineDownloadStatus.QUEUED,
             downloadedBytes = existingPartBytes,
+            totalBytes = if (switchingSource) null else existing.totalBytes,
             lastPositionMs = maxOf(existing.lastPositionMs, safeInitialResume),
             seasonNumber = seasonNumber ?: existing.seasonNumber,
             episodeNumber = episodeNumber ?: existing.episodeNumber,
-            videoBadge = preferredSourceBadge?.takeIf { it.isNotBlank() } ?: existing.videoBadge,
+            videoBadge = preferredSourceBadge?.takeIf { it.isNotBlank() } ?: if (switchingSource) null else existing.videoBadge,
+            localSubtitlePaths = if (switchingSource) emptyList() else existing.localSubtitlePaths,
+            localSubtitleEntries = if (switchingSource) emptyList() else existing.localSubtitleEntries,
             pausedByWifiPolicy = false,
             errorMessage = null,
         ) ?: OfflineDownloadRecord(
@@ -361,7 +468,7 @@ class MobileOfflineDownloadManager(
             serverId = serverId,
             itemId = itemId,
             episodeId = episodeId,
-            mediaSourceId = mediaSourceId.orEmpty(),
+            mediaSourceId = requestedSourceId.orEmpty(),
             title = title,
             subtitle = subtitle,
             posterUrl = posterUrl,
@@ -394,6 +501,19 @@ class MobileOfflineDownloadManager(
                     runCatching { priorDrainingJob.cancelAndJoin() }
                 }
                 keyMutex.withLock {
+                if (switchingSource) {
+                    // Re-sweep inside keyMutex AFTER predecessor drained so late IO flushes from
+                    // the previous source can NEVER survive into the new source's Range request.
+                    if (isWithinBaseDirForDelete(finalFile)) runCatching { finalFile.delete() }
+                    if (isWithinBaseDirForDelete(partFile)) runCatching { partFile.delete() }
+                    updateIfPresent(key) { cur ->
+                        if (cur.downloadedBytes != 0L || cur.totalBytes != null) {
+                            cur.copy(downloadedBytes = 0L, totalBytes = null)
+                        } else {
+                            cur
+                        }
+                    }
+                }
                 downloadSemaphore.withPermit {
                 coroutineContext.ensureActive()
                 val preStatus = _records.value[key]?.status
@@ -419,7 +539,7 @@ class MobileOfflineDownloadManager(
                 // Resolve explicit sibling version matching BEFORE resolveOfflineDownload so
                 // "Cache Season" / multi-version episodes immediately inherit the user's chosen
                 // lightweight edition with zero SQLite write/read race AND full Kids Readonly Borrow support.
-                val effectiveMediaSourceId = mediaSourceId?.takeIf { it.isNotBlank() }
+                val effectiveMediaSourceId = requestedSourceId
                     ?: if (!preferredSourceName.isNullOrBlank() || !preferredSourceBadge.isNullOrBlank()) {
                         val candidateSources = runCatching {
                             repository.getItemDetail(targetItemId).mediaSources
@@ -438,6 +558,23 @@ class MobileOfflineDownloadManager(
                     expectedServerId = serverId,
                 )
                 relayClientSessionId = plan.clientSessionId.takeIf { it.isNotBlank() }
+                // Second line of defense: if resolved plan points to a different mediaSourceId
+                // than the paused `.part` on disk (e.g. sibling preferredName matched another encode),
+                // wipe `.part` before issuing any Range request so bytes NEVER get spliced across encodes.
+                if (priorSourceId != null &&
+                    plan.mediaSourceId.isNotBlank() &&
+                    plan.mediaSourceId != priorSourceId
+                ) {
+                    if (isWithinBaseDirForDelete(finalFile)) runCatching { finalFile.delete() }
+                    if (isWithinBaseDirForDelete(partFile)) runCatching { partFile.delete() }
+                    updateIfPresent(key) { cur ->
+                        cur.copy(
+                            mediaSourceId = plan.mediaSourceId,
+                            downloadedBytes = 0L,
+                            totalBytes = null,
+                        )
+                    }
+                }
                 // Abort immediately without re-inserting if user cancelled/deleted while resolve blocked.
                 coroutineContext.ensureActive()
                 if (_records.value[key]?.status != OfflineDownloadStatus.DOWNLOADING) {
@@ -728,7 +865,9 @@ class MobileOfflineDownloadManager(
         selfJob = job
         activeJobs[key] = job
         job.start()
-        return null
+        return OfflineEnqueueResult(
+            if (switchingSource) OfflineEnqueueStatus.REPLACED_SOURCE_ENQUEUED else OfflineEnqueueStatus.ENQUEUED,
+        )
     }
 
     fun pauseDownload(key: String) {
@@ -1260,6 +1399,34 @@ class MobileOfflineDownloadManager(
                 0L -> false
                 else -> error("服务器返回的断点偏移（${contentRangeStart ?: "缺失"}）与本地进度不一致，已保留断点")
             }
+        }
+
+        internal fun isSwitchingOfflineMediaSource(
+            existingSourceId: String?,
+            requestedSourceId: String?,
+        ): Boolean {
+            val prev = existingSourceId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+            val next = requestedSourceId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+            return prev != next
+        }
+
+        internal fun resolveExistingOfflineDownloadDisposition(
+            existingStatus: OfflineDownloadStatus?,
+            existingCompletedReadable: Boolean,
+            existingActiveJob: Boolean,
+            existingSourceId: String?,
+            requestedSourceId: String?,
+        ): ExistingOfflineDisposition {
+            if (existingStatus != null && isSwitchingOfflineMediaSource(existingSourceId, requestedSourceId)) {
+                return ExistingOfflineDisposition.REPLACE_SOURCE_AND_DOWNLOAD
+            }
+            if (existingStatus == OfflineDownloadStatus.COMPLETED && existingCompletedReadable) {
+                return ExistingOfflineDisposition.ALREADY_COMPLETED
+            }
+            if (existingActiveJob) {
+                return ExistingOfflineDisposition.ALREADY_ACTIVE
+            }
+            return ExistingOfflineDisposition.START_OR_RESUME
         }
 
         internal fun shouldRecordOfflineDownloadFailure(

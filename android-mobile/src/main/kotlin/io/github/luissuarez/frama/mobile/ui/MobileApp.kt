@@ -295,7 +295,7 @@ fun FramaMobileApp(
                                 .defaultMinSize(minWidth = 48.dp, minHeight = MobileTokens.MinTouchTarget)
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(Color(0x26F5C542))
-                                .clickable { stateHolder.invokeToastAction() }
+                                .clickable(role = Role.Button) { stateHolder.invokeToastAction() }
                                 .testTag("btn_toast_action")
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                             contentAlignment = Alignment.Center,
@@ -678,7 +678,7 @@ private fun TabletNavigationRail(
                 modifier = Modifier
                     .size(48.dp)
                     .clip(RoundedCornerShape(14.dp))
-                    .clickable(onClick = onOpenServerSwitcher)
+                    .clickable(role = Role.Button, onClick = onOpenServerSwitcher)
                     .semantics { contentDescription = "切换媒体服务器" },
                 contentAlignment = Alignment.Center,
             ) {

@@ -218,7 +218,11 @@ fun MobileDetailScreen(
         )
     }
     val handlePrimaryDownload: () -> Unit = {
-        if (effectiveOfflineRecForAction?.status == OfflineDownloadStatus.COMPLETED) {
+        val status = effectiveOfflineRecForAction?.status
+        if (status == OfflineDownloadStatus.COMPLETED ||
+            status == OfflineDownloadStatus.DOWNLOADING ||
+            status == OfflineDownloadStatus.QUEUED
+        ) {
             onOpenOfflineManager()
         } else {
             onDownloadItem(
@@ -243,9 +247,13 @@ fun MobileDetailScreen(
         val epKey = offlineIsolationKey(profileId, serverId, seriesId.orEmpty(), ep.id)
         val epSourceId = if (userExplicitlySelectedSource && ep.id == primaryEpisode?.id) selectedSourceId else null
         val epRec = offlineRecords[epKey]
-        val epCachedSameSource = epRec?.status == OfflineDownloadStatus.COMPLETED &&
-            (epSourceId == null || epRec.mediaSourceId == epSourceId)
-        if (epCachedSameSource) {
+        val epSameSource = epSourceId == null || epRec?.mediaSourceId == epSourceId
+        val epManageable = epSameSource && (
+            epRec?.status == OfflineDownloadStatus.COMPLETED ||
+                epRec?.status == OfflineDownloadStatus.DOWNLOADING ||
+                epRec?.status == OfflineDownloadStatus.QUEUED
+            )
+        if (epManageable) {
             onOpenOfflineManager()
         } else {
             onDownloadItem(
@@ -803,24 +811,61 @@ private fun DetailCoreActions(
                         .testTag("btn_detail_played"),
                 )
             }
-            val dlDone = offlineRecord?.status == OfflineDownloadStatus.COMPLETED
-            val dlBusy = offlineRecord?.status == OfflineDownloadStatus.DOWNLOADING
-            val dlText = when {
-                dlDone -> "已缓存"
-                dlBusy -> "${(offlineRecord!!.progressFraction * 100).toInt()}%"
-                else -> if (isSeriesContext) "缓存本集" else "离线缓存"
+            val dlStatus = offlineRecord?.status
+            val dlText = when (dlStatus) {
+                OfflineDownloadStatus.COMPLETED -> "已缓存"
+                OfflineDownloadStatus.DOWNLOADING -> "${(offlineRecord.progressFraction * 100).toInt()}%"
+                OfflineDownloadStatus.QUEUED -> "排队中"
+                OfflineDownloadStatus.PAUSED -> "已暂停"
+                OfflineDownloadStatus.FAILED -> "重试缓存"
+                null -> if (isSeriesContext) "缓存本集" else "离线缓存"
             }
-            val dlA11y = when {
-                dlDone -> if (isSeriesContext) "本集已完成离线缓存" else "影片已完成离线缓存"
-                dlBusy -> "正在离线缓存 ${(offlineRecord!!.progressFraction * 100).toInt()}%"
-                else -> if (isSeriesContext) "离线缓存本集" else "离线缓存影片"
+            val dlA11y = when (dlStatus) {
+                OfflineDownloadStatus.COMPLETED -> if (isSeriesContext) "本集已完成离线缓存，点击管理" else "影片已完成离线缓存，点击管理"
+                OfflineDownloadStatus.DOWNLOADING -> "正在离线缓存 ${(offlineRecord.progressFraction * 100).toInt()}%，点击管理"
+                OfflineDownloadStatus.QUEUED -> "正在排队等待离线缓存，点击管理"
+                OfflineDownloadStatus.PAUSED -> "离线缓存已暂停，点击继续下载"
+                OfflineDownloadStatus.FAILED -> "离线缓存失败，点击重试下载"
+                null -> if (isSeriesContext) "离线缓存本集" else "离线缓存影片"
+            }
+            val dlIcon = when (dlStatus) {
+                OfflineDownloadStatus.COMPLETED -> MobileIcon.CHECK
+                OfflineDownloadStatus.PAUSED -> MobileIcon.PAUSE
+                else -> MobileIcon.DOWNLOAD
+            }
+            val dlActiveColor = when (dlStatus) {
+                OfflineDownloadStatus.COMPLETED -> MobileTokens.Success
+                OfflineDownloadStatus.DOWNLOADING,
+                OfflineDownloadStatus.QUEUED,
+                OfflineDownloadStatus.PAUSED,
+                -> MobileTokens.AccentGold
+                OfflineDownloadStatus.FAILED -> MobileTokens.Error
+                null -> null
+            }
+            val dlActiveBg = when (dlStatus) {
+                OfflineDownloadStatus.COMPLETED -> Color(0x244ADE80)
+                OfflineDownloadStatus.DOWNLOADING,
+                OfflineDownloadStatus.QUEUED,
+                OfflineDownloadStatus.PAUSED,
+                -> Color(0x1FF5C542)
+                OfflineDownloadStatus.FAILED -> Color(0x1FFF6B6B)
+                null -> null
+            }
+            val dlActiveBorder = when (dlStatus) {
+                OfflineDownloadStatus.COMPLETED -> Color(0x6B4ADE80)
+                OfflineDownloadStatus.DOWNLOADING,
+                OfflineDownloadStatus.QUEUED,
+                OfflineDownloadStatus.PAUSED,
+                -> Color(0x55F5C542)
+                OfflineDownloadStatus.FAILED -> Color(0x66FF6B6B)
+                null -> null
             }
             MobileTonalButton(
                 text = dlText,
-                icon = if (dlDone) MobileIcon.CHECK else MobileIcon.DOWNLOAD,
-                activeColor = if (dlDone) MobileTokens.Success else null,
-                activeBg = if (dlDone) Color(0x244ADE80) else null,
-                activeBorder = if (dlDone) Color(0x6B4ADE80) else null,
+                icon = dlIcon,
+                activeColor = dlActiveColor,
+                activeBg = dlActiveBg,
+                activeBorder = dlActiveBorder,
                 onClick = onDownload,
                 horizontalPadding = 8.dp,
                 iconSpacing = 4.dp,
@@ -855,7 +900,7 @@ private fun SourceSummaryCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .defaultMinSize(minHeight = 56.dp)
-                .clickable(enabled = totalSources > 1, onClick = onToggleExpand)
+                .clickable(enabled = totalSources > 1, role = Role.Button, onClick = onToggleExpand)
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1145,7 +1190,7 @@ private fun EpisodeRowCard(
                 if (isPrimaryNext) Color(0x66F5C542) else MobileTokens.HairlineSubtle,
                 RoundedCornerShape(14.dp),
             )
-            .clickable(onClick = onPlay)
+            .clickable(role = Role.Button, onClick = onPlay)
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1234,24 +1279,26 @@ private fun EpisodeRowCard(
             }
         }
 
-        val epDone = offlineRecord?.status == OfflineDownloadStatus.COMPLETED
-        val epBusy = offlineRecord?.status == OfflineDownloadStatus.DOWNLOADING
+        val epStatus = offlineRecord?.status
         Box(
             modifier = Modifier
                 .size(48.dp)
                 .clip(CircleShape)
-                .clickable(onClick = onDownload)
+                .clickable(role = Role.Button, onClick = onDownload)
                 .semantics {
-                    contentDescription = when {
-                        epDone -> "${episode.title} 已离线缓存，点击管理"
-                        epBusy -> "${episode.title} 正在缓存"
-                        else -> "离线缓存 ${episode.title}"
+                    contentDescription = when (epStatus) {
+                        OfflineDownloadStatus.COMPLETED -> "${episode.title} 已离线缓存，点击管理"
+                        OfflineDownloadStatus.DOWNLOADING -> "${episode.title} 正在缓存 ${(offlineRecord.progressFraction * 100).toInt()}%，点击管理"
+                        OfflineDownloadStatus.QUEUED -> "${episode.title} 排队等待缓存，点击管理"
+                        OfflineDownloadStatus.PAUSED -> "${episode.title} 缓存已暂停，点击继续下载"
+                        OfflineDownloadStatus.FAILED -> "${episode.title} 缓存失败，点击重试"
+                        null -> "离线缓存 ${episode.title}"
                     }
                 },
             contentAlignment = Alignment.Center,
         ) {
-            when {
-                epDone -> Box(
+            when (epStatus) {
+                OfflineDownloadStatus.COMPLETED -> Box(
                     modifier = Modifier
                         .size(28.dp)
                         .clip(CircleShape)
@@ -1261,13 +1308,35 @@ private fun EpisodeRowCard(
                 ) {
                     MobileVectorIcon(MobileIcon.CHECK, MobileTokens.Success, size = 14.dp)
                 }
-                epBusy -> Text(
-                    text = "${(offlineRecord!!.progressFraction * 100).toInt()}%",
+                OfflineDownloadStatus.DOWNLOADING -> Text(
+                    text = "${(offlineRecord.progressFraction * 100).toInt()}%",
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = MobileTokens.AccentGold,
                 )
-                else -> MobileVectorIcon(MobileIcon.DOWNLOAD, MobileTokens.TextSecondary, size = 18.dp)
+                OfflineDownloadStatus.QUEUED -> Text(
+                    text = "排队",
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MobileTokens.AccentGold,
+                )
+                OfflineDownloadStatus.PAUSED -> Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x24F5C542))
+                        .border(1.dp, Color(0x66F5C542), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    MobileVectorIcon(MobileIcon.PAUSE, MobileTokens.AccentGold, size = 13.dp)
+                }
+                OfflineDownloadStatus.FAILED -> Text(
+                    text = "重试",
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MobileTokens.Error,
+                )
+                null -> MobileVectorIcon(MobileIcon.DOWNLOAD, MobileTokens.TextSecondary, size = 18.dp)
             }
         }
     }
@@ -1286,7 +1355,7 @@ private fun DetailCastSection(
                     modifier = Modifier
                         .width(84.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .clickable { onOpenPerson(person.id, person.name) }
+                        .clickable(role = Role.Button) { onOpenPerson(person.id, person.name) }
                         .padding(vertical = 4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(6.dp),

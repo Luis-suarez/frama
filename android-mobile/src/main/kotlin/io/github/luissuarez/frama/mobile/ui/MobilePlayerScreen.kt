@@ -344,7 +344,12 @@ fun MobilePlayerScreen(
     // 1) 16:10 tablets naturally place chrome in the 40dp top/bottom edges maximizing clear video;
     // 2) 20:9 landscape phones unlock ~180dp of extra horizontal breathing room (spacious even at 1.3x);
     // 3) Switching aspect ratio (Fit / Fill / 4:3) NEVER shifts button positions under the user's thumb.
-    val topChromeInset = if (isFullCinemaStage) statusTop + 8.dp else 4.dp
+    val stageFontScale = LocalDensity.current.fontScale
+    val topChromeInset = if (isFullCinemaStage) {
+        statusTop + if (stageFontScale >= 1.2f) 12.dp else 8.dp
+    } else {
+        4.dp
+    }
     val bottomChromeInset = if (isFullCinemaStage) navBottom + 8.dp else 4.dp
     val layoutDirection = LocalLayoutDirection.current
     val cutoutInsets = WindowInsets.displayCutout.asPaddingValues()
@@ -703,32 +708,42 @@ fun MobilePlayerScreen(
             // Audio-only interactive restore card placed ABOVE gesture surface so tapping
             // "恢复画面" is NEVER intercepted by full-screen tap/drag detectors, while tapping
             // empty space around the card still toggles top/bottom controls normally.
-            if (uiState.audioOnlyMode && !uiState.isInPipMode && errText == null && activeSideSheet == null) {
+            // Strictly hidden while `screenLocked == true` so pocket/bedside lock cannot be
+            // bypassed and the center card never collides with the left-side unlock pill.
+            if (uiState.audioOnlyMode && !uiState.screenLocked && !uiState.isInPipMode && errText == null && activeSideSheet == null) {
+                val compactAudioCard = !isFullCinemaStage
                 Row(
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .padding(horizontal = 20.dp)
-                        .clip(RoundedCornerShape(18.dp))
+                        .padding(horizontal = if (compactAudioCard) 14.dp else 20.dp)
+                        .clip(RoundedCornerShape(if (compactAudioCard) 16.dp else 18.dp))
                         .background(Color(0xDC111118))
-                        .border(1.dp, MobileTokens.Hairline, RoundedCornerShape(18.dp))
-                        .padding(14.dp),
+                        .border(1.dp, MobileTokens.Hairline, RoundedCornerShape(if (compactAudioCard) 16.dp else 18.dp))
+                        .padding(horizontal = if (compactAudioCard) 12.dp else 14.dp, vertical = if (compactAudioCard) 10.dp else 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (compactAudioCard) 10.dp else 12.dp),
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(44.dp)
+                            .size(if (compactAudioCard) 36.dp else 44.dp)
                             .clip(CircleShape)
                             .background(Color(0x26F5C542)),
                         contentAlignment = Alignment.Center,
                     ) {
-                        MobileVectorIcon(MobileIcon.HEADPHONES, MobileTokens.AccentGold, size = 22.dp)
+                        MobileVectorIcon(MobileIcon.HEADPHONES, MobileTokens.AccentGold, size = if (compactAudioCard) 18.dp else 22.dp)
                     }
                     Column(modifier = Modifier.weight(1f, fill = false)) {
-                        Text("后台仅音频听剧 · 已暂停画面渲染省电", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.AccentGold)
+                        Text(
+                            text = if (compactAudioCard) "仅音频听剧 · 省电中" else "后台仅音频听剧 · 已暂停画面渲染省电",
+                            fontSize = if (compactAudioCard) 11.5.sp else 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MobileTokens.AccentGold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                         Text(
                             text = plan?.title ?: "正在播放",
-                            fontSize = 14.sp,
+                            fontSize = if (compactAudioCard) 13.sp else 14.sp,
                             fontWeight = FontWeight.Bold,
                             color = MobileTokens.TextPrimary,
                             maxLines = 1,
@@ -993,7 +1008,14 @@ fun MobilePlayerScreen(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
-                        .height(if (isTablet) 96.dp else if (isFullCinemaStage) 70.dp else 48.dp)
+                        .height(
+                            when {
+                                isTablet -> 96.dp
+                                isFullCinemaStage && stageFontScale >= 1.2f -> 76.dp
+                                isFullCinemaStage -> 70.dp
+                                else -> 48.dp
+                            },
+                        )
                         .background(
                             Brush.verticalGradient(
                                 0.0f to if (isFullCinemaStage) Color(0x88000000) else Color(0x66000000),
@@ -2035,9 +2057,9 @@ private fun PlayerDockButton(
                 role = Role.Button
                 contentDescription = contentDesc
             }
-            .padding(horizontal = 4.dp),
+            .padding(horizontal = if (label != null) 8.dp else 4.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
     ) {
         Box(contentAlignment = Alignment.Center) {
             MobileVectorIcon(
@@ -2830,7 +2852,7 @@ private fun PlayerSideFloatingCard(
                 modifier = Modifier
                     .size(48.dp)
                     .clip(CircleShape)
-                    .clickable(onClick = onClose)
+                    .clickable(role = Role.Button, onClick = onClose)
                     .semantics { contentDescription = "关闭浮卡" },
                 contentAlignment = Alignment.Center,
             ) {
@@ -3033,7 +3055,7 @@ private fun PlayerSideFloatingCard(
                                             modifier = Modifier
                                                 .size(48.dp)
                                                 .clip(CircleShape)
-                                                .clickable {
+                                                .clickable(role = Role.Button) {
                                                     stateHolder.removeLocalSubtitleForActivePlayback(att.id)
                                                 }
                                                 .semantics { contentDescription = "移除本地字幕 ${att.label}" },
@@ -3045,7 +3067,10 @@ private fun PlayerSideFloatingCard(
                                 }
                             }
 
-                            if (uiState.capabilities.supportsRemoteSubtitleSearch && uiState.playingOfflineRecord == null) {
+                            val canRemoteSearch = uiState.capabilities.supportsRemoteSubtitleSearch &&
+                                uiState.playingOfflineRecord == null &&
+                                !uiState.kidsBorrowingPersonalServer
+                            if (canRemoteSearch) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -3060,7 +3085,6 @@ private fun PlayerSideFloatingCard(
                                     }
                                 }
                             }
-                            val canRemoteSearch = uiState.capabilities.supportsRemoteSubtitleSearch && uiState.playingOfflineRecord == null
                             if (cardFontScale >= 1.25f && canRemoteSearch) {
                                 Column(
                                     modifier = Modifier.fillMaxWidth(),
@@ -3559,7 +3583,10 @@ private fun PlayerSideFloatingCard(
                                     val pos = stateHolder.playerEngine.currentPositionMs()
                                     stateHolder.offlineManager.updatePlaybackProgress(rec.key, pos)
                                     onClose()
-                                    stateHolder.playOfflineRecord(rec.copy(lastPositionMs = pos))
+                                    stateHolder.playOfflineRecord(
+                                        rec.copy(lastPositionMs = pos),
+                                        overrideResumePositionMs = pos,
+                                    )
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                             )

@@ -589,13 +589,28 @@ class MobileEndToEndInstrumentedTest {
         captureStage("phone_09_player_landscape_tracks_card", settleMs = 700L)
 
         // Verify Audio-Only listening centered "恢复画面" CTA sits ABOVE the full-screen gesture
-        // layer and responds to real Compose click (never swallowed by tap/drag detectors).
+        // layer and responds to real Compose click (never swallowed by tap/drag detectors), AND
+        // is strictly hidden while `screenLocked == true` so lock mode cannot be bypassed.
         composeRule.runOnUiThread {
             holder.closeSheet()
             holder.toggleAudioOnlyMode()
         }
         waitUntil(5_000L) {
             holder.uiState.value.audioOnlyMode &&
+                composeRule.onAllNodesWithTag("btn_audio_only_restore_video").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.runOnUiThread { holder.toggleScreenLock() }
+        waitUntil(4_000L) {
+            holder.uiState.value.screenLocked &&
+                composeRule.onAllNodesWithTag("btn_audio_only_restore_video").fetchSemanticsNodes().isEmpty()
+        }
+        assertTrue(
+            "Audio-only restore CTA MUST be hidden while screen is locked",
+            composeRule.onAllNodesWithTag("btn_audio_only_restore_video").fetchSemanticsNodes().isEmpty(),
+        )
+        composeRule.runOnUiThread { holder.toggleScreenLock() }
+        waitUntil(4_000L) {
+            !holder.uiState.value.screenLocked &&
                 composeRule.onAllNodesWithTag("btn_audio_only_restore_video").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithTag("btn_audio_only_restore_video").performClick()

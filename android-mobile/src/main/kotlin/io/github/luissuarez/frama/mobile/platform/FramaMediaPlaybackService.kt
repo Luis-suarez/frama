@@ -35,6 +35,9 @@ object MobilePlaybackServiceBridge {
     @Volatile
     private var keepAliveForAudioTransition: Boolean = false
 
+    @Volatile
+    private var fgsPromotionInFlight: Boolean = false
+
     fun setKeepAliveForAudioTransition(keepAlive: Boolean) {
         synchronized(lock) {
             keepAliveForAudioTransition = keepAlive
@@ -60,7 +63,9 @@ object MobilePlaybackServiceBridge {
             } else {
                 serviceToUse = current
                 shouldStartService = false
-                deferStop = keepAliveForAudioTransition
+                // If startForegroundService() was dispatched and hasn't entered onStartCommand() yet,
+                // defer stopping so onStartCommand() fulfills startForeground() before stopSelf().
+                deferStop = keepAliveForAudioTransition || fgsPromotionInFlight
                 if (current != null && !deferStop) {
                     serviceStopping = true
                 }
@@ -82,11 +87,16 @@ object MobilePlaybackServiceBridge {
                 }.getOrDefault(false)
                 if (!startedNormal) {
                     intent.putExtra(FramaMediaPlaybackService.EXTRA_ENSURE_FOREGROUND, true)
-                    runCatching {
+                    synchronized(lock) { fgsPromotionInFlight = true }
+                    val promoted = runCatching {
                         androidx.core.content.ContextCompat.startForegroundService(
                             context.applicationContext,
                             intent,
                         )
+                        true
+                    }.getOrDefault(false)
+                    if (!promoted) {
+                        synchronized(lock) { fgsPromotionInFlight = false }
                     }
                 }
             }
@@ -94,6 +104,16 @@ object MobilePlaybackServiceBridge {
             serviceToUse?.unbindAndStop()
         }
     }
+
+    internal fun consumeFgsPromotionAndRegister(service: FramaMediaPlaybackService, consumedEnsureFg: Boolean): ExoPlayer? =
+        synchronized(lock) {
+            if (consumedEnsureFg) {
+                fgsPromotionInFlight = false
+            }
+            activeService = service
+            serviceStopping = false
+            activePlayer
+        }
 
     internal fun registerService(service: FramaMediaPlaybackService): ExoPlayer? = synchronized(lock) {
         activeService = service
@@ -148,7 +168,7 @@ class FramaMediaPlaybackService : MediaSessionService() {
         if (ensureFg) {
             ensureImmediateForegroundFallback()
         }
-        val player = MobilePlaybackServiceBridge.registerService(this)
+        val player = MobilePlaybackServiceBridge.consumeFgsPromotionAndRegister(this, ensureFg)
         if (player != null) {
             bindPlayer(player)
         } else {

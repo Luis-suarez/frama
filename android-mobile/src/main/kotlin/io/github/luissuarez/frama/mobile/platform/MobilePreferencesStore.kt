@@ -132,6 +132,16 @@ class MobilePreferencesStore(context: Context) {
             .apply()
     }
 
+    fun getPreKidsPersonalServerId(): String? =
+        prefs.getString(KEY_PRE_KIDS_PERSONAL_SERVER_ID, null)?.trim()?.takeIf { it.isNotEmpty() }
+
+    fun setPreKidsPersonalServerId(serverId: String?) {
+        val clean = serverId?.trim()?.takeIf { it.isNotEmpty() }
+        prefs.edit().apply {
+            if (clean == null) remove(KEY_PRE_KIDS_PERSONAL_SERVER_ID) else putString(KEY_PRE_KIDS_PERSONAL_SERVER_ID, clean)
+        }.apply()
+    }
+
     fun saveSeriesWatchedRestoreSnapshots(
         profileId: String,
         serverId: String,
@@ -436,6 +446,7 @@ class MobilePreferencesStore(context: Context) {
         private const val KEY_PARENTAL_LOCKOUT_UNTIL_MS = "parental_gate_lockout_until_ms"
         private const val KEY_KIDS_ALLOWED_LIBRARIES = "kids_allowed_library_ids"
         private const val KEY_KIDS_AUTH_SERVER_ID = "kids_authorized_server_id"
+        private const val KEY_PRE_KIDS_PERSONAL_SERVER_ID = "kids_pre_borrow_personal_server_id"
         private const val KEY_PARENT_LIBRARIES_SNAPSHOT = "kids_parent_libraries_snapshot_v1"
         private const val MAX_RECENT_SEARCHES = 10
         private const val PIN_V2_PREFIX = "pbkdf2_v2:"

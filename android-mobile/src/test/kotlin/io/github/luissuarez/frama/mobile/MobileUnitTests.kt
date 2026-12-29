@@ -1009,4 +1009,99 @@ class MobileUnitTests {
             ),
         )
     }
+
+    @Test
+    fun offlineDownloadDispositionReplacesSourceOnSwitchAndNeverSplicesPartFiles() {
+        // Switching from COMPLETED source A to source B MUST trigger full replacement, never silent ALREADY_COMPLETED
+        assertEquals(
+            io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager.ExistingOfflineDisposition.REPLACE_SOURCE_AND_DOWNLOAD,
+            io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager.resolveExistingOfflineDownloadDisposition(
+                existingStatus = OfflineDownloadStatus.COMPLETED,
+                existingCompletedReadable = true,
+                existingActiveJob = false,
+                existingSourceId = "src-4k",
+                requestedSourceId = "src-1080p",
+            ),
+        )
+        // Switching from PAUSED source A (with `.part` on disk) to source B MUST trigger replacement to wipe `.part`
+        assertEquals(
+            io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager.ExistingOfflineDisposition.REPLACE_SOURCE_AND_DOWNLOAD,
+            io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager.resolveExistingOfflineDownloadDisposition(
+                existingStatus = OfflineDownloadStatus.PAUSED,
+                existingCompletedReadable = false,
+                existingActiveJob = false,
+                existingSourceId = "src-4k",
+                requestedSourceId = "src-1080p",
+            ),
+        )
+        // Same COMPLETED source returns ALREADY_COMPLETED cleanly (no false "enqueued" toast)
+        assertEquals(
+            io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager.ExistingOfflineDisposition.ALREADY_COMPLETED,
+            io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager.resolveExistingOfflineDownloadDisposition(
+                existingStatus = OfflineDownloadStatus.COMPLETED,
+                existingCompletedReadable = true,
+                existingActiveJob = false,
+                existingSourceId = "src-4k",
+                requestedSourceId = "src-4k",
+            ),
+        )
+        // Active job on same source returns ALREADY_ACTIVE
+        assertEquals(
+            io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager.ExistingOfflineDisposition.ALREADY_ACTIVE,
+            io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager.resolveExistingOfflineDownloadDisposition(
+                existingStatus = OfflineDownloadStatus.DOWNLOADING,
+                existingCompletedReadable = false,
+                existingActiveJob = true,
+                existingSourceId = "src-4k",
+                requestedSourceId = "src-4k",
+            ),
+        )
+        // Resuming PAUSED on same source continues cleanly
+        assertEquals(
+            io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager.ExistingOfflineDisposition.START_OR_RESUME,
+            io.github.luissuarez.frama.mobile.platform.MobileOfflineDownloadManager.resolveExistingOfflineDownloadDisposition(
+                existingStatus = OfflineDownloadStatus.PAUSED,
+                existingCompletedReadable = false,
+                existingActiveJob = false,
+                existingSourceId = "src-4k",
+                requestedSourceId = "src-4k",
+            ),
+        )
+    }
+
+    @Test
+    fun parseClipboardServerTextHandlesChinesePunctuationColonPrefixedBareAddressesAndPortlessIpv6() {
+        val cnColonIpv4 = io.github.luissuarez.frama.domain.parseClipboardServerText(
+            "地址：192.168.1.10:8096 账号：demo",
+        )
+        assertNotNull(cnColonIpv4)
+        assertEquals("http://192.168.1.10:8096", cnColonIpv4!!.serverUrl)
+        assertEquals("demo", cnColonIpv4.username)
+
+        val asciiColonDomain = io.github.luissuarez.frama.domain.parseClipboardServerText(
+            "服务器:emby.home.example:8920",
+        )
+        assertNotNull(asciiColonDomain)
+        assertEquals("https://emby.home.example:8920", asciiColonDomain!!.serverUrl)
+
+        val cnWrappedParens = io.github.luissuarez.frama.domain.parseClipboardServerText(
+            "（https://cinema.home.example:8920）",
+        )
+        assertNotNull(cnWrappedParens)
+        assertEquals("https://cinema.home.example:8920", cnWrappedParens!!.serverUrl)
+
+        val cnSemicolon = io.github.luissuarez.frama.domain.parseClipboardServerText(
+            "https://cinema.home.example:8920；账号：demo",
+        )
+        assertNotNull(cnSemicolon)
+        assertEquals("https://cinema.home.example:8920", cnSemicolon!!.serverUrl)
+        assertEquals("demo", cnSemicolon.username)
+
+        val barePortlessV6 = io.github.luissuarez.frama.domain.parseClipboardServerText(
+            "地址：[2001:db8::10]",
+        )
+        assertNotNull(barePortlessV6)
+        assertEquals("http://[2001:db8::10]", barePortlessV6!!.serverUrl)
+        assertEquals("Emby · 2001:db8::10", barePortlessV6.displayNameHint)
+    }
 }

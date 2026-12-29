@@ -225,7 +225,7 @@ class PlaybackSessionController(
 
     fun currentActivePlan(): PlaybackPlan? = activePlan
 
-    fun isSessionTerminated(): Boolean = stoppedReported
+    fun isSessionTerminated(): Boolean = stoppedReported || activePlan == null
 
     /**
      * Persist a sanitized playback failure sample on the long-lived `appScope` with cancellable
