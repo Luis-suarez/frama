@@ -249,15 +249,10 @@ class FramaMediaPlaybackService : MediaSessionService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val player = boundPlayer
-        val activelyPlaying = player != null &&
-            player.playWhenReady &&
-            player.playbackState != androidx.media3.common.Player.STATE_IDLE &&
-            player.playbackState != androidx.media3.common.Player.STATE_ENDED
-        if (!activelyPlaying) {
-            unbindAndStop()
-            (applicationContext as? FramaMobileApplication)?.releaseSharedPlayerResources()
-        }
+        // Explicit user swipe-away from Recents always stops playback and releases ExoPlayer/decoders
+        // (distinct from Activity.onDestroy under OS memory reclaim, which preserves background audio).
+        unbindAndStop()
+        (applicationContext as? FramaMobileApplication)?.releaseSharedPlayerResources()
         super.onTaskRemoved(rootIntent)
     }
 

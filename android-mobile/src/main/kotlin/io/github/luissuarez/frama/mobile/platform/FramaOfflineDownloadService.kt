@@ -17,10 +17,13 @@ import io.github.luissuarez.frama.mobile.MobileMainActivity
 /**
  * Lightweight process-scoped foreground download service (`dataSync`) that keeps multi-GB
  * offline media caching alive when the user switches apps or locks the screen, and cleanly
- * tears itself down as soon as active downloads reach zero.
+ * tears itself down as soon as active/queued downloads reach zero.
  *
- * Uses normal `startService()` followed by an immediate `startForeground()` promotion when active
- * so rapid cancel/finish transitions can NEVER throw `ForegroundServiceDidNotStartInTimeException`.
+ * Uses dual-track compliant startup: tries normal `startService()` while foregrounded and
+ * escalates to `ContextCompat.startForegroundService()` with `EXTRA_STARTED_AS_FGS = true`
+ * when backgrounded. Whenever started via `startForegroundService`, `onStartCommand()` ALWAYS
+ * calls `startForeground()` immediately (even if `activeCount <= 0` by the time it runs)
+ * before tearing down, guaranteeing zero Android 12–15 `ForegroundServiceDidNotStartInTimeException`.
  */
 class FramaOfflineDownloadService : Service() {
 
@@ -32,35 +35,65 @@ class FramaOfflineDownloadService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val action = intent?.action
+        val startedAsFgs = intent?.getBooleanExtra(EXTRA_STARTED_AS_FGS, false) == true
+        if (action == ACTION_PAUSE_ALL) {
+            if (startedAsFgs) {
+                promoteForegroundSafely(buildNotification(0, ""))
+            }
+            onTimeoutPauseHandler?.invoke()
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+
         val activeCount = intent?.getIntExtra(EXTRA_ACTIVE_COUNT, 0) ?: 0
         val title = intent?.getStringExtra(EXTRA_SUMMARY_TITLE).orEmpty()
         if (activeCount <= 0) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            if (startedAsFgs) {
+                // Fulfill Android 12+ AMS 5s FGS contract before stopping on instant cancel/complete race.
+                promoteForegroundSafely(buildNotification(0, title))
+            }
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             stopSelf(startId)
             return START_NOT_STICKY
         }
 
         val notification = buildNotification(activeCount, title)
-        val promoted = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-                )
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-            }
-            true
-        }.getOrDefault(false)
+        val promoted = promoteForegroundSafely(notification)
         if (!promoted) {
-            // Fall back gracefully without crashing if OS denies FGS in background/test state.
+            // Fall back gracefully without triggering 5s FGS crash if OS denies FGS in background/test state.
+            pendingForegroundPromotion = true
             runCatching {
                 val nm = getSystemService(NotificationManager::class.java)
                 nm?.notify(NOTIFICATION_ID, notification)
             }
+            stopSelf(startId)
+            return START_NOT_STICKY
         }
+        pendingForegroundPromotion = false
         return START_NOT_STICKY
+    }
+
+    private fun promoteForegroundSafely(notification: Notification): Boolean = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+        true
+    }.getOrDefault(false)
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Persist resume checkpoints cleanly when user explicitly swipes the app away from Recents.
+        onTimeoutPauseHandler?.invoke()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
@@ -108,6 +141,15 @@ class FramaOfflineDownloadService : Service() {
         } else {
             "正在后台缓存 $activeCount 项影片"
         }
+        val pauseIntent = Intent(this, FramaOfflineDownloadService::class.java).apply {
+            action = ACTION_PAUSE_ALL
+        }
+        val pausePi = PendingIntent.getService(
+            this,
+            203,
+            pauseIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle("Frama 离线缓存")
@@ -115,6 +157,7 @@ class FramaOfflineDownloadService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(pi)
+            .addAction(android.R.drawable.ic_media_pause, "全部暂停", pausePi)
             .build()
     }
 
@@ -123,6 +166,8 @@ class FramaOfflineDownloadService : Service() {
         private const val NOTIFICATION_ID = 2042
         private const val EXTRA_ACTIVE_COUNT = "active_count"
         private const val EXTRA_SUMMARY_TITLE = "summary_title"
+        private const val EXTRA_STARTED_AS_FGS = "started_as_fgs"
+        private const val ACTION_PAUSE_ALL = "io.github.luissuarez.frama.mobile.action.PAUSE_ALL_DOWNLOADS"
 
         @Volatile
         var onTimeoutPauseHandler: (() -> Unit)? = null
@@ -191,13 +236,22 @@ class FramaOfflineDownloadService : Service() {
                 putExtra(EXTRA_SUMMARY_TITLE, summaryTitle)
             }
             if (activeCount > 0) {
-                // Prefer compliant ForegroundService start; if Android 12+ background restrictions reject FGS
-                // during auto Wi-Fi resume while locked, surface a real ongoing notification and promote
-                // immediately upon next foreground resume instead of silently swallowing the failure.
-                val started = runCatching {
-                    ContextCompat.startForegroundService(appCtx, intent)
+                // Dual-track startup: foreground calls succeed via startService (avoiding 5s FGS race on instant
+                // cancel/complete); backgrounded Wi-Fi auto-resume escalates to startForegroundService with
+                // EXTRA_STARTED_AS_FGS=true, and gracefully posts a fallback progress notification if OS denies FGS.
+                val startedNormal = runCatching {
+                    appCtx.startService(intent)
                     true
                 }.getOrDefault(false)
+                val started = if (startedNormal) {
+                    true
+                } else {
+                    intent.putExtra(EXTRA_STARTED_AS_FGS, true)
+                    runCatching {
+                        ContextCompat.startForegroundService(appCtx, intent)
+                        true
+                    }.getOrDefault(false)
+                }
                 if (started) {
                     pendingForegroundPromotion = false
                 } else {

@@ -78,6 +78,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -238,13 +239,13 @@ fun MobilePlayerScreen(
         }
     }
 
-    // Dynamic subtitle vertical lift when bottom controls are visible (both portrait 16:9 & full cinema)
+    // Dynamic subtitle vertical lift when bottom controls are visible (both portrait 16:9 & full cinema).
+    // Portrait idle stays at 0.0f so native libass top signs & bottom bilingual captions render 1:1 with zero top clipping.
     LaunchedEffect(controlsVisible, activeSideSheet, isFullCinemaStage) {
         val lift = when {
             controlsVisible && activeSideSheet == null && isFullCinemaStage -> 0.24f
-            controlsVisible && activeSideSheet == null && !isFullCinemaStage -> 0.52f
-            !isFullCinemaStage -> 0.09f
-            else -> 0.05f
+            controlsVisible && activeSideSheet == null && !isFullCinemaStage -> 0.36f
+            else -> 0.0f
         }
         stateHolder.playerEngine.setSubtitleOverlayLift(lift)
     }
@@ -853,17 +854,17 @@ fun MobilePlayerScreen(
                 )
             }
 
-            // Ultra-light 10dp bottom feather in portrait idle state (0.30 alpha) so subtitles stay 100% clear
+            // Hairline 8dp whisper-light bottom feather in portrait idle state (0.18 alpha) so subtitles stay 100% clear
             if (!isFullCinemaStage && !controlsVisible && !uiState.isInPipMode && errText == null) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .height(10.dp)
+                        .height(8.dp)
                         .background(
                             Brush.verticalGradient(
                                 0.0f to Color.Transparent,
-                                1.0f to Color(0x4D070709),
+                                1.0f to Color(0x2E070709),
                             ),
                         ),
                 )
@@ -1099,13 +1100,13 @@ fun MobilePlayerScreen(
                             if (isFullCinemaStage) {
                                 PlayerDockButton(
                                     icon = MobileIcon.REWIND_10,
-                                    label = null,
+                                    label = "10s",
                                     contentDesc = "快退 10 秒",
                                     onClick = { seekByDelta(-10_000L); bumpControls() },
                                 )
                                 PlayerDockButton(
                                     icon = MobileIcon.FORWARD_10,
-                                    label = null,
+                                    label = "10s",
                                     contentDesc = "快进 10 秒",
                                     onClick = { seekByDelta(10_000L); bumpControls() },
                                 )
@@ -1128,69 +1129,88 @@ fun MobilePlayerScreen(
                             horizontalArrangement = Arrangement.End,
                         ) {
                             if (isFullCinemaStage) {
-                                Row(
+                                val dockToolsScroll = rememberScrollState()
+                                Box(
                                     modifier = Modifier
                                         .weight(1f, fill = false)
-                                        .horizontalScroll(rememberScrollState()),
-                                    verticalAlignment = Alignment.CenterVertically,
+                                        .height(IntrinsicSize.Min),
                                 ) {
-                                    val hasEpisodes = uiState.episodeContext.seasonEpisodes.isNotEmpty() || !plan?.seriesId.isNullOrBlank()
-                                    if (hasEpisodes) {
+                                    Row(
+                                        modifier = Modifier.horizontalScroll(dockToolsScroll),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        val hasEpisodes = uiState.episodeContext.seasonEpisodes.isNotEmpty() || !plan?.seriesId.isNullOrBlank()
+                                        if (hasEpisodes) {
+                                            PlayerDockButton(
+                                                icon = MobileIcon.EPISODES,
+                                                label = "选集",
+                                                contentDesc = "分季选集",
+                                                onClick = { stateHolder.openSheet(MobileSheet.PLAYER_EPISODES) },
+                                                testTagName = "btn_player_episodes",
+                                            )
+                                        }
+                                        val speedLabel = if (uiState.sleepTimerPreset != SleepTimerPreset.OFF) {
+                                            "${String.format(Locale.US, "%.2gx", playerState.playbackSpeed)}·${uiState.sleepTimerPreset.shortLabel}"
+                                        } else {
+                                            "${String.format(Locale.US, "%.2gx", playerState.playbackSpeed)}"
+                                        }
                                         PlayerDockButton(
-                                            icon = MobileIcon.EPISODES,
-                                            label = "选集",
-                                            contentDesc = "分季选集",
-                                            onClick = { stateHolder.openSheet(MobileSheet.PLAYER_EPISODES) },
-                                            testTagName = "btn_player_episodes",
+                                            icon = MobileIcon.SPEED,
+                                            label = speedLabel,
+                                            contentDesc = "播放倍速与定时关闭",
+                                            highlighted = kotlin.math.abs(playerState.playbackSpeed - 1.0f) > 0.01f ||
+                                                uiState.sleepTimerPreset != SleepTimerPreset.OFF,
+                                            onClick = { stateHolder.openSheet(MobileSheet.PLAYER_SPEED_SLEEP) },
+                                            testTagName = "btn_player_speed",
+                                        )
+                                        PlayerDockButton(
+                                            icon = MobileIcon.SUBTITLE,
+                                            label = "字幕",
+                                            contentDesc = "字幕设置",
+                                            onClick = { stateHolder.openSheet(MobileSheet.PLAYER_TRACKS, initialTracksTab = 1) },
+                                            testTagName = "btn_player_tracks",
+                                        )
+                                        PlayerDockButton(
+                                            icon = MobileIcon.AUDIO,
+                                            label = "音轨",
+                                            contentDesc = "音轨与版本选择",
+                                            onClick = { stateHolder.openSheet(MobileSheet.PLAYER_TRACKS, initialTracksTab = 0) },
+                                        )
+                                        PlayerDockButton(
+                                            icon = MobileIcon.ASPECT,
+                                            label = uiState.aspectMode.label,
+                                            contentDesc = "切换画面比例，当前${uiState.aspectMode.label}",
+                                            highlighted = uiState.aspectMode != VideoAspectMode.FIT,
+                                            onClick = {
+                                                val entries = VideoAspectMode.entries
+                                                val next = entries[(entries.indexOf(uiState.aspectMode) + 1) % entries.size]
+                                                stateHolder.setAspectMode(next)
+                                                stateHolder.showToast("画面比例：${next.label}")
+                                                bumpControls()
+                                            },
+                                            testTagName = "btn_player_aspect",
+                                        )
+                                        PlayerDockButton(
+                                            icon = MobileIcon.INFO,
+                                            label = null,
+                                            contentDesc = "播放与解码信息",
+                                            onClick = { stateHolder.openSheet(MobileSheet.PLAYER_DIAGNOSTICS) },
                                         )
                                     }
-                                    val speedLabel = if (uiState.sleepTimerPreset != SleepTimerPreset.OFF) {
-                                        "${String.format(Locale.US, "%.2gx", playerState.playbackSpeed)}·${uiState.sleepTimerPreset.shortLabel}"
-                                    } else {
-                                        "${String.format(Locale.US, "%.2gx", playerState.playbackSpeed)}"
+                                    if (dockToolsScroll.canScrollForward) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.CenterEnd)
+                                                .width(18.dp)
+                                                .fillMaxHeight()
+                                                .background(
+                                                    Brush.horizontalGradient(
+                                                        0.0f to Color.Transparent,
+                                                        1.0f to Color(0xAA000000),
+                                                    ),
+                                                ),
+                                        )
                                     }
-                                    PlayerDockButton(
-                                        icon = MobileIcon.SPEED,
-                                        label = speedLabel,
-                                        contentDesc = "播放倍速与定时关闭",
-                                        highlighted = kotlin.math.abs(playerState.playbackSpeed - 1.0f) > 0.01f ||
-                                            uiState.sleepTimerPreset != SleepTimerPreset.OFF,
-                                        onClick = { stateHolder.openSheet(MobileSheet.PLAYER_SPEED_SLEEP) },
-                                        testTagName = "btn_player_speed",
-                                    )
-                                    PlayerDockButton(
-                                        icon = MobileIcon.SUBTITLE,
-                                        label = "字幕",
-                                        contentDesc = "字幕设置",
-                                        onClick = { stateHolder.openSheet(MobileSheet.PLAYER_TRACKS, initialTracksTab = 1) },
-                                        testTagName = "btn_player_tracks",
-                                    )
-                                    PlayerDockButton(
-                                        icon = MobileIcon.AUDIO,
-                                        label = "音轨",
-                                        contentDesc = "音轨与版本选择",
-                                        onClick = { stateHolder.openSheet(MobileSheet.PLAYER_TRACKS, initialTracksTab = 0) },
-                                    )
-                                    PlayerDockButton(
-                                        icon = MobileIcon.ASPECT,
-                                        label = uiState.aspectMode.label,
-                                        contentDesc = "切换画面比例，当前${uiState.aspectMode.label}",
-                                        highlighted = uiState.aspectMode != VideoAspectMode.FIT,
-                                        onClick = {
-                                            val entries = VideoAspectMode.entries
-                                            val next = entries[(entries.indexOf(uiState.aspectMode) + 1) % entries.size]
-                                            stateHolder.setAspectMode(next)
-                                            stateHolder.showToast("画面比例：${next.label}")
-                                            bumpControls()
-                                        },
-                                        testTagName = "btn_player_aspect",
-                                    )
-                                    PlayerDockButton(
-                                        icon = MobileIcon.INFO,
-                                        label = null,
-                                        contentDesc = "播放与解码信息",
-                                        onClick = { stateHolder.openSheet(MobileSheet.PLAYER_DIAGNOSTICS) },
-                                    )
                                 }
                                 // Pin Exit Fullscreen strictly OUTSIDE horizontalScroll so it NEVER clips on
                                 // 16:9 / 18:9 phones, 1.3x large fonts, or wide aspect labels!
@@ -1313,12 +1333,82 @@ fun MobilePlayerScreen(
             }
         }
 
+        // Real-time Wi-Fi -> metered 5G/hotspot handoff pause guard
+        if (uiState.meteredPlaybackPauseNotice && errText == null && !uiState.isInPipMode) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .semantics { paneTitle = "移动网络省流提醒" }
+                    .background(Color(0xEB07070A))
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                awaitPointerEvent().changes.forEach { it.consume() }
+                            }
+                        }
+                    }
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .padding(20.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 380.dp)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(MobileTokens.Surface)
+                        .border(1.dp, MobileTokens.Hairline, RoundedCornerShape(18.dp))
+                        .padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        MobileVectorIcon(MobileIcon.SHIELD, MobileTokens.AccentGold, size = 20.dp)
+                        Text("已切换至移动网络", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = MobileTokens.TextPrimary)
+                    }
+                    Text(
+                        text = "当前已开启「${uiState.mobileSettings.cellularQuality.label}」省流保护，已为您暂停在线播放以避免意外消耗移动流量。",
+                        fontSize = 13.sp,
+                        color = MobileTokens.TextSecondary,
+                    )
+                    MobilePrimaryCtaButton(
+                        text = "按省流画质续播",
+                        icon = MobileIcon.PLAY,
+                        onClick = stateHolder::resumePlaybackWithCellularCap,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    MobileTonalButton(
+                        text = "本次继续原画播放",
+                        onClick = stateHolder::resumePlaybackOriginalOnCellular,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        MobileTonalButton(
+                            text = "返回",
+                            onClick = stateHolder::dismissMeteredNoticeAndExitPlayer,
+                            modifier = Modifier.weight(1f),
+                        )
+                        MobileTonalButton(
+                            text = "始终原画",
+                            onClick = stateHolder::persistOriginalCellularAndResume,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
+
         // Full-window scrollable playback error overlay (hosted outside the 231dp portrait 16:9
         // stage so 5G cellular-cap bypass + retry buttons NEVER clip even at 1.3x accessibility scale).
         if (errText != null && !uiState.isInPipMode) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .semantics { paneTitle = "播放遇到问题" }
                     .background(Color(0xEB07070A))
                     .pointerInput(Unit) {
                         awaitPointerEventScope {
@@ -1982,9 +2072,17 @@ private fun PlayerSideFloatingCard(
     var remoteSubLang by remember { mutableStateOf("chi") }
     val plan = uiState.activePlan
     val cardScrollState = rememberScrollState()
+    val cardPaneTitle = when (sheet) {
+        MobileSheet.PLAYER_EPISODES -> "分季选集面板"
+        MobileSheet.PLAYER_TRACKS -> "音轨与字幕面板"
+        MobileSheet.PLAYER_SPEED_SLEEP -> "倍速、定时与画面面板"
+        MobileSheet.PLAYER_DIAGNOSTICS -> "播放与解码信息面板"
+        else -> "播放设置面板"
+    }
 
     Column(
         modifier = modifier
+            .semantics { paneTitle = cardPaneTitle }
             .clip(RoundedCornerShape(MobileTokens.LandscapeSideCardCorner))
             .background(MobileTokens.PlayerCardGlass)
             .border(1.dp, Color(0x38FFFFFF), RoundedCornerShape(MobileTokens.LandscapeSideCardCorner))
@@ -2199,9 +2297,12 @@ private fun PlayerSideFloatingCard(
                                 Text("片源版本", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MobileTokens.TextMuted)
                                 plan.mediaSources.forEach { src ->
                                     val selected = src.id == plan.mediaSourceId
+                                    val containerTag = src.container?.trim()?.uppercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+                                        ?.let { "$it · 原画直出" }
                                     SideOptionTile(
                                         title = src.name,
                                         subtitle = listOfNotNull(
+                                            containerTag,
                                             src.videoBadge,
                                             src.sizeBytes?.let(::formatByteSize),
                                         ).joinToString(" · "),
@@ -2552,16 +2653,23 @@ private fun PlayerSideFloatingCard(
                         }
                         val videoDecFriendly = when {
                             decName.isBlank() -> "探测中"
-                            isSwVideo -> "软件解码（兼容模式）"
-                            else -> "硬件加速解码"
+                            isSwVideo -> "软件解码（$decName）"
+                            else -> "硬件加速（$decName）"
                         }
                         val audioDecRaw = playerState.activeAudioDecoder.orEmpty()
                         val audioDecFriendly = when {
                             audioDecRaw.isBlank() -> "探测中"
-                            audioDecRaw.contains("ffmpeg", ignoreCase = true) -> "全格式音频解码引擎"
-                            else -> "系统原生音频解码"
+                            audioDecRaw.contains("ffmpeg", ignoreCase = true) -> "FFmpeg 全格式（$audioDecRaw）"
+                            else -> "系统原生（$audioDecRaw）"
+                        }
+                        val streamKindLabel = when {
+                            uiState.playingOfflineRecord != null -> "本地离线直读"
+                            plan?.streamUrl?.contains(".m3u8", ignoreCase = true) == true -> "HLS 自适应串流"
+                            else -> "原画直出"
                         }
                         DiagLine("播放模式", decodeSummary)
+                        DiagLine("串流方式", streamKindLabel)
+                        plan?.videoBadge?.takeIf { it.isNotBlank() }?.let { DiagLine("媒体规格", it) }
                         DiagLine("画面分辨率", playerState.videoResolution ?: "探测中")
                         DiagLine("视频解码", videoDecFriendly)
                         DiagLine("音频解码", audioDecFriendly)

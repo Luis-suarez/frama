@@ -257,8 +257,8 @@ fun computeSkipCueState(
 /**
  * Validate whether a resolved numeric IPv4/IPv6 address strictly belongs to RFC1918 LAN or
  * RFC6598 CGNAT (`100.64.0.0/10`) private space (rejects public IPs, loopback `127.0.0.0/8`,
- * link-local `169.254.0.0/16` metadata range, and unspecified `0.0.0.0`) to prevent malicious
- * public Wi-Fi UDP 7359 / mDNS spoofing.
+ * link-local `169.254.0.0/16` metadata range, Alibaba Cloud metadata `100.100.100.200`, and
+ * unspecified `0.0.0.0`) to prevent malicious public Wi-Fi UDP 7359 / mDNS / LAN OTA spoofing.
  */
 fun isAllowedPrivateLanIp(rawIp: String): Boolean {
     val clean = rawIp.trim().trim('[', ']').substringBefore('%').lowercase()

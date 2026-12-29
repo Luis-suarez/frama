@@ -181,6 +181,27 @@ fun MobileDetailScreen(
     )
     val itemOfflineRec = offlineRecords[exactOfflineKey]
 
+    // Unified play / download / source-selection lambdas shared by Tablet & Phone layouts
+    // so dual-layout action semantics can NEVER drift (eliminates mobile source selection bug).
+    val handlePrimaryPlay: () -> Unit = {
+        onPlay(
+            primaryPlayTargetId,
+            if (isSeriesObject || !userExplicitlySelectedSource) null else selectedSourceId,
+        )
+    }
+    val handlePrimaryDownload: () -> Unit = {
+        if (itemOfflineRec?.status == OfflineDownloadStatus.COMPLETED) {
+            onOpenOfflineManager()
+        } else {
+            onDownloadItem(primaryEpisode, if (primaryEpisode == null && !isSeriesObject) selectedSourceId else null)
+        }
+    }
+    val handleSelectSource: (MediaSourceSummary) -> Unit = { src ->
+        selectedSourceId = src.id
+        userExplicitlySelectedSource = true
+        showSourcePicker = false
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -256,24 +277,10 @@ fun MobileDetailScreen(
                         canFavorite = !uiState.kidsBorrowingPersonalServer && uiState.capabilities.supportsFavoriteToggle,
                         canMarkPlayed = !uiState.kidsBorrowingPersonalServer && uiState.capabilities.supportsPlayedToggle,
                         offlineRecord = itemOfflineRec,
-                        onPlay = {
-                            // Never pass a Series-level mediaSourceId into an Episode playback call;
-                            // and for Movies only lock a specific MediaSourceId when the user explicitly
-                            // chose one, so 5G cellular bitrate protection can auto-pick a lower-bitrate source.
-                            onPlay(
-                                primaryPlayTargetId,
-                                if (isSeriesObject || !userExplicitlySelectedSource) null else selectedSourceId,
-                            )
-                        },
+                        onPlay = handlePrimaryPlay,
                         onToggleFavorite = onToggleFavorite,
                         onTogglePlayed = onTogglePlayed,
-                        onDownload = {
-                            if (itemOfflineRec?.status == OfflineDownloadStatus.COMPLETED) {
-                                onOpenOfflineManager()
-                            } else {
-                                onDownloadItem(primaryEpisode, if (primaryEpisode == null && !isSeriesObject) selectedSourceId else null)
-                            }
-                        },
+                        onDownload = handlePrimaryDownload,
                     )
 
                     if (activeSource != null && !isSeriesObject) {
@@ -283,11 +290,7 @@ fun MobileDetailScreen(
                             expanded = showSourcePicker,
                             allSources = detail.mediaSources,
                             onToggleExpand = { showSourcePicker = !showSourcePicker },
-                            onSelectSource = {
-                                selectedSourceId = it.id
-                                userExplicitlySelectedSource = true
-                                showSourcePicker = false
-                            },
+                            onSelectSource = handleSelectSource,
                         )
                     }
                 }
@@ -354,6 +357,7 @@ fun MobileDetailScreen(
                                 seriesId = seriesId,
                                 profileId = profileId,
                                 serverId = serverId,
+                                primaryEpisodeId = primaryEpisode?.id,
                                 offlineRecords = offlineRecords,
                                 seasons = uiState.detailSeasons,
                                 selectedSeasonId = uiState.selectedSeasonId,
@@ -461,21 +465,10 @@ fun MobileDetailScreen(
                             canFavorite = !uiState.kidsBorrowingPersonalServer && uiState.capabilities.supportsFavoriteToggle,
                             canMarkPlayed = !uiState.kidsBorrowingPersonalServer && uiState.capabilities.supportsPlayedToggle,
                             offlineRecord = itemOfflineRec,
-                            onPlay = {
-                                onPlay(
-                                    primaryPlayTargetId,
-                                    if (isSeriesObject || !userExplicitlySelectedSource) null else selectedSourceId,
-                                )
-                            },
+                            onPlay = handlePrimaryPlay,
                             onToggleFavorite = onToggleFavorite,
                             onTogglePlayed = onTogglePlayed,
-                            onDownload = {
-                                if (itemOfflineRec?.status == OfflineDownloadStatus.COMPLETED) {
-                                    onOpenOfflineManager()
-                                } else {
-                                    onDownloadItem(primaryEpisode, if (primaryEpisode == null && !isSeriesObject) selectedSourceId else null)
-                                }
-                            },
+                            onDownload = handlePrimaryDownload,
                         )
 
                         if (activeSource != null && !isSeriesObject) {
@@ -485,10 +478,7 @@ fun MobileDetailScreen(
                                 expanded = showSourcePicker,
                                 allSources = detail.mediaSources,
                                 onToggleExpand = { showSourcePicker = !showSourcePicker },
-                                onSelectSource = {
-                                    selectedSourceId = it.id
-                                    showSourcePicker = false
-                                },
+                                onSelectSource = handleSelectSource,
                             )
                         }
 
@@ -499,6 +489,7 @@ fun MobileDetailScreen(
                                 seriesId = seriesId,
                                 profileId = profileId,
                                 serverId = serverId,
+                                primaryEpisodeId = primaryEpisode?.id,
                                 offlineRecords = offlineRecords,
                                 seasons = uiState.detailSeasons,
                                 selectedSeasonId = uiState.selectedSeasonId,
@@ -596,11 +587,12 @@ fun MobileDetailScreen(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .height(navBottom + 16.dp)
+                    .height(navBottom + 28.dp)
                     .background(
                         Brush.verticalGradient(
                             0.0f to Color.Transparent,
-                            0.65f to Color(0xCC070709),
+                            0.24f to Color(0xCC070709),
+                            0.36f to MobileTokens.Bg,
                             1.0f to MobileTokens.Bg,
                         ),
                     ),
@@ -894,6 +886,7 @@ private fun DetailSeasonsSection(
     seriesId: String,
     profileId: String,
     serverId: String,
+    primaryEpisodeId: String? = null,
     offlineRecords: Map<String, OfflineDownloadRecord>,
     seasons: List<SeasonInfo>,
     selectedSeasonId: String?,
@@ -1011,6 +1004,7 @@ private fun DetailSeasonsSection(
                     val epOffline = offlineRecords[offlineIsolationKey(profileId, serverId, seriesId, ep.id)]
                     EpisodeRowCard(
                         episode = ep,
+                        isPrimaryNext = ep.id == primaryEpisodeId,
                         offlineRecord = epOffline,
                         onPlay = { onPlayEpisode(ep) },
                         onDownload = { onDownloadEpisode(ep) },
@@ -1024,20 +1018,32 @@ private fun DetailSeasonsSection(
 @Composable
 private fun EpisodeRowCard(
     episode: EpisodeItem,
+    isPrimaryNext: Boolean = false,
     offlineRecord: OfflineDownloadRecord?,
     onPlay: () -> Unit,
     onDownload: () -> Unit,
 ) {
-    val pct = episode.playedPercentage?.coerceIn(0.0, 100.0)
-    val watched = pct != null && pct >= 95.0
-    val inProgress = !watched && ((pct != null && pct > 1.0) || episode.resumePositionMs > 5_000L)
+    val computedPct = episode.playedPercentage?.coerceIn(0.0, 100.0) ?: run {
+        val dur = episode.durationMs
+        if (dur != null && dur > 0L && episode.resumePositionMs > 0L) {
+            (episode.resumePositionMs.toDouble() / dur.toDouble() * 100.0).coerceIn(0.0, 100.0)
+        } else {
+            null
+        }
+    }
+    val watched = computedPct != null && computedPct >= 95.0
+    val inProgress = !watched && ((computedPct != null && computedPct > 1.0) || episode.resumePositionMs > 5_000L)
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .background(MobileTokens.Surface)
-            .border(1.dp, MobileTokens.HairlineSubtle, RoundedCornerShape(14.dp))
+            .background(if (isPrimaryNext) Color(0x16F5C542) else MobileTokens.Surface)
+            .border(
+                1.dp,
+                if (isPrimaryNext) Color(0x66F5C542) else MobileTokens.HairlineSubtle,
+                RoundedCornerShape(14.dp),
+            )
             .clickable(onClick = onPlay)
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1072,7 +1078,7 @@ private fun EpisodeRowCard(
                 }
             }
             if (inProgress) {
-                val frac = ((pct ?: 10.0) / 100.0).toFloat().coerceIn(0.04f, 0.98f)
+                val frac = ((computedPct ?: 4.0) / 100.0).toFloat().coerceIn(0.04f, 0.98f)
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)

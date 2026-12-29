@@ -10,7 +10,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.Locale
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 
 data class MobileUserSettings(
     val cellularQuality: CellularQualityTier = CellularQualityTier.P1080_8M,
@@ -86,10 +89,12 @@ class MobilePreferencesStore(context: Context) {
         val stored = prefs.getString(KEY_PARENTAL_PIN_HASH, null)?.takeIf { it.isNotBlank() } ?: return false
         val clean = rawPin.trim()
         if (clean.length != 4 || !clean.all(Char::isDigit)) return false
-        return MessageDigest.isEqual(
-            stored.toByteArray(Charsets.UTF_8),
-            hashParentalPin(clean).toByteArray(Charsets.UTF_8),
-        )
+        val matched = verifyParentalPinHash(clean, stored)
+        if (matched && !stored.startsWith(PIN_V2_PREFIX)) {
+            // Transparent upgrade of legacy v1 SHA-256 hash to per-device salted PBKDF2 v2.
+            prefs.edit().putString(KEY_PARENTAL_PIN_HASH, hashParentalPin(clean)).apply()
+        }
+        return matched
     }
 
     fun getKidsProfileId(): String? =
@@ -178,10 +183,57 @@ class MobilePreferencesStore(context: Context) {
         private const val KEY_KIDS_ALLOWED_LIBRARIES = "kids_allowed_library_ids"
         private const val KEY_KIDS_AUTH_SERVER_ID = "kids_authorized_server_id"
         private const val MAX_RECENT_SEARCHES = 10
+        private const val PIN_V2_PREFIX = "pbkdf2_v2:"
+        private const val PBKDF2_ITERATIONS = 10_000
+        private const val PBKDF2_KEY_BITS = 256
 
-        internal fun hashParentalPin(pin: String): String =
+        private fun hashParentalPinLegacyV1(pin: String): String =
             MessageDigest.getInstance("SHA-256")
                 .digest("frama-parental-pin-v1:$pin".toByteArray(Charsets.UTF_8))
                 .joinToString("") { "%02x".format(Locale.US, it) }
+
+        private fun pbkdf2Hex(pin: String, salt: ByteArray): String {
+            val spec = PBEKeySpec(pin.toCharArray(), salt, PBKDF2_ITERATIONS, PBKDF2_KEY_BITS)
+            val bytes = try {
+                SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+            } finally {
+                spec.clearPassword()
+            }
+            return bytes.joinToString("") { "%02x".format(Locale.US, it) }
+        }
+
+        private fun hexToBytes(hex: String): ByteArray? {
+            if (hex.isEmpty() || hex.length % 2 != 0) return null
+            return runCatching {
+                ByteArray(hex.length / 2) { i ->
+                    hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+                }
+            }.getOrNull()
+        }
+
+        internal fun hashParentalPin(pin: String): String {
+            val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
+            val saltHex = salt.joinToString("") { "%02x".format(Locale.US, it) }
+            val derived = pbkdf2Hex(pin, salt)
+            return "$PIN_V2_PREFIX$saltHex:$derived"
+        }
+
+        internal fun verifyParentalPinHash(pin: String, stored: String): Boolean {
+            if (stored.startsWith(PIN_V2_PREFIX)) {
+                val parts = stored.removePrefix(PIN_V2_PREFIX).split(':')
+                if (parts.size != 2) return false
+                val salt = hexToBytes(parts[0]) ?: return false
+                val expected = parts[1]
+                val actual = pbkdf2Hex(pin, salt)
+                return MessageDigest.isEqual(
+                    expected.toByteArray(Charsets.UTF_8),
+                    actual.toByteArray(Charsets.UTF_8),
+                )
+            }
+            return MessageDigest.isEqual(
+                stored.toByteArray(Charsets.UTF_8),
+                hashParentalPinLegacyV1(pin).toByteArray(Charsets.UTF_8),
+            )
+        }
     }
 }

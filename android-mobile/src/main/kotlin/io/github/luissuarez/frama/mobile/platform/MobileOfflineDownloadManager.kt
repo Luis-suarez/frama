@@ -65,6 +65,8 @@ class MobileOfflineDownloadManager(
     // Cap concurrent offline media downloads to 2 streams so batch "Cache Season" stays friendly
     // to Emby/Jellyfin/Plex/fnOS server rate limits and avoids bandwidth thrashing.
     private val downloadSemaphore = Semaphore(permits = 2)
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val indexPersistDispatcher = Dispatchers.IO.limitedParallelism(1)
 
     internal fun isWithinBaseDirForRead(file: File): Boolean {
         val canonical = runCatching { file.canonicalPath }.getOrNull() ?: return false
@@ -83,8 +85,14 @@ class MobileOfflineDownloadManager(
     }
 
     private fun notifyActiveDownloads() {
-        val active = _records.value.values.filter { it.status == OfflineDownloadStatus.DOWNLOADING }
-        onActiveDownloadsChanged(active.size, active.firstOrNull()?.title.orEmpty())
+        // Count BOTH DOWNLOADING and QUEUED so batch "Cache Season" never momentarily drops to 0
+        // during episode handoff and kills the ForegroundService while backgrounded.
+        val active = _records.value.values.filter {
+            it.status == OfflineDownloadStatus.DOWNLOADING || it.status == OfflineDownloadStatus.QUEUED
+        }
+        val headline = active.firstOrNull { it.status == OfflineDownloadStatus.DOWNLOADING }?.title
+            ?: active.firstOrNull()?.title.orEmpty()
+        onActiveDownloadsChanged(active.size, headline)
     }
 
     fun recordsForProfile(profileId: String): List<OfflineDownloadRecord> =
@@ -688,9 +696,16 @@ class MobileOfflineDownloadManager(
 
     @Synchronized
     private fun persistIndex() {
+        val snapshot = _records.value.values.toList()
+        scope.launch(indexPersistDispatcher) {
+            writeIndexSnapshot(snapshot)
+        }
+    }
+
+    private fun writeIndexSnapshot(snapshot: List<OfflineDownloadRecord>) {
         runCatching {
             val arr = JSONArray()
-            _records.value.values.forEach { rec ->
+            snapshot.forEach { rec ->
                 arr.put(
                     JSONObject().apply {
                         put("key", rec.key)

@@ -603,17 +603,19 @@ fun MobileVectorIcon(
             }
 
             MobileIcon.REWIND_10 -> {
-                drawArc(tint, -90f, 290f, false, Offset(w * 0.18f, h * 0.22f), Size(w * 0.64f, h * 0.64f), style = stroke)
+                // Counter-clockwise arc starting at 12 o'clock (-90°) with crisp arrowhead exactly anchored at arc tip
+                drawArc(tint, -90f, 275f, false, Offset(w * 0.18f, h * 0.22f), Size(w * 0.64f, h * 0.64f), style = stroke)
                 val arrow = Path().apply {
-                    moveTo(w * 0.48f, h * 0.12f); lineTo(w * 0.34f, h * 0.23f); lineTo(w * 0.48f, h * 0.34f)
+                    moveTo(w * 0.56f, h * 0.11f); lineTo(w * 0.42f, h * 0.22f); lineTo(w * 0.56f, h * 0.33f)
                 }
                 drawPath(arrow, tint, style = stroke)
             }
 
             MobileIcon.FORWARD_10 -> {
-                drawArc(tint, -90f, -290f, false, Offset(w * 0.18f, h * 0.22f), Size(w * 0.64f, h * 0.64f), style = stroke)
+                // Clockwise arc starting at 12 o'clock (-90°) with crisp arrowhead exactly anchored at arc tip
+                drawArc(tint, -90f, -275f, false, Offset(w * 0.18f, h * 0.22f), Size(w * 0.64f, h * 0.64f), style = stroke)
                 val arrow = Path().apply {
-                    moveTo(w * 0.52f, h * 0.12f); lineTo(w * 0.66f, h * 0.23f); lineTo(w * 0.52f, h * 0.34f)
+                    moveTo(w * 0.44f, h * 0.11f); lineTo(w * 0.58f, h * 0.22f); lineTo(w * 0.44f, h * 0.33f)
                 }
                 drawPath(arrow, tint, style = stroke)
             }

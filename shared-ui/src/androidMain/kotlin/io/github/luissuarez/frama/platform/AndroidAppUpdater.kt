@@ -79,11 +79,11 @@ class AndroidAppUpdater(
             )
             return
         }
-        if (!downloadUrl.startsWith("https://", ignoreCase = true)) {
+        if (!isAllowedOtaDownloadUrl(downloadUrl)) {
             _state.value = UpdateInstallState(
                 phase = UpdateInstallPhase.ERROR,
                 versionLabel = update.latestVersion,
-                message = "更新直链必须使用 HTTPS 加密传输，已拒绝不安全下载",
+                message = "公网更新直链必须使用 HTTPS 加密传输（仅允许可信私网局域网 IP 使用 HTTP），已拒绝不安全下载",
             )
             return
         }
@@ -566,4 +566,27 @@ internal fun verifyApkArchiveIdentity(
         return null
     }
     return "安装包签名证书与当前应用不一致，无法覆盖升级（请检查是否误用了测试签名包）"
+}
+
+/**
+ * Validate OTA APK download URL transport policy:
+ * - Public origins MUST use `https://`.
+ * - Plain `http://` is permitted ONLY for numeric private LAN IPs verified via [isAllowedPrivateLanIp]
+ *   (restoring `:android-tv` `scripts/serve-lan-ota.py` LAN OTA workflow while strictly rejecting
+ *   public HTTP, hostname HTTP, `100.100.100.200`, `169.254.0.0/16`, and embedded credentials).
+ * Note: Every accepted URL still enforces 64-hex SHA-256 integrity + APK signing identity checks.
+ */
+internal fun isAllowedOtaDownloadUrl(rawUrl: String): Boolean {
+    val clean = rawUrl.trim()
+    if (clean.startsWith("https://", ignoreCase = true)) return true
+    if (!clean.startsWith("http://", ignoreCase = true)) return false
+    val afterScheme = clean.substring(7)
+    val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+    if (authority.isEmpty() || '@' in authority) return false
+    val host = if (authority.startsWith("[")) {
+        authority.substringAfter('[').substringBefore(']')
+    } else {
+        authority.substringBefore(':')
+    }
+    return io.github.luissuarez.frama.domain.isAllowedPrivateLanIp(host)
 }

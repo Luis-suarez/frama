@@ -1,6 +1,7 @@
 package io.github.luissuarez.frama.mobile
 
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.view.inputmethod.InputMethodManager
@@ -708,6 +709,36 @@ class MobileEndToEndInstrumentedTest {
             composeRule.runOnUiThread { holder.openDetail("neon-rain") }
             waitUntil(8_000L) { holder.uiState.value.detail?.id == "neon-rain" }
             captureStage("phone_16_font_130_detail", settleMs = 800L)
+
+            // Verify 1.3x large-font landscape player dock keeps Exit Fullscreen strictly inside viewport
+            composeRule.runOnUiThread {
+                holder.playItem("neon-s1e2", startFromBeginning = true, preferOfflineCache = false)
+                composeRule.activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            }
+            waitUntil(18_000L) {
+                val st = engine.state.value
+                (st.transport == TransportState.PLAYING || st.transport == TransportState.READY) &&
+                    composeRule.activity.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE &&
+                    !st.videoResolution.isNullOrBlank()
+            }
+            if (composeRule.onAllNodesWithTag("player_landscape_controls").fetchSemanticsNodes().isEmpty()) {
+                composeRule.onNodeWithTag("player_video_stage").performClick()
+                Thread.sleep(350L)
+            }
+            val exit130Bounds = composeRule.onNodeWithTag("btn_player_exit_fullscreen").getUnclippedBoundsInRoot()
+            val land130W = composeRule.activity.window.decorView.width / composeRule.density.density
+            assertTrue(
+                "1.3x large-font landscape Exit Fullscreen MUST stay visible inside viewport (right=${exit130Bounds.right.value}, rootW=$land130W)",
+                exit130Bounds.right.value <= land130W + 1f,
+            )
+            captureStage("phone_18_font_130_player_landscape", settleMs = 700L)
+            composeRule.runOnUiThread {
+                holder.exitPlayer()
+                composeRule.activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
+            waitUntil(8_000L) {
+                engine.state.value.transport == TransportState.IDLE && engine.currentExoPlayer() == null
+            }
         } finally {
             runShellCommandFully("settings put system font_scale 1.0")
             waitUntil(6_000L) { composeRule.activity.resources.configuration.fontScale < 1.05f }

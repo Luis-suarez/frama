@@ -244,4 +244,19 @@ class AndroidAppUpdaterTest {
             tempFilesDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun otaDownloadUrlAllowsHttpsAndVerifiedPrivateLanHttpOnly() {
+        assertTrue(isAllowedOtaDownloadUrl("https://github.com/Luis-suarez/frama/releases/download/v0.2.0/app.apk"))
+        assertTrue(isAllowedOtaDownloadUrl("http://192.168.1.20:8080/frama-arm64-v8a.apk"))
+        assertTrue(isAllowedOtaDownloadUrl("http://10.0.0.5:8080/update.apk"))
+        assertTrue(isAllowedOtaDownloadUrl("http://100.64.0.12:8080/update.apk"))
+
+        kotlin.test.assertFalse(isAllowedOtaDownloadUrl("http://example.com/frama.apk"))
+        kotlin.test.assertFalse(isAllowedOtaDownloadUrl("http://8.8.8.8/frama.apk"))
+        kotlin.test.assertFalse(isAllowedOtaDownloadUrl("http://100.100.100.200/latest/meta-data/"))
+        kotlin.test.assertFalse(isAllowedOtaDownloadUrl("http://169.254.169.254/latest/meta-data/"))
+        kotlin.test.assertFalse(isAllowedOtaDownloadUrl("http://user:pass@192.168.1.20:8080/app.apk"))
+        kotlin.test.assertFalse(isAllowedOtaDownloadUrl("file:///sdcard/app.apk"))
+    }
 }

@@ -1142,44 +1142,63 @@ class Media3PlayerEngine(
     }
 
     private fun applyAssHorizontalAvoidanceInternal(container: FrameLayout, endPaddingPx: Int) {
-        // Deduct right letterbox width first, then uniformly scale the libass canvas anchored at
-        // its left-bottom edge (`pivotX = 0f`) so bottom bilingual lines stay 100% inside the
-        // unobstructed cinema area with ZERO left-edge clipping and ZERO floating-card collision.
-        val videoW = container.width
-        val videoH = container.height
-        val aspectParent = container.parent as? View
-        val rootParent = aspectParent?.parent as? View
-        val rootW = rootParent?.width?.takeIf { it > 0 } ?: videoW
-        if (endPaddingPx <= 0 || videoW <= 0 || videoH <= 0) {
-            container.pivotX = 0f
-            container.pivotY = videoH * 0.92f
-            container.scaleX = 1f
-            container.scaleY = 1f
-            container.translationX = 0f
-            return
-        }
-        val safeGapPx = (14f * appContext.resources.displayMetrics.density).toInt()
-        val scale = computeSafeAssAvoidanceScale(
-            rootWidthPx = rootW,
-            videoWidthPx = videoW,
-            endPaddingPx = endPaddingPx,
-            safeGapPx = safeGapPx,
-        )
-        container.pivotX = 0f
-        container.pivotY = videoH * 0.92f
-        container.scaleX = scale
-        container.scaleY = scale
-        container.translationX = 0f
+        applyAssTransformInternal(container, endPaddingPx = endPaddingPx, liftFraction = currentOverlayLift)
     }
 
     private fun applyAssVerticalLiftInternal(container: FrameLayout, liftFraction: Float) {
-        val h = container.height
-        // When controls are hidden (lift <= 0.06f), keep native ASS coordinates untouched;
-        // when bottom controls are visible, lift cleanly above both the dock buttons and seekbar.
-        container.translationY = if (liftFraction > 0.06f && h > 0) {
-            -(h * liftFraction * 0.78f)
+        applyAssTransformInternal(container, endPaddingPx = currentSubtitleEndAvoidancePx, liftFraction = liftFraction)
+    }
+
+    /**
+     * Unified libass canvas geometry transform:
+     * - NEVER apply negative `translationY` that pushes top ASS signs / OP lyrics above the video top edge.
+     * - Idle full/portrait (`endPaddingPx == 0 && liftFraction <= 0.05f`): untouched 1:1 native ASS coordinates.
+     * - Right floating card open (`endPaddingPx > 0`): left-center anchor (`pivotX = 0f, pivotY = 0.5f`)
+     *   scales horizontally clear of the 300dp card without dropping top signs by 166dp.
+     * - Bottom controls visible (`endPaddingPx == 0 && liftFraction > 0.05f`): top-center anchor (`pivotY = 0f`)
+     *   gently shrinks vertically so bottom bilingual lines lift cleanly above SeekBar while top ASS signs stay
+     *   100% inside the top edge with zero clipping.
+     */
+    private fun applyAssTransformInternal(
+        container: FrameLayout,
+        endPaddingPx: Int,
+        liftFraction: Float,
+    ) {
+        val videoW = container.width
+        val videoH = container.height
+        container.translationX = 0f
+        container.translationY = 0f
+        if (videoW <= 0 || videoH <= 0) {
+            container.scaleX = 1f
+            container.scaleY = 1f
+            return
+        }
+        if (endPaddingPx > 0) {
+            val aspectParent = container.parent as? View
+            val rootParent = aspectParent?.parent as? View
+            val rootW = rootParent?.width?.takeIf { it > 0 } ?: videoW
+            val safeGapPx = (14f * appContext.resources.displayMetrics.density).toInt()
+            val scale = computeSafeAssAvoidanceScale(
+                rootWidthPx = rootW,
+                videoWidthPx = videoW,
+                endPaddingPx = endPaddingPx,
+                safeGapPx = safeGapPx,
+            )
+            container.pivotX = 0f
+            container.pivotY = videoH * 0.5f
+            container.scaleX = scale
+            container.scaleY = scale
+        } else if (liftFraction > 0.05f) {
+            val scale = (1f - liftFraction * 0.52f).coerceIn(0.76f, 0.96f)
+            container.pivotX = videoW * 0.5f
+            container.pivotY = 0f
+            container.scaleX = scale
+            container.scaleY = scale
         } else {
-            0f
+            container.pivotX = videoW * 0.5f
+            container.pivotY = videoH * 0.5f
+            container.scaleX = 1f
+            container.scaleY = 1f
         }
     }
 
@@ -1594,13 +1613,17 @@ class Media3PlayerEngine(
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
+        val hasWakeLockPermission = androidx.core.content.ContextCompat.checkSelfPermission(
+            appContext,
+            android.Manifest.permission.WAKE_LOCK,
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
         val exo = ExoPlayer.Builder(appContext, effectiveRenderersFactory)
             .setMediaSourceFactory(anonymousFactory)
             .setLoadControl(buildLoadControl(currentPreset))
             .setSeekParameters(SeekParameters.CLOSEST_SYNC)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
-            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .setWakeMode(if (hasWakeLockPermission) C.WAKE_MODE_NETWORK else C.WAKE_MODE_NONE)
             .build()
         exo.setVideoChangeFrameRateStrategy(
             if (autoFrameRateEnabled) {

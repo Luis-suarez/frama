@@ -17,17 +17,19 @@ class AndroidNetworkMonitor(
     context: Context,
     private val onNetworkRecovered: () -> Unit,
     private val onUnmeteredNetworkAvailable: (() -> Unit)?,
+    private val onMeteredNetworkEntered: (() -> Unit)? = null,
 ) {
     /** Secondary constructor preserves trailing-lambda compatibility for `:android-tv`. */
     constructor(
         context: Context,
         onNetworkRecovered: () -> Unit,
-    ) : this(context, onNetworkRecovered, null)
+    ) : this(context, onNetworkRecovered, null, null)
     private val connectivityManager =
         context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
     private val registered = AtomicBoolean(false)
     private val lastNotifyElapsedMs = AtomicLong(0L)
     private val lastUnmeteredNotifyElapsedMs = AtomicLong(0L)
+    private val lastMeteredNotifyElapsedMs = AtomicLong(0L)
     private val hadLostNetwork = AtomicBoolean(false)
     private val lastObservedMetered = AtomicBoolean(false)
 
@@ -50,6 +52,15 @@ class AndroidNetworkMonitor(
         }
     }
 
+    private fun notifyMeteredEnteredIfDebounced() {
+        val cb = onMeteredNetworkEntered ?: return
+        val now = SystemClock.elapsedRealtime()
+        val prev = lastMeteredNotifyElapsedMs.get()
+        if (now - prev >= 1_500L && lastMeteredNotifyElapsedMs.compareAndSet(prev, now)) {
+            cb()
+        }
+    }
+
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             val caps = connectivityManager?.getNetworkCapabilities(network)
@@ -58,6 +69,8 @@ class AndroidNetworkMonitor(
             val hadOutage = hadLostNetwork.getAndSet(false)
             if (isUnmetered && (hadOutage || wasMetered)) {
                 notifyUnmeteredIfDebounced()
+            } else if (!isUnmetered && !wasMetered) {
+                notifyMeteredEnteredIfDebounced()
             }
             notifyRecoveredIfDebounced(force = hadOutage || (isUnmetered && wasMetered))
         }
@@ -71,6 +84,8 @@ class AndroidNetworkMonitor(
             if (isUnmetered && (wasMetered || hadOutage)) {
                 notifyUnmeteredIfDebounced()
                 notifyRecoveredIfDebounced(force = true)
+            } else if (!isUnmetered && !wasMetered) {
+                notifyMeteredEnteredIfDebounced()
             } else if (hadOutage) {
                 notifyRecoveredIfDebounced(force = true)
             }

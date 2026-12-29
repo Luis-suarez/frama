@@ -108,6 +108,7 @@ enum class ParentalGateAction {
     DELETE_OFFLINE_RECORD,
     CONFIGURE_KIDS_LIBRARIES,
     MANAGE_PARENTAL_PIN,
+    TOGGLE_WIFI_ONLY_DOWNLOAD,
 }
 
 data class ParentalGateState(
@@ -194,6 +195,7 @@ data class MobileUiState(
     val playerLoading: Boolean = false,
     val playerError: String? = null,
     val playerErrorCanBypassCellularCap: Boolean = false,
+    val meteredPlaybackPauseNotice: Boolean = false,
     val activePlan: PlaybackPlan? = null,
     val playingOfflineRecord: OfflineDownloadRecord? = null,
     val episodeContext: EpisodePlaybackContext = EpisodePlaybackContext(),
@@ -301,6 +303,8 @@ class MobileAppStateHolder(
     private var pendingToastAction: (() -> Unit)? = null
     private var homeNeedsSilentRefresh: Boolean = false
     private var parentalChallengeCounter: Int = 0
+    private var parentalGateFailCount: Int = 0
+    private var parentalGateLockoutUntilMs: Long = 0L
 
     private data class EpisodePlayedSnapshot(
         val episodeId: String,
@@ -608,6 +612,68 @@ class MobileAppStateHolder(
         }
     }
 
+    /**
+     * Real-time Wi-Fi -> metered cellular/hotspot handoff protection:
+     * if actively streaming an online (non-offline) video under a capped cellular quality tier
+     * and the current server isn't session-exempted, immediately pause playback and present
+     * one-tap options (auto-cap downscale / original once / always original on cellular).
+     */
+    fun onMeteredNetworkEntered() {
+        val st = _uiState.value
+        if (st.route !is MobileRoute.Player || st.playingOfflineRecord != null || st.activePlan == null) return
+        if (st.playerError != null || st.meteredPlaybackPauseNotice) return
+        resolveCellularMaxBitrateBps(bypassCellularCap = false) ?: return
+        val activeTransport = playerEngine.state.value.transport
+        if (activeTransport == TransportState.IDLE || activeTransport == TransportState.ERROR) return
+        playerEngine.pause()
+        sessionController.reportPaused(true)
+        _uiState.update { it.copy(meteredPlaybackPauseNotice = true) }
+    }
+
+    fun resumePlaybackWithCellularCap() {
+        val route = _uiState.value.route as? MobileRoute.Player ?: return
+        _uiState.update { it.copy(meteredPlaybackPauseNotice = false) }
+        playItem(
+            itemId = route.itemId,
+            mediaSourceId = null,
+            bypassCellularCap = false,
+            preferOfflineCache = false,
+        )
+    }
+
+    fun resumePlaybackOriginalOnCellular() {
+        _uiState.value.activeServer?.id?.let { sessionCellularBypassServerIds += it }
+        _uiState.update { it.copy(meteredPlaybackPauseNotice = false) }
+        playerEngine.play()
+        sessionController.reportPaused(false)
+        showToast("本次继续原画播放")
+    }
+
+    fun persistOriginalCellularAndResume() {
+        updateCellularQuality(CellularQualityTier.ORIGINAL)
+        _uiState.update { it.copy(meteredPlaybackPauseNotice = false) }
+        playerEngine.play()
+        sessionController.reportPaused(false)
+        showToast("已记住：移动网络始终原画播放")
+    }
+
+    fun dismissMeteredNoticeAndExitPlayer() {
+        _uiState.update { it.copy(meteredPlaybackPauseNotice = false) }
+        exitPlayer()
+    }
+
+    fun requestToggleWifiOnlyDownload(nextEnabled: Boolean) {
+        if (_uiState.value.kidsModeActive) {
+            requestProtectedAction(
+                ParentalGateAction.TOGGLE_WIFI_ONLY_DOWNLOAD,
+                targetId = if (nextEnabled) "true" else "false",
+            )
+            return
+        }
+        updateWifiOnlyDownload(nextEnabled)
+        showToast(if (nextEnabled) "已开启仅 Wi-Fi 缓存保护" else "已允许 5G/移动网络缓存")
+    }
+
     fun requestProtectedAction(action: ParentalGateAction, targetId: String? = null) {
         val needsGate = _uiState.value.kidsModeActive || action == ParentalGateAction.MANAGE_PARENTAL_PIN
         if (!needsGate) {
@@ -642,21 +708,39 @@ class MobileAppStateHolder(
 
     fun submitParentalGateAnswer(rawAnswer: String): Boolean {
         val gate = _uiState.value.parentalGate ?: return false
+        val nowMs = System.currentTimeMillis()
+        if (nowMs < parentalGateLockoutUntilMs) {
+            val remainSec = ((parentalGateLockoutUntilMs - nowMs + 999L) / 1_000L).coerceAtLeast(1L)
+            _uiState.update {
+                it.copy(parentalGate = gate.copy(errorMessage = "尝试次数过多，请 ${remainSec} 秒后再试"))
+            }
+            return false
+        }
         val passed = if (gate.usesPin) {
             prefsStore.verifyParentalPin(rawAnswer)
         } else {
             rawAnswer.trim().toIntOrNull() == gate.expectedAnswer
         }
         if (!passed) {
+            parentalGateFailCount += 1
+            if (parentalGateFailCount >= 5) {
+                parentalGateFailCount = 0
+                parentalGateLockoutUntilMs = nowMs + 30_000L
+            }
+            val msg = if (nowMs < parentalGateLockoutUntilMs) {
+                "连续输错 5 次，请 30 秒后再试"
+            } else if (gate.usesPin) {
+                "PIN 码不正确，请重试"
+            } else {
+                "答案不对，请重新计算"
+            }
             _uiState.update {
-                it.copy(
-                    parentalGate = gate.copy(
-                        errorMessage = if (gate.usesPin) "PIN 码不正确，请重试" else "答案不对，请重新计算",
-                    ),
-                )
+                it.copy(parentalGate = gate.copy(errorMessage = msg))
             }
             return false
         }
+        parentalGateFailCount = 0
+        parentalGateLockoutUntilMs = 0L
         _uiState.update { it.copy(parentalGate = null) }
         executeProtectedAction(gate.action, gate.targetId)
         return true
@@ -674,6 +758,11 @@ class MobileAppStateHolder(
             ParentalGateAction.MANAGE_SERVERS -> openSheetInternal(MobileSheet.SERVER_SWITCHER)
             ParentalGateAction.CONFIGURE_KIDS_LIBRARIES -> openKidsLibraryAuthSheet()
             ParentalGateAction.MANAGE_PARENTAL_PIN -> openKidsLibraryAuthSheet()
+            ParentalGateAction.TOGGLE_WIFI_ONLY_DOWNLOAD -> {
+                val next = targetId == "true"
+                updateWifiOnlyDownload(next)
+                showToast(if (next) "已开启仅 Wi-Fi 缓存保护" else "已允许 5G/移动网络缓存")
+            }
             ParentalGateAction.DELETE_OFFLINE_RECORD -> {
                 if (!targetId.isNullOrBlank()) {
                     offlineManager.cancelAndDelete(targetId)
@@ -981,6 +1070,7 @@ class MobileAppStateHolder(
                 val allowedLibIds = stNow.mobileSettings.kidsAllowedLibraryIds
                 val data = if (borrowingKids && allowedLibIds.isNotEmpty()) {
                     val allowedLibs = rawData.libraries.filter { it.id in allowedLibIds }
+                    val knownLibIds = rawData.libraries.map { it.id }.toSet()
                     val allowedLibNames = allowedLibs.map { it.name }.toSet()
                     rawData.copy(
                         libraries = allowedLibs,
@@ -988,15 +1078,21 @@ class MobileAppStateHolder(
                         resumeItems = emptyList(),
                         favoriteItems = emptyList(),
                         latestSections = rawData.latestSections.filter { sec ->
-                            val title = sec.title.trim()
-                            allowedLibNames.any { libName ->
-                                val cleanLib = libName.trim()
-                                title.equals(cleanLib, ignoreCase = true) ||
-                                    title.equals("最新$cleanLib", ignoreCase = true) ||
-                                    title.equals("最新 $cleanLib", ignoreCase = true) ||
-                                    title.equals("最近添加的$cleanLib", ignoreCase = true) ||
-                                    title.equals("最近添加的 $cleanLib", ignoreCase = true) ||
-                                    title.equals("Latest $cleanLib", ignoreCase = true)
+                            // Prefer exact section/library ID matching (eliminating same-name library spoofing);
+                            // fall back to title match only if backend didn't key HomeSection.id by library id.
+                            if (sec.id in knownLibIds) {
+                                sec.id in allowedLibIds
+                            } else {
+                                val title = sec.title.trim()
+                                allowedLibNames.any { libName ->
+                                    val cleanLib = libName.trim()
+                                    title.equals(cleanLib, ignoreCase = true) ||
+                                        title.equals("最新$cleanLib", ignoreCase = true) ||
+                                        title.equals("最新 $cleanLib", ignoreCase = true) ||
+                                        title.equals("最近添加的$cleanLib", ignoreCase = true) ||
+                                        title.equals("最近添加的 $cleanLib", ignoreCase = true) ||
+                                        title.equals("Latest $cleanLib", ignoreCase = true)
+                                }
                             }
                         },
                     )
@@ -1032,6 +1128,14 @@ class MobileAppStateHolder(
     }
 
     fun selectLibrary(libraryId: String) {
+        val st = _uiState.value
+        if (st.kidsModeActive && st.kidsBorrowingPersonalServer &&
+            libraryId != ALL_LIBRARIES_SENTINEL &&
+            st.mobileSettings.kidsAllowedLibraryIds.isNotEmpty() &&
+            libraryId !in st.mobileSettings.kidsAllowedLibraryIds
+        ) {
+            return
+        }
         _uiState.update {
             it.copy(
                 selectedLibraryId = libraryId,
@@ -1064,14 +1168,14 @@ class MobileAppStateHolder(
     }
 
     fun openLibraryFavorites() {
-        val defaultLibId = _uiState.value.selectedLibraryId
-            ?: _uiState.value.homeData?.libraries?.firstOrNull()?.id
+        // Use cross-library sentinel so tapping "我的收藏 · 全部 >" displays ALL favorited movies,
+        // series, anime, and documentaries across every authorized library without dropping non-first libs!
         _uiState.update {
             it.copy(
                 route = MobileRoute.Tab(MobileTopTab.LIBRARY),
                 backStack = emptyList(),
                 activeSheet = null,
-                selectedLibraryId = defaultLibId,
+                selectedLibraryId = ALL_LIBRARIES_SENTINEL,
                 libraryFavoritesOnly = true,
                 libraryUnplayedOnly = false,
                 libraryMinYear = null,
@@ -1098,9 +1202,18 @@ class MobileAppStateHolder(
 
     fun loadLibraryItems(reset: Boolean = false) {
         val st = _uiState.value
+        val borrowingKids = st.kidsModeActive && st.kidsBorrowingPersonalServer
+        val allowedIds = st.mobileSettings.kidsAllowedLibraryIds
         val libId = st.selectedLibraryId ?: st.homeData?.libraries?.firstOrNull()?.id ?: return
+        if (borrowingKids && libId != ALL_LIBRARIES_SENTINEL && allowedIds.isNotEmpty() && libId !in allowedIds) {
+            _uiState.update { it.copy(libraryLoading = false, libraryItems = emptyList(), libraryTotalCount = 0) }
+            return
+        }
+
         val startIndex = if (reset) 0 else st.libraryItems.size
-        if (!reset && st.libraryTotalCount > 0 && st.libraryItems.size >= st.libraryTotalCount) return
+        if (libId != ALL_LIBRARIES_SENTINEL && !reset && st.libraryTotalCount > 0 && st.libraryItems.size >= st.libraryTotalCount) {
+            return
+        }
 
         val gen = libraryGen.incrementAndGet()
         scope.launch {
@@ -1109,6 +1222,60 @@ class MobileAppStateHolder(
                 if (st.libraryUnplayedOnly) add("IsUnplayed")
                 if (st.libraryFavoritesOnly) add("IsFavorite")
             }.joinToString(",").takeIf { it.isNotEmpty() }
+
+            if (libId == ALL_LIBRARIES_SENTINEL) {
+                if (!reset && st.libraryItems.isNotEmpty()) {
+                    _uiState.update { it.copy(libraryLoading = false) }
+                    return@launch
+                }
+                val targetLibs = st.homeData?.libraries.orEmpty().let { libs ->
+                    if (borrowingKids && allowedIds.isNotEmpty()) libs.filter { it.id in allowedIds } else libs
+                }
+                runCatchingCancellable {
+                    val combined = mutableListOf<MediaCard>()
+                    if (st.libraryFavoritesOnly && !st.libraryUnplayedOnly && st.libraryMinYear == null && st.libraryMaxYear == null && st.librarySelectedGenre == null) {
+                        st.homeData?.favoriteItems?.let { combined.addAll(it) }
+                    }
+                    targetLibs.take(8).forEach { lib ->
+                        val page = runCatchingCancellable {
+                            repository.getLibraryItems(
+                                LibraryQuery(
+                                    parentId = lib.id,
+                                    startIndex = 0,
+                                    limit = 40,
+                                    sortBy = st.librarySort.sortBy,
+                                    sortOrder = if (st.librarySortAscending) "Ascending" else "Descending",
+                                    filters = filterList,
+                                    minYear = st.libraryMinYear,
+                                    maxYear = st.libraryMaxYear,
+                                    genre = st.librarySelectedGenre,
+                                ),
+                            )
+                        }.getOrNull()
+                        if (page != null) combined.addAll(page.items)
+                    }
+                    combined.distinctBy { it.id }
+                }.onSuccess { merged ->
+                    if (libraryGen.get() != gen) return@launch
+                    _uiState.update {
+                        it.copy(
+                            libraryLoading = false,
+                            libraryItems = merged,
+                            libraryTotalCount = merged.size,
+                            libraryError = null,
+                        )
+                    }
+                }.onFailure { err ->
+                    if (libraryGen.get() != gen) return@launch
+                    _uiState.update {
+                        it.copy(
+                            libraryLoading = false,
+                            libraryError = redactSensitiveText(err.message ?: "片库加载失败"),
+                        )
+                    }
+                }
+                return@launch
+            }
 
             runCatchingCancellable {
                 repository.getLibraryItems(
@@ -1974,6 +2141,7 @@ class MobileAppStateHolder(
                 playerLoading = true,
                 playerError = null,
                 playerErrorCanBypassCellularCap = false,
+                meteredPlaybackPauseNotice = false,
                 playingOfflineRecord = null,
                 remoteSubtitleCandidates = emptyList(),
                 remoteSubtitleSearching = false,
@@ -2472,6 +2640,7 @@ class MobileAppStateHolder(
         _uiState.update { it.copy(lastIntroSkipPositionMs = null) }
         playerEngine.seekTo(prevMs)
         sessionController.reportSeeked(prevMs, isPaused = !playerEngine.state.value.playWhenReady)
+        checkpointOfflineInteraction(prevMs)
         showToast("已撤销跳过，回到 ${formatMobileTimeMs(prevMs)}")
     }
 
@@ -3514,6 +3683,7 @@ class MobileAppStateHolder(
     }
 
     companion object {
+        const val ALL_LIBRARIES_SENTINEL = "__all_libraries__"
         private const val KIDS_PROFILE_NAME = "儿童模式"
         private const val GITHUB_DIRECT_RELEASE_URL =
             "https://api.github.com/repos/Luis-suarez/frama/releases/latest"

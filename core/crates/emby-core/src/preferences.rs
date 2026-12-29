@@ -618,10 +618,13 @@ pub(crate) fn top_level_apk_matches_flavor(raw_apk_url: &str, preferred_abi: &st
                 .to_string()
         })
         .to_ascii_lowercase();
+    let is_mobile_asset = basename.starts_with("frama-mobile-")
+        || basename.starts_with("android-mobile-")
+        || basename.contains("-mobile-");
     if prefers_mobile {
-        basename.contains("mobile")
+        is_mobile_asset
     } else {
-        !basename.contains("mobile")
+        !is_mobile_asset
     }
 }
 

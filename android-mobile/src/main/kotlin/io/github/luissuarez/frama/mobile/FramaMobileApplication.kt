@@ -78,6 +78,9 @@ class FramaMobileApplication : Application() {
     @Volatile
     var uiNetworkRestoredListener: ((resumedDownloads: Int) -> Unit)? = null
 
+    @Volatile
+    var uiMeteredNetworkEnteredListener: (() -> Unit)? = null
+
     override fun onCreate() {
         super.onCreate()
         prefsStore = MobilePreferencesStore(applicationContext)
@@ -167,11 +170,13 @@ class FramaMobileApplication : Application() {
     fun releaseSharedPlayerResources() {
         val engine: Media3PlayerEngine?
         val controller: PlaybackSessionController?
+        val holder: MobileAppStateHolder?
         val holderScope: CoroutineScope?
         val updater: AndroidAppUpdater?
         synchronized(playerLock) {
             engine = sharedPlayerEngine
             controller = sharedSessionController
+            holder = sharedStateHolder
             holderScope = sharedStateHolderScope
             updater = sharedAppUpdater
             sharedPlayerEngine = null
@@ -180,6 +185,8 @@ class FramaMobileApplication : Application() {
             sharedStateHolderScope = null
             sharedAppUpdater = null
         }
+        // Flush active offline playback progress & Stopped sync BEFORE cancelling holderScope / releasing engine.
+        holder?.checkpointActiveOfflineProgress(markStopped = true, flushIfOnline = true)
         holderScope?.cancel()
         updater?.cancel()
         MobilePlaybackServiceBridge.setKeepAliveForAudioTransition(false)
@@ -268,6 +275,11 @@ class FramaMobileApplication : Application() {
                             applicationMainScope.launch {
                                 uiNetworkRestoredListener?.invoke(resumed)
                             }
+                        }
+                    },
+                    onMeteredNetworkEntered = {
+                        applicationMainScope.launch {
+                            uiMeteredNetworkEnteredListener?.invoke()
                         }
                     },
                 ).also { it.start() }

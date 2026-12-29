@@ -230,13 +230,18 @@ class MobileUnitTests {
     }
 
     @Test
-    fun parentalPinHashIsDeterministicAndDistinctPerPin() {
+    fun parentalPinHashUsesRandomSaltedPbkdf2AndVerifiesAccurately() {
         val h1 = MobilePreferencesStore.hashParentalPin("2580")
         val h2 = MobilePreferencesStore.hashParentalPin("2580")
         val h3 = MobilePreferencesStore.hashParentalPin("1234")
-        assertEquals(64, h1.length)
-        assertEquals(h1, h2)
+        assertTrue(h1.startsWith("pbkdf2_v2:"))
+        assertTrue(h2.startsWith("pbkdf2_v2:"))
+        assertTrue(h1 != h2, "Distinct random salts must yield distinct PBKDF2 hashes")
         assertTrue(h1 != h3)
+        assertTrue(MobilePreferencesStore.verifyParentalPinHash("2580", h1))
+        assertTrue(MobilePreferencesStore.verifyParentalPinHash("2580", h2))
+        assertFalse(MobilePreferencesStore.verifyParentalPinHash("1234", h1))
+        assertTrue(MobilePreferencesStore.verifyParentalPinHash("1234", h3))
     }
 
     @Test

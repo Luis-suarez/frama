@@ -250,7 +250,7 @@ private fun SettingsGroupCard(
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
                 text = title,
@@ -1791,9 +1791,7 @@ private fun OfflineManagerSheetContent(
             modifier = Modifier
                 .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
                 .clickable {
-                    val next = !wifiOnly
-                    stateHolder.updateWifiOnlyDownload(next)
-                    stateHolder.showToast(if (next) "已开启仅 Wi-Fi 缓存保护" else "已允许 5G/移动网络缓存")
+                    stateHolder.requestToggleWifiOnlyDownload(!wifiOnly)
                 }
                 .semantics {
                     role = Role.Switch

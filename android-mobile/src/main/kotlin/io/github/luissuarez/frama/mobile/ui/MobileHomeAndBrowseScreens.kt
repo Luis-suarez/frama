@@ -433,17 +433,19 @@ fun MobileHomeScreen(
             )
         }
 
-        // Tablet subtle bottom Taskbar fade guard so scrolling shelves never harshly collide with OS icons
+        // Tablet bottom Taskbar collision guard: opaque obsidian below the Taskbar top edge so
+        // scrolling shelf titles gently fade out BEFORE touching OS Taskbar icons (zero harsh white seam).
         if (isTablet && navBottom > 0.dp) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .height(navBottom + 16.dp)
+                    .height(navBottom + 28.dp)
                     .background(
                         Brush.verticalGradient(
                             0.0f to Color.Transparent,
-                            0.65f to Color(0xCC070709),
+                            0.24f to Color(0xCC070709),
+                            0.36f to MobileTokens.Bg,
                             1.0f to MobileTokens.Bg,
                         ),
                     ),
@@ -944,6 +946,14 @@ fun MobileLibraryScreen(
                     .padding(horizontal = horizontalPad),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (libraries.size > 1 || uiState.selectedLibraryId == MobileAppStateHolder.ALL_LIBRARIES_SENTINEL) {
+                    val allSelected = uiState.selectedLibraryId == MobileAppStateHolder.ALL_LIBRARIES_SENTINEL
+                    FilterChipButton(
+                        label = "全部",
+                        selected = allSelected,
+                        onClick = { onSelectLibrary(MobileAppStateHolder.ALL_LIBRARIES_SENTINEL) },
+                    )
+                }
                 libraries.forEach { lib ->
                     val selected = lib.id == uiState.selectedLibraryId
                     FilterChipButton(

@@ -52,10 +52,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -197,6 +200,8 @@ fun FramaMobileApp(
                 }
                 Row(
                     modifier = toastModifier
+                        .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
+                        .semantics { liveRegion = LiveRegionMode.Polite }
                         .clip(RoundedCornerShape(999.dp))
                         .background(if (uiState.toastIsError) Color(0xFF2A1014) else Color(0xFF181822))
                         .border(
@@ -264,10 +269,12 @@ private fun ParentalGateDialog(
         ParentalGateAction.DELETE_OFFLINE_RECORD -> "家长验证 · 删除离线缓存"
         ParentalGateAction.CONFIGURE_KIDS_LIBRARIES -> "家长验证 · 授权儿童片库"
         ParentalGateAction.MANAGE_PARENTAL_PIN -> "家长验证 · 管理家长锁 PIN"
+        ParentalGateAction.TOGGLE_WIFI_ONLY_DOWNLOAD -> "家长验证 · 修改移动网络缓存策略"
     }
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .semantics { paneTitle = title }
             .testTag("parental_gate_dialog"),
         contentAlignment = Alignment.Center,
     ) {
@@ -652,29 +659,46 @@ private fun TabletNavigationRail(
             }
         }
 
-        // Bottom space switcher button (Personal / Kids Mode)
-        Box(
+        // Bottom space switcher button with unmistakable shield icon + label so users never confuse it with Personal Center
+        Column(
             modifier = Modifier
-                .size(48.dp)
-                .clip(CircleShape)
-                .background(MobileTokens.SurfaceElevated)
-                .border(
-                    1.dp,
-                    if (uiState.kidsModeActive) Color(0x8CF5C542) else MobileTokens.HairlineSubtle,
-                    CircleShape,
-                )
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 56.dp)
+                .clip(RoundedCornerShape(14.dp))
                 .clickable(onClick = onToggleKidsMode)
                 .testTag("tablet_kids_toggle")
                 .semantics {
-                    contentDescription = if (uiState.kidsModeActive) "退出儿童模式" else "切换儿童模式"
-                },
-            contentAlignment = Alignment.Center,
+                    role = Role.Button
+                    contentDescription = if (uiState.kidsModeActive) "退出儿童模式" else "进入儿童模式"
+                }
+                .padding(vertical = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
         ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(if (uiState.kidsModeActive) Color(0x26F5C542) else MobileTokens.SurfaceElevated)
+                    .border(
+                        1.dp,
+                        if (uiState.kidsModeActive) Color(0x8CF5C542) else MobileTokens.HairlineSubtle,
+                        CircleShape,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                MobileVectorIcon(
+                    MobileIcon.SHIELD,
+                    if (uiState.kidsModeActive) MobileTokens.AccentGold else MobileTokens.TextSecondary,
+                    size = 18.dp,
+                )
+            }
+            Spacer(Modifier.height(3.dp))
             Text(
-                text = if (uiState.kidsModeActive) "童" else "我",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = if (uiState.kidsModeActive) MobileTokens.AccentGold else MobileTokens.TextPrimary,
+                text = if (uiState.kidsModeActive) "退出童锁" else "儿童模式",
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium,
+                color = if (uiState.kidsModeActive) MobileTokens.AccentGold else MobileTokens.TextMuted,
                 maxLines = 1,
             )
         }

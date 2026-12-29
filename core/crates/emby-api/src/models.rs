@@ -1299,17 +1299,23 @@ pub fn select_apk_asset<'a>(
         return None;
     }
 
+    let is_mobile_apk_name = |name: &str| {
+        let low = name.to_ascii_lowercase();
+        low.starts_with("frama-mobile-")
+            || low.starts_with("android-mobile-")
+            || low.contains("-mobile-")
+    };
     let apks: Vec<&GithubReleaseAssetDto> = match wanted_flavor {
         Some("mobile") => all_apks
             .into_iter()
-            .filter(|a| a.name.to_ascii_lowercase().contains("mobile"))
+            .filter(|a| is_mobile_apk_name(&a.name))
             .collect(),
         // Legacy Android TV clients omit the flavor prefix and pass raw ABI (e.g. "arm64-v8a").
         // Strictly exclude mobile APKs with ZERO fallback so a mobile-only release can never
         // overwrite an Android TV installation with the same applicationId.
         _ => all_apks
             .into_iter()
-            .filter(|a| !a.name.to_ascii_lowercase().contains("mobile"))
+            .filter(|a| !is_mobile_apk_name(&a.name))
             .collect(),
     };
     if apks.is_empty() {

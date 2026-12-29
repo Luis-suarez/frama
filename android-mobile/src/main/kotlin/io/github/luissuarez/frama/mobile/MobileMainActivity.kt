@@ -225,6 +225,9 @@ class MobileMainActivity : ComponentActivity() {
                     app.uiNetworkRestoredListener = { resumedDownloads ->
                         stateHolder?.onNetworkRestored(alreadyResumedDownloads = resumedDownloads)
                     }
+                    app.uiMeteredNetworkEnteredListener = {
+                        stateHolder?.onMeteredNetworkEntered()
+                    }
                     val controller = app.getOrCreateSessionController(repo, engine)
                         .also { sessionController = it }
                     val (holder, isFreshHolder) = app.getOrCreateStateHolder(
@@ -328,10 +331,23 @@ class MobileMainActivity : ComponentActivity() {
                             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                             setImmersiveSystemBars(true)
                         } else {
-                            // Hold portrait cleanly until user leaves player or taps fullscreen again
-                            // so holding the phone horizontally never snaps back into landscape 350ms later.
                             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                             setImmersiveSystemBars(false)
+                            // Briefly hold portrait to prevent immediate snap-back while user holds phone
+                            // tilted, then unlock back to sensor-unspecified after 1.5s so auto-rotate works again.
+                            window.decorView.postDelayed(
+                                {
+                                    val cur = stateHolder?.uiState?.value
+                                    if (!isDestroyed && !isFinishing &&
+                                        cur?.route is MobileRoute.Player &&
+                                        !cur.screenLocked &&
+                                        requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                                    ) {
+                                        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                                    }
+                                },
+                                1_500L,
+                            )
                         }
                     },
                     onRequestEnterPip = { enterMobilePipIfEligible() },
@@ -426,6 +442,7 @@ class MobileMainActivity : ComponentActivity() {
         runCatching { unregisterReceiver(pipActionReceiver) }
         val app = application as FramaMobileApplication
         app.uiNetworkRestoredListener = null
+        app.uiMeteredNetworkEnteredListener = null
         lanDiscovery?.close()
         lanDiscovery = null
 
@@ -467,10 +484,19 @@ class MobileMainActivity : ComponentActivity() {
         val holder = stateHolder ?: return
         val st = holder.uiState.value
         if (st.route !is MobileRoute.Player) return
-        // Re-enable video decoding when entering PiP from Audio-Only mode so the floating window
-        // never renders a solid black box.
+        // Re-enable video decoding when entering PiP from Audio-Only mode and allow a brief frame
+        // settle window so the floating PiP surface avoids an initial solid-black flash.
         if (st.audioOnlyMode) {
             holder.toggleAudioOnlyMode()
+            window.decorView.postDelayed(
+                {
+                    if (!isDestroyed && !isFinishing && stateHolder?.uiState?.value?.route is MobileRoute.Player) {
+                        runCatching { enterPictureInPictureMode(buildPipParams(forceDisable = false)) }
+                    }
+                },
+                120L,
+            )
+            return
         }
         runCatching {
             enterPictureInPictureMode(buildPipParams(forceDisable = false))
