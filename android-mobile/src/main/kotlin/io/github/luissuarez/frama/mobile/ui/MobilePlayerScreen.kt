@@ -46,7 +46,6 @@ import androidx.compose.foundation.layout.systemGestures
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -1728,75 +1727,68 @@ private fun PortraitPlayerCompanionPanel(
         }
 
         item(key = "portrait_quick_actions") {
+            val quickActionsScroll = rememberScrollState()
             Box(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
-                LazyRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 36.dp),
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(quickActionsScroll)
+                        .padding(start = 16.dp, end = 36.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    item(key = "act_tracks") {
-                        MobileTonalButton(
-                            text = "音轨(${tracks.audioTracks.size})·字幕(${tracks.subtitleTracks.size})",
-                            icon = MobileIcon.SUBTITLE,
-                            onClick = { stateHolder.openSheet(MobileSheet.PLAYER_TRACKS) },
-                        )
-                    }
-                    item(key = "act_speed") {
-                        MobileTonalButton(
-                            text = "倍速·定时",
-                            icon = MobileIcon.SPEED,
-                            onClick = { stateHolder.openSheet(MobileSheet.PLAYER_SPEED_SLEEP) },
-                        )
-                    }
-                    item(key = "act_aspect") {
-                        MobileTonalButton(
-                            text = uiState.aspectMode.label,
-                            icon = MobileIcon.ASPECT,
-                            activeColor = if (uiState.aspectMode != VideoAspectMode.FIT) MobileTokens.AccentGold else null,
-                            onClick = {
-                                val entries = VideoAspectMode.entries
-                                val next = entries[(entries.indexOf(uiState.aspectMode) + 1) % entries.size]
-                                stateHolder.setAspectMode(next)
-                                stateHolder.showToast("画面比例：${next.label}")
-                            },
-                        )
-                    }
-                    item(key = "act_audio_only") {
-                        MobileTonalButton(
-                            text = if (uiState.audioOnlyMode) "恢复画面" else "后台听剧",
-                            icon = MobileIcon.HEADPHONES,
-                            activeColor = if (uiState.audioOnlyMode) MobileTokens.AccentGold else null,
-                            onClick = stateHolder::toggleAudioOnlyMode,
-                        )
-                    }
-                    item(key = "act_local_sub") {
-                        MobileTonalButton(
-                            text = "导入本地字幕",
-                            icon = MobileIcon.FOLDER_OPEN,
-                            onClick = onPickLocalSubtitle,
-                        )
-                    }
-                    item(key = "act_diag") {
-                        MobileTonalButton(
-                            text = "播放详情",
-                            icon = MobileIcon.INFO,
-                            onClick = { stateHolder.openSheet(MobileSheet.PLAYER_DIAGNOSTICS) },
-                        )
-                    }
+                    MobileTonalButton(
+                        text = "音轨(${tracks.audioTracks.size})·字幕(${tracks.subtitleTracks.size})",
+                        icon = MobileIcon.SUBTITLE,
+                        onClick = { stateHolder.openSheet(MobileSheet.PLAYER_TRACKS) },
+                    )
+                    MobileTonalButton(
+                        text = "倍速·定时",
+                        icon = MobileIcon.SPEED,
+                        onClick = { stateHolder.openSheet(MobileSheet.PLAYER_SPEED_SLEEP) },
+                    )
+                    MobileTonalButton(
+                        text = uiState.aspectMode.label,
+                        icon = MobileIcon.ASPECT,
+                        activeColor = if (uiState.aspectMode != VideoAspectMode.FIT) MobileTokens.AccentGold else null,
+                        onClick = {
+                            val entries = VideoAspectMode.entries
+                            val next = entries[(entries.indexOf(uiState.aspectMode) + 1) % entries.size]
+                            stateHolder.setAspectMode(next)
+                            stateHolder.showToast("画面比例：${next.label}")
+                        },
+                    )
+                    MobileTonalButton(
+                        text = if (uiState.audioOnlyMode) "恢复画面" else "后台听剧",
+                        icon = MobileIcon.HEADPHONES,
+                        activeColor = if (uiState.audioOnlyMode) MobileTokens.AccentGold else null,
+                        onClick = stateHolder::toggleAudioOnlyMode,
+                    )
+                    MobileTonalButton(
+                        text = "导入本地字幕",
+                        icon = MobileIcon.FOLDER_OPEN,
+                        onClick = onPickLocalSubtitle,
+                    )
+                    MobileTonalButton(
+                        text = "播放详情",
+                        icon = MobileIcon.INFO,
+                        onClick = { stateHolder.openSheet(MobileSheet.PLAYER_DIAGNOSTICS) },
+                    )
                 }
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .width(36.dp)
-                        .fillMaxHeight()
-                        .background(
-                            Brush.horizontalGradient(
-                                0.0f to Color.Transparent,
-                                0.58f to MobileTokens.Bg.copy(alpha = 0.78f),
-                                1.0f to MobileTokens.Bg,
+                if (quickActionsScroll.canScrollForward) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .width(36.dp)
+                            .fillMaxHeight()
+                            .background(
+                                Brush.horizontalGradient(
+                                    0.0f to Color.Transparent,
+                                    0.58f to MobileTokens.Bg.copy(alpha = 0.78f),
+                                    1.0f to MobileTokens.Bg,
+                                ),
                             ),
-                        ),
-                )
+                    )
+                }
             }
         }
 
