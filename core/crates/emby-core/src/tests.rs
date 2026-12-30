@@ -2234,6 +2234,7 @@ async fn plex_login_exchanges_account_token_for_server_token_and_immutable_user_
         last_endpoint_probe: Mutex::new(HashMap::new()),
         recent_item_details: Mutex::new(HashMap::new()),
         kids_readonly_borrow: std::sync::atomic::AtomicBool::new(false),
+        profile_switch_lock: tokio::sync::Mutex::new(()),
         offline_flush_lock: tokio::sync::Mutex::new(()),
     };
 
@@ -7320,11 +7321,14 @@ async fn offline_cached_progress_and_online_session_share_monotonic_seq_and_kids
         )
         .route(
             "/Users/AuthenticateByName",
-            post(|| async {
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let is_second = body.get("Username").and_then(|v| v.as_str()) == Some("alice-second");
+                let uid = if is_second { "u-seq-2" } else { "u-seq" };
+                let uname = if is_second { "alice-second" } else { "viewer" };
                 Json(serde_json::json!({
                     "AccessToken": "tok-seq",
                     "ServerId": "emby-seq-srv",
-                    "User": { "Id": "u-seq", "Name": "viewer" }
+                    "User": { "Id": uid, "Name": uname }
                 }))
             }),
         )
@@ -7522,6 +7526,66 @@ async fn offline_cached_progress_and_online_session_share_monotonic_seq_and_kids
         "Kids read-only borrow mode must leave parent resume progress untouched"
     );
     assert_eq!(plan3.custom_intro_end_ms, None);
+
+    // 4. Atomic multi-server Kids readonly borrow:
+    //    Personal space has 2 servers (srv1 & srv2; active = srv2). Entering atomic Kids readonly
+    //    borrow for non-active srv1 MUST succeed without self-locking, activate srv1, and enforce
+    //    read-only protection; requesting a nonexistent server MUST roll back to Kids profile.
+    let srv2 = core
+        .add_and_login_server(ServerLoginInput {
+            server_kind: ServerKind::Jellyfin,
+            server_url: srv.base_url.clone(),
+            username: "alice-second".into(),
+            password: "pw".into(),
+            display_name: Some("Second Server".into()),
+            proxy_url: None,
+        })
+        .await
+        .unwrap();
+    assert_ne!(srv.id, srv2.id);
+    let profiles = core.list_profiles().await.unwrap();
+    let personal_id = profiles.iter().find(|p| p.is_active).unwrap().id.clone();
+    let kids_prof = core.create_profile("儿童模式".into()).await.unwrap();
+    core.switch_profile(kids_prof.id.clone()).await.unwrap();
+
+    // Missing server fails closed, rolls back to Kids profile, and releases borrow lock.
+    let missing_borrow = core
+        .enter_kids_readonly_borrow(
+            personal_id.clone(),
+            "nonexistent-srv".into(),
+            kids_prof.id.clone(),
+        )
+        .await;
+    assert!(missing_borrow.is_err());
+    assert_eq!(
+        core.list_profiles()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.is_active)
+            .unwrap()
+            .id,
+        kids_prof.id
+    );
+
+    // Valid non-active personal server srv succeeds atomically with readonly lock armed.
+    let borrowed_servers = core
+        .enter_kids_readonly_borrow(personal_id.clone(), srv.id.clone(), kids_prof.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        borrowed_servers
+            .iter()
+            .find(|s| s.is_active)
+            .map(|s| s.id.as_str()),
+        Some(srv.id.as_str()),
+        "atomic kids borrow must activate authorized non-active server srv"
+    );
+    assert!(
+        core.switch_active_server(srv2.id.clone()).await.is_err(),
+        "subsequent switch_active_server must remain blocked while readonly borrow is armed"
+    );
+    core.set_kids_readonly_borrow_mode(false);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -7870,6 +7934,260 @@ async fn ios_mkv_remux_offline_download_and_inflight_kids_borrow_aborts_offline_
         0,
         "zero playback POSTs allowed after Kids switch!"
     );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn offline_source_picker_inherits_series_remembered_lightweight_version_and_skip_markers() {
+    use crate::apple_playback::pick_offline_media_source_dto;
+    use crate::session::resolve_effective_skip_markers;
+    use emby_api::{ChapterDto, MediaSourceDto};
+
+    let sample_source = |id: &str, name: &str, bitrate: u64, container: &str| MediaSourceDto {
+        id: id.to_string(),
+        name: Some(name.to_string()),
+        container: Some(container.to_string()),
+        bitrate: Some(bitrate),
+        run_time_ticks: Some(27_000_000_000),
+        supports_direct_play: true,
+        supports_direct_stream: true,
+        supports_transcoding: true,
+        ..Default::default()
+    };
+
+    let sources = vec![
+        sample_source("src-4k", "4K REMUX 原盘", 65_000_000, "mkv"),
+        sample_source("src-1080", "1080p 轻量版", 6_000_000, "mkv"),
+    ];
+    let series_mem = emby_store::PlaybackTrackMemoryRecord {
+        server_id: "srv-1".to_string(),
+        scope_key: "series:1".to_string(),
+        media_source_id: Some("ep1-src-1080".to_string()),
+        media_source_name: Some("1080p 轻量版".to_string()),
+        media_source_badge: None,
+        audio_language: None,
+        audio_label: None,
+        audio_codec: None,
+        audio_track_index: None,
+        subtitle_mode: None,
+        subtitle_language: None,
+        subtitle_label: None,
+        subtitle_codec: None,
+        subtitle_track_index: None,
+        subtitle_external_id: None,
+        updated_at: 0,
+    };
+    let picked = pick_offline_media_source_dto(&sources, None, None, Some(&series_mem), false)
+        .expect("should pick remembered lightweight source");
+    assert_eq!(picked.id, "src-1080");
+
+    let chapters = vec![
+        ChapterDto {
+            start_position_ticks: 0,
+            name: Some("Intro".to_string()),
+        },
+        ChapterDto {
+            start_position_ticks: 900_000_000,
+            name: Some("Part 1".to_string()),
+        },
+        ChapterDto {
+            start_position_ticks: 24_000_000_000,
+            name: Some("Credits".to_string()),
+        },
+    ];
+    let markers = resolve_effective_skip_markers(&chapters, Some(2_700_000), None, None);
+    assert_eq!(markers.intro_start_ms, Some(0));
+    assert_eq!(markers.intro_end_ms, Some(90_000));
+    assert_eq!(markers.outro_start_ms, Some(2_400_000));
+}
+
+#[test]
+fn resolve_update_route_labels_official_github_releases_accurately() {
+    use crate::preferences::{resolve_update_route, GITHUB_LATEST_RELEASE_URL};
+
+    let (_, proxy, label) = resolve_update_route(Some(GITHUB_LATEST_RELEASE_URL)).unwrap();
+    assert!(proxy.is_none());
+    assert_eq!(label, "GitHub Releases");
+
+    let (_, custom_proxy, custom_label) =
+        resolve_update_route(Some("http://192.168.1.10:8080/update/latest.json")).unwrap();
+    assert!(custom_proxy.is_none());
+    assert_eq!(custom_label, "局域网 / 自定义源");
+}
+
+#[tokio::test]
+async fn kids_readonly_borrow_preserves_lock_on_nested_failure_guards_profile_switch_and_scopes_search(
+) {
+    let app = Router::new()
+        .route(
+            "/System/Info/Public",
+            get(|| async {
+                Json(serde_json::json!({
+                    "Id": "emby-kids-atom",
+                    "ServerName": "Atomic Kids Cinema",
+                    "Version": "4.8.10"
+                }))
+            }),
+        )
+        .route(
+            "/Users/AuthenticateByName",
+            post(|| async {
+                Json(serde_json::json!({
+                    "AccessToken": "tok-kids-atom",
+                    "ServerId": "emby-kids-atom",
+                    "User": { "Id": "u-atom", "Name": "parent" }
+                }))
+            }),
+        )
+        .route(
+            "/Users/u-atom/Views",
+            get(|| async {
+                Json(serde_json::json!({
+                    "Items": [
+                        { "Id": "lib-kids", "Name": "儿童动画", "CollectionType": "tvshows" },
+                        { "Id": "lib-adult", "Name": "成人悬疑", "CollectionType": "movies" }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/Users/u-atom/Items",
+            get(|uri: axum::http::Uri| async move {
+                let query = uri.query().unwrap_or("");
+                let items = if query.contains("ParentId=lib-kids") {
+                    serde_json::json!([{
+                        "Id": "kid-anime-1",
+                        "Name": "小熊星际冒险",
+                        "Type": "Series"
+                    }])
+                } else {
+                    serde_json::json!([{
+                        "Id": "adult-thriller-1",
+                        "Name": "小熊午夜迷案",
+                        "Type": "Movie"
+                    }])
+                };
+                Json(serde_json::json!({ "Items": items, "TotalRecordCount": 1 }))
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = std::env::temp_dir().join(format!(
+        "frama-kids-atomic-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let core = EmbyCore::new(
+        tmp.to_string_lossy().into_owned(),
+        DeviceInfo {
+            client_name: "Frama".into(),
+            device_name: "Pixel 7".into(),
+            device_id: "dev-kids-atom".into(),
+            app_version: core_version(),
+        },
+    )
+    .unwrap();
+
+    let personal_srv = core
+        .add_and_login_server(ServerLoginInput {
+            server_kind: ServerKind::Emby,
+            server_url: format!("http://{addr}"),
+            username: "parent".into(),
+            password: "pw".into(),
+            display_name: Some("主空间服".into()),
+            proxy_url: None,
+        })
+        .await
+        .unwrap();
+    let profiles = core.list_profiles().await.unwrap();
+    let personal_prof = profiles[0].id.clone();
+    let kids_prof = core.create_profile("儿童空间".into()).await.unwrap();
+    core.switch_profile(kids_prof.id.clone()).await.unwrap();
+
+    // 1. Read-only parent library lookup MUST NOT mutate SQLite active_profile!
+    let snap = core
+        .list_profile_home_libraries(personal_prof.clone())
+        .await
+        .unwrap()
+        .expect("should resolve personal libraries without switching active profile");
+    assert_eq!(snap.server_id, personal_srv.id);
+    assert_eq!(snap.libraries.len(), 2);
+    let active_after_peek = core
+        .list_profiles()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.is_active)
+        .unwrap();
+    assert_eq!(
+        active_after_peek.id, kids_prof.id,
+        "list_profile_home_libraries MUST keep kids profile active"
+    );
+
+    // 2. Enter atomic read-only borrow
+    let borrowed = core
+        .enter_kids_readonly_borrow(
+            personal_prof.clone(),
+            personal_srv.id.clone(),
+            kids_prof.id.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(borrowed
+        .iter()
+        .any(|s| s.is_active && s.id == personal_srv.id));
+    assert!(core.is_kids_readonly_borrow());
+
+    // 3. Uncontrolled switch_profile MUST be blocked while borrow lock is active
+    assert!(
+        core.switch_profile(kids_prof.id.clone()).await.is_err(),
+        "switch_profile must be rejected while kids_readonly_borrow is active"
+    );
+
+    // 4. Nested/concurrent failed enter_kids_readonly_borrow MUST roll back SQLite tx AND keep lock = true
+    assert!(core
+        .enter_kids_readonly_borrow(
+            personal_prof.clone(),
+            "non-existent-server-id".into(),
+            kids_prof.id.clone(),
+        )
+        .await
+        .is_err());
+    assert!(
+        core.is_kids_readonly_borrow(),
+        "failed nested enter_kids_readonly_borrow MUST NOT clear active borrow lock!"
+    );
+    assert!(
+        core.switch_active_server(personal_srv.id.clone())
+            .await
+            .is_err(),
+        "personal server writes must remain blocked after nested failure"
+    );
+
+    // 5. Server-side ParentId-scoped search stays strictly inside authorized library
+    let results = core
+        .search_items_in_library("小熊".into(), "lib-kids".into(), 20, None)
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].id, "kid-anime-1");
+
+    // 6. Atomic exit_kids_readonly_borrow switches back to kids profile and clears lock
+    let exited = core
+        .exit_kids_readonly_borrow(kids_prof.id.clone())
+        .await
+        .unwrap();
+    assert_eq!(exited.id, kids_prof.id);
+    assert!(!core.is_kids_readonly_borrow());
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -6,6 +6,7 @@ import io.github.luissuarez.frama.domain.EmbyRepository
 import io.github.luissuarez.frama.domain.FramaError
 import io.github.luissuarez.frama.domain.ServerProfile
 import io.github.luissuarez.frama.domain.UserProfile
+import kotlinx.coroutines.CancellationException
 
 const val MIN_CONFIG_TRANSFER_PASSPHRASE_LENGTH = 6
 const val MAX_USER_PROFILE_NAME_LENGTH = 24
@@ -47,8 +48,13 @@ class ProfileSessionCoordinator(
         val active = repository.switchProfile(profileId)
         val profiles = repository.listProfiles()
         val servers = repository.listServers()
-        val preferences = runCatching { repository.getAppPreferences() }
-            .getOrDefault(AppPreferences())
+        val preferences = try {
+            repository.getAppPreferences()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            AppPreferences()
+        }
         return ProfileSwitchOutcome(
             activeProfile = active,
             profiles = profiles,

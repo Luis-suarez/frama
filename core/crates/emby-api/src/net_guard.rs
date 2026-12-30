@@ -1,9 +1,14 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+fn is_alibaba_metadata_ipv4(v4: Ipv4Addr) -> bool {
+    v4.octets() == [100, 100, 100, 200]
+}
+
 fn is_ipv4_always_blocked(v4: Ipv4Addr) -> bool {
     let a = v4.octets()[0];
     a == 0
         || v4.is_link_local()
+        || is_alibaba_metadata_ipv4(v4)
         || v4.is_broadcast()
         || v4.is_multicast()
         || v4.is_documentation()
@@ -14,6 +19,7 @@ fn is_ipv4_non_zero_restricted(v4: Ipv4Addr) -> bool {
     let a = v4.octets()[0];
     v4.is_loopback()
         || v4.is_link_local()
+        || is_alibaba_metadata_ipv4(v4)
         || v4.is_broadcast()
         || v4.is_multicast()
         || v4.is_documentation()
@@ -205,7 +211,8 @@ pub fn is_private_lan_ip(ip: IpAddr) -> bool {
     match canonicalize_ip_addr(ip) {
         IpAddr::V4(v4) => {
             let [a, b, _, _] = v4.octets();
-            v4.is_private() || (a == 100 && (64..=127).contains(&b))
+            !is_alibaba_metadata_ipv4(v4)
+                && (v4.is_private() || (a == 100 && (64..=127).contains(&b)))
         }
         IpAddr::V6(v6) => {
             let seg = v6.segments();
@@ -606,6 +613,7 @@ pub fn is_system_proxied_dns_ip_blocked(
             if v4.is_broadcast()
                 || v4.is_multicast()
                 || v4.is_documentation()
+                || is_alibaba_metadata_ipv4(v4)
                 || v4.octets()[0] >= 240
                 || (v4.octets()[0] == 0 && v4 != Ipv4Addr::UNSPECIFIED) =>
         {
@@ -916,6 +924,8 @@ mod tests {
             "127.0.0.1",
             "::1",
             "169.254.169.254",
+            "100.100.100.200",
+            "::ffff:100.100.100.200",
             "fe80::1",
             "192.168.1.1",
             "10.8.0.1",
@@ -927,6 +937,13 @@ mod tests {
                 "Expected {blocked} to stay blocked even under system HTTP proxy"
             );
         }
+        assert!(is_always_blocked_cross_origin_ip(
+            "100.100.100.200".parse().unwrap()
+        ));
+        assert!(is_always_blocked_cross_origin_ip(
+            "::ffff:100.100.100.200".parse().unwrap()
+        ));
+        assert!(!is_private_lan_ip("100.100.100.200".parse().unwrap()));
     }
 
     #[test]

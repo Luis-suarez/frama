@@ -37,6 +37,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -242,6 +243,93 @@ class PlaybackSessionControllerTest {
         assertEquals(true, events.last().isPaused)
     }
 
+    @Test
+    fun resolvePlaybackManagedWithMaxBitrateForwardsLimitAndRevokesOnCancellation() = runTest {
+        val events = mutableListOf<PlaybackEventInput>()
+        val revoked = mutableListOf<String>()
+        val recordedBitrates = mutableListOf<Long?>()
+        val cellularPlan = PlaybackPlan(
+            itemId = "m-5g",
+            title = "5G Limited",
+            streamUrl = "https://emby.example/5g",
+            playSessionId = "ps-5g",
+            mediaSourceId = "src-5g",
+            serverId = "srv-a",
+            clientSessionId = "cid-5g-cancel",
+            relayStreamUrl = "http://127.0.0.1:45001/r/0123456789abcdef0123456789abcdef",
+        )
+        val repo = FakeRecordingRepository(
+            events = events,
+            revokedSessions = revoked,
+            delayedPlanToResolve = cellularPlan,
+            resolveDelayMs = 100L,
+            recordedBitrates = recordedBitrates,
+        )
+        val engine = FakePlayerEngine()
+        val controller = PlaybackSessionController(repo, engine, this)
+
+        val job = launch {
+            controller.resolvePlaybackManaged("m-5g", null, maxBitrateBps = 8_000_000L)
+        }
+        testScheduler.advanceTimeBy(25L)
+        job.cancel()
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(listOf<Long?>(8_000_000L), recordedBitrates)
+        assertEquals(listOf("cid-5g-cancel"), revoked)
+    }
+
+    @Test
+    fun abandonSessionAfterManualPlayedSuppressesStoppedAndRevokesRelayOnRelease() = runTest {
+        val events = mutableListOf<PlaybackEventInput>()
+        val revoked = mutableListOf<String>()
+        val plan = PlaybackPlan(
+            itemId = "m-watched",
+            title = "Watched Movie",
+            streamUrl = "https://emby.example/watched",
+            playSessionId = "ps-watched",
+            mediaSourceId = "src-1",
+            serverId = "srv-a",
+            clientSessionId = "cid-watched-1",
+            relayStreamUrl = "http://127.0.0.1:45001/r/0123456789abcdef0123456789abcdef",
+        )
+        val repo = FakeRecordingRepository(events = events, revokedSessions = revoked)
+        val engine = FakePlayerEngine()
+        val controller = PlaybackSessionController(repo, engine, this)
+
+        controller.startSession(plan, startPositionMs = 0L)
+        engine.simulatedPositionMs = 900_000L
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(PlaybackEventKind.START), events.map { it.kind })
+
+        // User marks the active item as watched: abandon session without emitting STOPPED(900s).
+        controller.abandonSessionAfterManualPlayed(releaseEngine = false)
+        assertTrue(controller.isSessionTerminated())
+        controller.reportPeriodicProgress(isPaused = false)
+        controller.reportPaused(isPaused = true)
+        controller.finishSession(releaseEngine = false)
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(PlaybackEventKind.START), events.map { it.kind })
+        assertEquals(emptyList(), revoked)
+
+        // Exiting the player still releases the engine & revokes loopback relay WITHOUT sending STOPPED.
+        controller.finishSession(releaseEngine = true)
+        controller.awaitFinalization()
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(PlaybackEventKind.START), events.map { it.kind })
+        assertEquals(listOf("cid-watched-1"), revoked)
+
+        // Direct abandon with releaseEngine = true immediately revokes relay without STOPPED.
+        val plan2 = plan.copy(playSessionId = "ps-watched-2", clientSessionId = "cid-watched-2")
+        controller.startSession(plan2, startPositionMs = 0L)
+        testScheduler.advanceUntilIdle()
+        controller.abandonSessionAfterManualPlayed(releaseEngine = true)
+        controller.awaitFinalization()
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(PlaybackEventKind.START, PlaybackEventKind.START), events.map { it.kind })
+        assertEquals(listOf("cid-watched-1", "cid-watched-2"), revoked)
+    }
+
     private class DelayedStartRecordingRepository(
         private val completedOrder: MutableList<PlaybackEventKind>,
     ) : EmbyRepository {
@@ -381,6 +469,61 @@ class PlaybackSessionControllerTest {
     }
 
     @Test
+    fun reloadActivePlanPreservesCloudSessionWithoutPrematureStopped() = runTest {
+        val events = mutableListOf<PlaybackEventInput>()
+        val repo = FakeRecordingRepository(events = events, recordedFailures = mutableListOf())
+        val engine = FakePlayerEngine()
+        val controller = PlaybackSessionController(
+            repository = repo,
+            engine = engine,
+            appScope = this,
+        )
+        val initialPlan = PlaybackPlan(
+            itemId = "movie-1",
+            title = "Orbital Horizon",
+            streamUrl = "https://media.example/stream.mkv",
+            playSessionId = "ps-1",
+            mediaSourceId = "src-1",
+            clientSessionId = "cid-live-1",
+        )
+        controller.startSession(initialPlan, startPositionMs = 0L, autoPlay = true)
+        runCurrent()
+        assertEquals(listOf(PlaybackEventKind.START), events.map { it.kind })
+
+        val updatedPlan = initialPlan.copy(
+            externalSubtitles = listOf(
+                ExternalSubtitle(
+                    id = "local-1",
+                    label = "本地特效字幕.ass",
+                    language = "zho",
+                    format = "ASS",
+                    mimeType = "text/x-ssa",
+                    url = "file:///data/local_subtitles/sub1.ass",
+                ),
+            ),
+        )
+        assertTrue(controller.reloadActivePlan(updatedPlan, startPositionMs = 120_000L, autoPlay = true))
+        runCurrent()
+        // Hot-reloading local subtitles MUST NOT emit STOPPED or duplicate START on the same session!
+        assertEquals(listOf(PlaybackEventKind.START), events.map { it.kind })
+        assertFalse(controller.isSessionTerminated())
+
+        // Subsequent periodic progress & final stop continue reporting normally on cid-live-1.
+        engine.simulatedPositionMs = 150_000L
+        controller.reportPeriodicProgress(isPaused = false)
+        runCurrent()
+        engine.simulatedPositionMs = 300_000L
+        controller.finishSession(releaseEngine = false)
+        runCurrent()
+        assertEquals(
+            listOf(PlaybackEventKind.START, PlaybackEventKind.PROGRESS, PlaybackEventKind.STOPPED),
+            events.map { it.kind },
+        )
+        // Once terminated, reloadActivePlan returns false so callers know to resolve a fresh session.
+        assertFalse(controller.reloadActivePlan(updatedPlan, startPositionMs = 300_000L, autoPlay = true))
+    }
+
+    @Test
     fun shutdownDiagnosticsCancelsDefaultBackoffRetriesBeforeRepositoryClose() = runTest {
         val events = mutableListOf<PlaybackEventInput>()
         val recordedFailures = mutableListOf<PlaybackFailureSampleInput>()
@@ -447,6 +590,7 @@ class PlaybackSessionControllerTest {
         private val recordedFailures: MutableList<PlaybackFailureSampleInput> = mutableListOf(),
         private var failNextDiagnosticsCount: Int = 0,
         private val onDiagnosticAttempt: (() -> Unit)? = null,
+        private val recordedBitrates: MutableList<Long?> = mutableListOf(),
     ) : EmbyRepository {
         override fun coreVersion(): String = "0.1.0"
         override suspend fun verifyServer(
@@ -484,6 +628,18 @@ class PlaybackSessionControllerTest {
             customSourceUrl: String?,
         ): AppUpdateInfo = AppUpdateInfo(currentVersion, currentVersion, false, "")
         override suspend fun resolvePlayback(itemId: String, mediaSourceId: String?): PlaybackPlan {
+            recordedBitrates += null
+            if (resolveDelayMs > 0L) {
+                kotlinx.coroutines.delay(resolveDelayMs)
+            }
+            return delayedPlanToResolve ?: error("unused")
+        }
+        override suspend fun resolvePlaybackWithOptions(
+            itemId: String,
+            mediaSourceId: String?,
+            maxBitrateBps: Long?,
+        ): PlaybackPlan {
+            recordedBitrates += maxBitrateBps
             if (resolveDelayMs > 0L) {
                 kotlinx.coroutines.delay(resolveDelayMs)
             }

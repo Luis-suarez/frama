@@ -74,28 +74,37 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run shared-domain, shared-state, shared-ui (incl. L2 live JNA) tests & assemble Android TV Debug + R8 Release APKs
-        run: ./gradlew :shared-domain:jvmTest :shared-state:jvmTest :shared-ui:testDebugUnitTest :android-tv:assembleDebug :android-tv:assembleRelease -Dframa.requireNativeJnaTest=true --stacktrace
+      - name: Run shared-domain, shared-state, shared-ui (incl. L2 live JNA), android-mobile tests & assemble Android TV + Mobile Debug + R8 Release APKs
+        run: ./gradlew :shared-domain:jvmTest :shared-state:jvmTest :shared-ui:testDebugUnitTest :android-mobile:testDebugUnitTest :android-tv:assembleDebug :android-tv:assembleRelease :android-mobile:assembleDebug :android-mobile:assembleRelease -Dframa.requireNativeJnaTest=true --stacktrace
 
-      - name: Verify Debug & Release APKs bundle 3-ABI libemby_core.so, FFmpeg, and JNA
+      - name: Verify Debug & Release APKs (TV + Mobile) bundle 3-ABI libemby_core.so, FFmpeg, libass, and JNA
         run: |
           for APK in \
             "android-tv/build/outputs/apk/debug/android-tv-debug.apk" \
-            "android-tv/build/outputs/apk/release/android-tv-release.apk"; do
+            "android-tv/build/outputs/apk/release/android-tv-release.apk" \
+            "android-mobile/build/outputs/apk/debug/android-mobile-debug.apk" \
+            "android-mobile/build/outputs/apk/release/android-mobile-release.apk"; do
             test -f "$APK"
-            unzip -l "$APK" | grep "lib/armeabi-v7a/libemby_core.so"
-            unzip -l "$APK" | grep "lib/arm64-v8a/libemby_core.so"
-            unzip -l "$APK" | grep "lib/x86_64/libemby_core.so"
-            unzip -l "$APK" | grep "lib/armeabi-v7a/libffmpegJNI.so"
-            unzip -l "$APK" | grep "lib/arm64-v8a/libffmpegJNI.so"
-            unzip -l "$APK" | grep "lib/armeabi-v7a/libjnidispatch.so"
-            unzip -l "$APK" | grep "lib/arm64-v8a/libjnidispatch.so"
+            ENTRIES="$(unzip -Z1 "$APK")"
+            for ABI in armeabi-v7a arm64-v8a x86_64; do
+              for LIB in libemby_core.so libffmpegJNI.so libass.so libjnidispatch.so; do
+                printf '%s\n' "$ENTRIES" | grep -Fx "lib/${ABI}/${LIB}" >/dev/null
+              done
+            done
+            if printf '%s\n' "$ENTRIES" | grep -E "^lib/(armeabi|mips|mips64|x86)/" >/dev/null; then
+              echo "::error::APK $APK contains unexpected ABI directories lacking libemby_core.so"
+              exit 1
+            fi
+            printf '%s\n' "$ENTRIES" | grep -Fx "assets/licenses/LICENSE" >/dev/null
+            printf '%s\n' "$ENTRIES" | grep -Fx "assets/licenses/THIRD_PARTY_NOTICES.md" >/dev/null
             ls -lh "$APK"
           done
 
-      - name: Upload R8 Debug-Signed Verification APK (not for production upgrades)
+      - name: Upload R8 Debug-Signed Verification APKs (TV + Mobile, not for production upgrades)
         uses: actions/upload-artifact@v4
         with:
-          name: frama-android-tv-r8-debug-signed-apk
-          path: android-tv/build/outputs/apk/release/android-tv-release.apk
+          name: frama-android-r8-debug-signed-apks
+          path: |
+            android-tv/build/outputs/apk/release/android-tv-release.apk
+            android-mobile/build/outputs/apk/release/android-mobile-release.apk
           retention-days: 7

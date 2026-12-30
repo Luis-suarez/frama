@@ -215,6 +215,7 @@ def check_repo(root: Path) -> list[Violation]:
         root / "shared-state",
         root / "shared-ui",
         root / "android-tv",
+        root / "android-mobile",
     ):
         if not kotlin_root.is_dir():
             continue
@@ -364,6 +365,7 @@ def check_repo(root: Path) -> list[Violation]:
         (root / "shared-state", "*.kt", "kotlin"),
         (root / "shared-ui", "*.kt", "kotlin"),
         (root / "android-tv", "*.kt", "kotlin"),
+        (root / "android-mobile", "*.kt", "kotlin"),
         (root / "apple" / "Sources", "*.swift", "swift"),
     )
     for base_dir, pattern, lang in source_globs:

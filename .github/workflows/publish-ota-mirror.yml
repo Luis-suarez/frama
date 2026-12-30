@@ -76,18 +76,22 @@ jobs:
 
           gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" \
             --pattern "frama-${TAG}-*-release.apk" \
+            --pattern "frama-mobile-${TAG}-*-release.apk" \
             --pattern "SHA256SUMS.txt"
 
           test "$(ls -1 "frama-${TAG}-"*-release.apk | wc -l)" -eq 4
+          if ls -1 "frama-mobile-${TAG}-"*-release.apk >/dev/null 2>&1; then
+            test "$(ls -1 "frama-mobile-${TAG}-"*-release.apk | wc -l)" -eq 4
+          fi
           sha256sum -c SHA256SUMS.txt
 
           BUILD_TOOLS_DIR="$(ls -d "${ANDROID_SDK_ROOT:-${ANDROID_HOME}}/build-tools/"* | sort -V | tail -n 1)"
           APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
           EXPECTED_NORM="$(printf '%s' "${EXPECTED_CERT_SHA256}" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
 
-          for apk in "frama-${TAG}-"*-release.apk; do
+          for apk in frama-*-release.apk; do
             CERT_INFO="$("${APKSIGNER}" verify --print-certs "${apk}")"
-            if printf '%s\n' "${CERT_INFO}" | grep -q "CN=Android Debug"; then
+            if [[ "${CERT_INFO}" == *"CN=Android Debug"* ]]; then
               echo "::error::Refusing to sync debug-signed APK: ${apk}"
               exit 1
             fi
@@ -119,7 +123,7 @@ jobs:
           BASE="${PUBLIC_BASE_URL%/}"
           cd "${WORKDIR}"
 
-          for apk in "frama-${TAG}-"*-release.apk; do
+          for apk in frama-*-release.apk; do
             aws s3api put-object \
               --endpoint-url "${S3_ENDPOINT}" \
               --bucket "${S3_BUCKET}" \

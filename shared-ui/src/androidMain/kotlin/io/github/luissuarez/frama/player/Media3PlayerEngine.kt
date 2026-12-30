@@ -18,6 +18,7 @@ import android.text.Layout
 import android.text.Spanned
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.annotation.OptIn
@@ -40,6 +41,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.FileDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -72,6 +74,7 @@ import androidx.media3.ui.SubtitleView
 import io.github.luissuarez.frama.domain.PlaybackFailureCategory
 import io.github.luissuarez.frama.domain.PlaybackFailureReport
 import io.github.luissuarez.frama.domain.ServerAuthContext
+import io.github.luissuarez.frama.domain.VideoAspectMode
 import io.github.luissuarez.frama.domain.redactSensitiveText
 import io.github.luissuarez.frama.platform.EmbyOriginSafeHttp
 import io.github.peerless2012.ass.media.AssHandler
@@ -87,6 +90,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.io.File
+import java.io.IOException
 import java.util.ArrayList
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
@@ -105,7 +110,30 @@ class Media3PlayerEngine(
     context: Context,
     private val authProvider: () -> ServerAuthContext?,
     private val frameRateController: AndroidFrameRateController? = null,
+    private val followSystemProxy: Boolean = false,
+    private val externalMediaSessionManaged: Boolean = false,
+    private val isMobileDevice: Boolean = false,
 ) : PlayerEngine, AndroidSurfaceViewportHost {
+
+    private var mobileAssPivotRatioY: Float = 0.44f
+
+    fun setMobileAssPivotRatioY(ratioY: Float) {
+        runOnMain {
+            val clamped = ratioY.coerceIn(0.0f, 0.60f)
+            if (kotlin.math.abs(mobileAssPivotRatioY - clamped) < 0.005f) return@runOnMain
+            mobileAssPivotRatioY = clamped
+            boundAssOverlayContainer?.let {
+                applyAssTransformInternal(it, currentSubtitleEndAvoidancePx, currentOverlayLift)
+            }
+        }
+    }
+
+    private var onExoPlayerChanged: ((ExoPlayer?) -> Unit)? = null
+
+    fun setExoPlayerListener(listener: ((ExoPlayer?) -> Unit)?) {
+        onExoPlayerChanged = listener
+        listener?.invoke(player)
+    }
 
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -114,6 +142,9 @@ class Media3PlayerEngine(
     // into each MediaSource so concurrent profile/server switches or release() can NEVER
     // attach a newly active account's credentials to an in-flight request (P1-03).
     private var activeSessionHttpHandle: EmbyOriginSafeHttp.MediaHttpClientHandle? = null
+    private val defaultAnonymousHttpHandle: EmbyOriginSafeHttp.MediaHttpClientHandle by lazy {
+        EmbyOriginSafeHttp.createSessionMediaClientHandle(boundAuth = null, followSystemProxy = followSystemProxy)
+    }
     private var activeBoundAuth: ServerAuthContext? = null
 
     private val _state = MutableStateFlow(PlayerUiState())
@@ -157,8 +188,14 @@ class Media3PlayerEngine(
     private var boundSurfaceView: SurfaceView? = null
     private var boundSurfaceHolderCallback: SurfaceHolder.Callback? = null
     private var boundAssOverlayContainer: FrameLayout? = null
+    private var boundAssLayoutListener: View.OnLayoutChangeListener? = null
     private var boundSubtitleView: SubtitleView? = null
     private var aspectRatioCallback: ((Float) -> Unit)? = null
+    private var resizeModeCallback: ((VideoAspectMode) -> Unit)? = null
+    private var videoTrackDisabled: Boolean = false
+    private var currentAspectMode: VideoAspectMode = VideoAspectMode.FIT
+    private var currentSubtitleEndAvoidancePx: Int = 0
+    private var preferChineseSubtitleOverride: Boolean? = null
     private var appliedInitialAudioPreference = false
     private var appliedInitialSubtitlePreference = false
     private var subtitleMatchWasExact = false
@@ -319,7 +356,7 @@ class Media3PlayerEngine(
             if (internalPlayWhenReadyMutationDepth == 0 &&
                 currentPlan != null &&
                 p.playbackState != Player.STATE_IDLE &&
-                p.playbackState != Player.STATE_ENDED
+                (p.playbackState != Player.STATE_ENDED || playWhenReady)
             ) {
                 _externalControlEvents.tryEmit(
                     ExternalPlayerControlEvent.PlayPauseChanged(
@@ -498,11 +535,37 @@ class Media3PlayerEngine(
             lastVideoHdrFormat = formatMedia3HdrLabel(format.sampleMimeType, format.colorInfo)
             val validFps = AutoFrameRateMatcher.normalizeSurfaceFrameRateHz(format.frameRate)
             val matchedHz = frameRateController?.onVideoFrameRateDetected(format.frameRate)
+            val formatRes = if (format.width > 0 && format.height > 0) {
+                val ratio = (format.width.toFloat() * format.pixelWidthHeightRatio.takeIf { it > 0f }.let { it ?: 1f }) /
+                    format.height.toFloat()
+                if (ratio > 0f) {
+                    aspectRatioCallback?.invoke(ratio)
+                }
+                "${format.width}×${format.height}"
+            } else {
+                null
+            }
             _state.update {
                 it.copy(
+                    videoResolution = it.videoResolution ?: formatRes,
                     videoFrameRateHz = validFps,
                     matchedDisplayRefreshHz = if (autoFrameRateEnabled) matchedHz else null,
                 )
+            }
+        }
+
+        override fun onRenderedFirstFrame(
+            eventTime: AnalyticsListener.EventTime,
+            output: Any,
+            renderTimeMs: Long,
+        ) {
+            val vs = player?.videoSize
+            if (vs != null && vs.width > 0 && vs.height > 0) {
+                val ratio = (vs.width.toFloat() * vs.pixelWidthHeightRatio) / vs.height.toFloat()
+                if (ratio > 0f) {
+                    aspectRatioCallback?.invoke(ratio)
+                }
+                _state.update { it.copy(videoResolution = "${vs.width}×${vs.height}") }
             }
         }
 
@@ -547,6 +610,7 @@ class Media3PlayerEngine(
         subtitleView: SubtitleView,
         assOverlayContainer: FrameLayout,
         onAspectRatioChanged: (Float) -> Unit,
+        onResizeModeChanged: (VideoAspectMode) -> Unit,
     ) {
         runOnMain {
             boundSurfaceView?.let { prev ->
@@ -570,9 +634,25 @@ class Media3PlayerEngine(
             }
             surfaceView.holder.addCallback(holderCallback)
             boundSurfaceHolderCallback = holderCallback
+            boundAssOverlayContainer?.let { prev ->
+                boundAssLayoutListener?.let { prev.removeOnLayoutChangeListener(it) }
+            }
             boundSubtitleView = subtitleView
             boundAssOverlayContainer = assOverlayContainer
+            val assLayoutListener = View.OnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+                if ((right - left) != (oldRight - oldLeft) || (bottom - top) != (oldBottom - oldTop)) {
+                    applyAssHorizontalAvoidanceInternal(assOverlayContainer, currentSubtitleEndAvoidancePx)
+                    applyAssVerticalLiftInternal(assOverlayContainer, currentOverlayLift)
+                }
+            }
+            assOverlayContainer.addOnLayoutChangeListener(assLayoutListener)
+            boundAssLayoutListener = assLayoutListener
             aspectRatioCallback = onAspectRatioChanged
+            resizeModeCallback = onResizeModeChanged
+            onResizeModeChanged(currentAspectMode)
+            applySubtitleHorizontalAvoidanceInternal(subtitleView, currentSubtitleEndAvoidancePx)
+            applyAssHorizontalAvoidanceInternal(assOverlayContainer, currentSubtitleEndAvoidancePx)
+            applyAssVerticalLiftInternal(assOverlayContainer, currentOverlayLift)
             applySubtitleAppearanceToView(subtitleView, currentSubtitleAppearance)
             frameRateController?.attachSurface(surfaceView.holder.surface)
             player?.setVideoSurfaceView(surfaceView)
@@ -595,15 +675,22 @@ class Media3PlayerEngine(
                 boundSurfaceHolderCallback?.let { surfaceView.holder.removeCallback(it) }
                 boundSurfaceHolderCallback = null
                 frameRateController?.detachSurface(surfaceView.holder.surface, surfaceDestroyed = false)
+                boundAssOverlayContainer?.let { prev ->
+                    boundAssLayoutListener?.let { prev.removeOnLayoutChangeListener(it) }
+                }
+                boundAssLayoutListener = null
                 detachAssOverlayViewInternal()
                 player?.clearVideoSurfaceView(surfaceView)
                 boundSurfaceView = null
                 boundAssOverlayContainer = null
                 boundSubtitleView = null
                 aspectRatioCallback = null
+                resizeModeCallback = null
             }
         }
     }
+
+    fun currentExoPlayer(): ExoPlayer? = player
 
     override fun currentPositionMs(): Long {
         val live = if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -627,7 +714,7 @@ class Media3PlayerEngine(
             // previously parsed external/embedded ASS track tables never leak across episodes
             // or stale source/subtitle reloads (same-item offsets remain preserved above).
             if (activeAssHandler != null) {
-                releasePlayerInternal(clearPlan = false)
+                releasePlayerInternal(clearPlan = false, replacingPlayer = true)
             }
             currentPlan = plan
             val boundAuth = if (planUsesLoopbackRelayOnly(plan)) {
@@ -641,8 +728,11 @@ class Media3PlayerEngine(
                     fallbackProvider = authProvider,
                 )
             }
-            activeSessionHttpHandle?.clearRedirectCache()
-            val sessionHandle = EmbyOriginSafeHttp.createSessionMediaClientHandle(boundAuth)
+            activeSessionHttpHandle?.close()
+            val sessionHandle = EmbyOriginSafeHttp.createSessionMediaClientHandle(
+                boundAuth = boundAuth,
+                followSystemProxy = followSystemProxy,
+            )
             activeSessionHttpHandle = sessionHandle
             activeBoundAuth = boundAuth
             appliedInitialAudioPreference = false
@@ -670,6 +760,7 @@ class Media3PlayerEngine(
                 .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
                 .clearOverridesOfType(C.TRACK_TYPE_TEXT)
                 .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, videoTrackDisabled)
             if (plan.rememberedSelection?.subtitleMode.equals("off", ignoreCase = true)) {
                 cleanParamsBuilder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                 appliedInitialSubtitlePreference = true
@@ -752,12 +843,13 @@ class Media3PlayerEngine(
 
     override fun setSpeed(speed: Float) {
         runOnMain {
-            val clamped = speed.coerceIn(0.5f, 2.5f)
+            val clamped = speed.coerceIn(0.5f, 3.0f)
             currentSpeed = clamped
             _state.update { it.copy(playbackSpeed = clamped) }
 
             val activePlan = currentPlan
-            val mustRebuildPcm = !pcmOnlyForSpeed &&
+            val mustRebuildPcm = !isMobileDevice &&
+                !pcmOnlyForSpeed &&
                 activePlan != null &&
                 shouldForcePcmForPlaybackSpeed(
                     speed = clamped,
@@ -767,29 +859,9 @@ class Media3PlayerEngine(
 
             if (mustRebuildPcm) {
                 // Switch seamlessly from encoded passthrough (AC3/EAC3/DTS) to PCM + Sonic time-stretch
-                // at the exact millisecond so speed changes work reliably on TCL/Sony TVs.
+                // at the exact millisecond so speed changes work reliably on TV devices.
                 pcmOnlyForSpeed = true
-                val resumePos = player?.currentPosition?.coerceAtLeast(0L) ?: _state.value.positionMs
-                val wasPlaying = player?.playWhenReady ?: true
-                val prevTrackParams = player?.trackSelectionParameters
-                releasePlayerInternal(clearPlan = false)
-                val exo = ensurePlayer()
-                val sessionHandle = activeSessionHttpHandle
-                    ?: EmbyOriginSafeHttp.createSessionMediaClientHandle(activeBoundAuth).also {
-                        activeSessionHttpHandle = it
-                    }
-                if (prevTrackParams != null) {
-                    exo.trackSelectionParameters = prevTrackParams
-                }
-                withInternalSeekMutation {
-                    exo.setMediaSource(buildSessionMediaSource(activePlan, sessionHandle), resumePos)
-                }
-                exo.playbackParameters = PlaybackParameters(clamped, 1.0f)
-                exo.prepare()
-                withInternalPlayWhenReadyMutation {
-                    exo.playWhenReady = wasPlaying
-                }
-                restartProgressTicker()
+                rebuildPlayerPreservingSessionState(activePlan, targetSpeed = clamped)
             } else {
                 player?.playbackParameters = PlaybackParameters(clamped, 1.0f)
             }
@@ -846,28 +918,7 @@ class Media3PlayerEngine(
             _state.update { it.copy(bufferPreset = preset) }
 
             val activePlan = currentPlan ?: return@runOnMain
-            val resumePos = player?.currentPosition?.coerceAtLeast(0L) ?: _state.value.positionMs
-            val wasPlaying = player?.playWhenReady ?: true
-            val prevTrackParams = player?.trackSelectionParameters
-
-            releasePlayerInternal(clearPlan = false)
-            val exo = ensurePlayer()
-            val sessionHandle = activeSessionHttpHandle
-                ?: EmbyOriginSafeHttp.createSessionMediaClientHandle(activeBoundAuth).also {
-                    activeSessionHttpHandle = it
-                }
-            if (prevTrackParams != null) {
-                exo.trackSelectionParameters = prevTrackParams
-            }
-            withInternalSeekMutation {
-                exo.setMediaSource(buildSessionMediaSource(activePlan, sessionHandle), resumePos)
-            }
-            exo.playbackParameters = PlaybackParameters(currentSpeed, 1.0f)
-            exo.prepare()
-            withInternalPlayWhenReadyMutation {
-                exo.playWhenReady = wasPlaying
-            }
-            restartProgressTicker()
+            rebuildPlayerPreservingSessionState(activePlan, targetSpeed = currentSpeed)
         }
     }
 
@@ -885,14 +936,16 @@ class Media3PlayerEngine(
 
     override fun setSubtitleOverlayLift(liftFraction: Float) {
         runOnMain {
-            val clamped = liftFraction.coerceIn(0f, 0.36f)
+            val clamped = liftFraction.coerceIn(0f, 0.54f)
             if (kotlin.math.abs(currentOverlayLift - clamped) < 0.005f) return@runOnMain
             currentOverlayLift = clamped
             boundSubtitleView?.let { view ->
                 view.setBottomPaddingFraction(
-                    computeEffectiveSubtitleBottomPadding(
+                    computeMobileSrtSubtitleBottomPadding(
                         currentSubtitleAppearance.bottomPaddingFraction,
                         currentOverlayLift,
+                        isMobileDevice = isMobileDevice,
+                        fontScale = currentSubtitleFontScale(),
                     ),
                 )
                 if (lastRawCues.isNotEmpty()) {
@@ -900,6 +953,9 @@ class Media3PlayerEngine(
                 }
                 view.requestLayout()
                 view.invalidate()
+            }
+            boundAssOverlayContainer?.let { container ->
+                applyAssVerticalLiftInternal(container, clamped)
             }
         }
     }
@@ -949,29 +1005,88 @@ class Media3PlayerEngine(
             _state.update { it.copy(assLibassEnabled = enabled) }
 
             val activePlan = currentPlan ?: return@runOnMain
-            val resumePos = player?.currentPosition?.coerceAtLeast(0L) ?: _state.value.positionMs
-            val wasPlaying = player?.playWhenReady ?: true
-            val prevTrackParams = player?.trackSelectionParameters
-
-            releasePlayerInternal(clearPlan = false)
-            val exo = ensurePlayer()
-            val sessionHandle = activeSessionHttpHandle
-                ?: EmbyOriginSafeHttp.createSessionMediaClientHandle(activeBoundAuth).also {
-                    activeSessionHttpHandle = it
-                }
-            if (prevTrackParams != null) {
-                exo.trackSelectionParameters = prevTrackParams
-            }
-            withInternalSeekMutation {
-                exo.setMediaSource(buildSessionMediaSource(activePlan, sessionHandle), resumePos)
-            }
-            exo.playbackParameters = PlaybackParameters(currentSpeed, 1.0f)
-            exo.prepare()
-            withInternalPlayWhenReadyMutation {
-                exo.playWhenReady = wasPlaying
-            }
-            restartProgressTicker()
+            rebuildPlayerPreservingSessionState(activePlan, targetSpeed = currentSpeed)
         }
+    }
+
+    /**
+     * Unified hot-rebuild path (used by `setAssLibassEnabled`, `setBufferPreset`, and TV passthrough->PCM
+     * speed transitions):
+     * - Snapshots the active audio/subtitle track (or explicit subtitle OFF) into `plan.rememberedSelection`.
+     * - Resets `userOverrodeAudio` / `userOverrodeSubtitle` AFTER releasing the old ExoPlayer so the new
+     *   ExoPlayer instance actually re-applies `planForRebuild.rememberedSelection` on `onTracksChanged`.
+     * - Pre-disables `C.TRACK_TYPE_TEXT` when `subtitleMode == "off"` so captions never flash back during rebuild.
+     */
+    private fun rebuildPlayerPreservingSessionState(
+        activePlan: PlaybackPlan,
+        targetSpeed: Float,
+    ) {
+        val planForRebuild = snapshotActiveTrackSelectionIntoPlan(activePlan)
+        val resumePos = player?.currentPosition?.coerceAtLeast(0L) ?: _state.value.positionMs
+        val wasPlaying = shouldAutoPlayOnHotReload(
+            playWhenReady = player?.playWhenReady ?: true,
+            transport = _state.value.transport,
+        )
+
+        releasePlayerInternal(clearPlan = false, replacingPlayer = true)
+        currentPlan = planForRebuild
+        userOverrodeAudio = false
+        userOverrodeSubtitle = false
+        appliedInitialAudioPreference = false
+        appliedInitialSubtitlePreference = false
+        subtitleMatchWasExact = false
+
+        val exo = ensurePlayer()
+        val sessionHandle = activeSessionHttpHandle
+            ?: EmbyOriginSafeHttp.createSessionMediaClientHandle(
+                boundAuth = activeBoundAuth,
+                followSystemProxy = followSystemProxy,
+            ).also {
+                activeSessionHttpHandle = it
+            }
+
+        val disableSubtitlesOnRebuild = planForRebuild.rememberedSelection?.subtitleMode
+            .equals("off", ignoreCase = true)
+        val paramsBuilder = exo.trackSelectionParameters.buildUpon()
+        var paramsDirty = false
+        if (videoTrackDisabled) {
+            paramsBuilder.setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+            paramsDirty = true
+        }
+        if (disableSubtitlesOnRebuild) {
+            paramsBuilder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            boundSubtitleView?.setCues(emptyList())
+            appliedInitialSubtitlePreference = true
+            paramsDirty = true
+        }
+        if (paramsDirty) {
+            exo.trackSelectionParameters = paramsBuilder.build()
+        }
+
+        withInternalSeekMutation {
+            exo.setMediaSource(buildSessionMediaSource(planForRebuild, sessionHandle), resumePos)
+        }
+        exo.playbackParameters = PlaybackParameters(targetSpeed, 1.0f)
+        exo.prepare()
+        withInternalPlayWhenReadyMutation {
+            exo.playWhenReady = wasPlaying
+        }
+        restartProgressTicker()
+    }
+
+    /**
+     * Snapshot the currently active audio & subtitle tracks into `plan.rememberedSelection` BEFORE
+     * tearing down & rebuilding ExoPlayer (e.g. toggling `libass` or changing buffer preset), so
+     * non-default subtitle/audio tracks remain selected even when subtitle TrackGroup MIME changes.
+     */
+    private fun snapshotActiveTrackSelectionIntoPlan(plan: PlaybackPlan): PlaybackPlan {
+        val catalog = _tracks.value
+        val textDisabled = player?.trackSelectionParameters?.disabledTrackTypes?.contains(C.TRACK_TYPE_TEXT) == true
+        return buildRebuildTrackSnapshotPlan(
+            plan = plan,
+            catalog = catalog,
+            isTextTrackDisabled = textDisabled,
+        )
     }
 
     override fun setAutoFrameRateEnabled(enabled: Boolean) {
@@ -994,16 +1109,248 @@ class Media3PlayerEngine(
         }
     }
 
+    override fun setVideoTrackDisabled(disabled: Boolean) {
+        runOnMain {
+            if (videoTrackDisabled == disabled) return@runOnMain
+            videoTrackDisabled = disabled
+            player?.let { exo ->
+                exo.trackSelectionParameters = exo.trackSelectionParameters
+                    .buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, disabled)
+                    .build()
+            }
+        }
+    }
+
+    override fun setVideoAspectMode(mode: VideoAspectMode) {
+        runOnMain {
+            if (currentAspectMode == mode) return@runOnMain
+            currentAspectMode = mode
+            resizeModeCallback?.invoke(mode)
+            boundAssOverlayContainer?.let { container ->
+                // Re-evaluate geometric ZOOM containment after aspectFrame finishes layout pass,
+                // and refresh paused ASS frames so toggling aspect while paused never loses captions.
+                container.post {
+                    applyAssTransformInternal(container, currentSubtitleEndAvoidancePx, currentOverlayLift)
+                }
+            }
+            player?.let { p ->
+                val assSelected = activeAssHandler != null &&
+                    _tracks.value.subtitleTracks.any { it.isSelected && it.isAssSubtitle }
+                if (shouldForcePausedAssOverlayRefresh(
+                        assEnabled = assSelected,
+                        phase = nativePhase(p.playbackState),
+                        playWhenReady = p.playWhenReady,
+                    )
+                ) {
+                    schedulePausedAssOverlayRefresh(p)
+                }
+            }
+        }
+    }
+
+    override fun setSubtitleHorizontalAvoidancePx(endPaddingPx: Int) {
+        runOnMain {
+            val safePx = endPaddingPx.coerceAtLeast(0)
+            if (currentSubtitleEndAvoidancePx == safePx) return@runOnMain
+            currentSubtitleEndAvoidancePx = safePx
+            boundSubtitleView?.let { applySubtitleHorizontalAvoidanceInternal(it, safePx) }
+            boundAssOverlayContainer?.let { applyAssHorizontalAvoidanceInternal(it, safePx) }
+        }
+    }
+
+    override fun setPreferChineseSubtitle(prefer: Boolean) {
+        runOnMain {
+            preferChineseSubtitleOverride = prefer
+        }
+    }
+
+    override fun refreshSubtitleBounds() {
+        runOnMain {
+            boundSubtitleView?.let { applySubtitleHorizontalAvoidanceInternal(it, currentSubtitleEndAvoidancePx) }
+            boundAssOverlayContainer?.let { applyAssHorizontalAvoidanceInternal(it, currentSubtitleEndAvoidancePx) }
+        }
+    }
+
+    private fun currentSubtitleFontScale(): Float =
+        (boundSubtitleView?.context?.resources?.configuration?.fontScale
+            ?: appContext.resources.configuration.fontScale)
+            .coerceIn(1.0f, 1.35f)
+
+    private fun computeEffectiveSubtitleTextFraction(endPaddingPx: Int): Float {
+        val baseFraction = if (isMobileDevice) {
+            if (endPaddingPx > 0) 0.045f else 0.052f
+        } else {
+            if (endPaddingPx > 0) 0.050f else 0.058f
+        }
+        // SubtitleView.setFractionalTextSize uses FRACTIONAL_IGNORE_PADDING (physical viewport height
+        // fraction, ignoring sp fontScale). Apply a restrained fontScale boost on mobile so 1.3x
+        // accessibility font enlarges SRT captions legibly without ballooning across 80% of video width.
+        val fontScale = currentSubtitleFontScale()
+        val fontBoost = if (isMobileDevice) {
+            1.0f + (fontScale - 1.0f) * 0.22f
+        } else {
+            1.0f
+        }
+        val maxCap = if (isMobileDevice) 0.095f else 0.115f
+        return (baseFraction * fontBoost * currentSubtitleAppearance.scale).coerceIn(0.034f, maxCap)
+    }
+
+    private fun applySubtitleHorizontalAvoidanceInternal(view: SubtitleView, endPaddingPx: Int) {
+        val lp = view.layoutParams as? FrameLayout.LayoutParams ?: return
+        val density = appContext.resources.displayMetrics.density
+        val rootView = view.parent as? View
+        val aspectView = boundAssOverlayContainer?.parent as? View
+        val rootW = rootView?.width ?: 0
+        // Keep mobile SRT/VTT/PGS captions strictly inside BOTH the visible 16:9 video frame
+        // (aspectFrame left/right bounds) AND physical displayCutout safe insets so captions NEVER
+        // bleed into black pillarboxes or collide with front camera cutouts when side cards open.
+        val aspectLeftPx = if (isMobileDevice && aspectView != null && aspectView.width > 0 && rootW > 0) {
+            aspectView.left.coerceAtLeast(0)
+        } else {
+            0
+        }
+        val aspectRightGapPx = if (isMobileDevice && aspectView != null && aspectView.width > 0 && rootW > 0) {
+            (rootW - aspectView.right).coerceAtLeast(0)
+        } else {
+            0
+        }
+        val cutout = if (isMobileDevice) view.rootWindowInsets?.displayCutout else null
+        val leftCutoutPx = cutout?.safeInsetLeft ?: 0
+        val rightCutoutPx = cutout?.safeInsetRight ?: 0
+        val marginPadPx = if (endPaddingPx > 0) (12f * density).toInt() else (8f * density).toInt()
+        val safeStartPx = if (isMobileDevice) {
+            maxOf(aspectLeftPx, leftCutoutPx) + marginPadPx
+        } else {
+            if (endPaddingPx > 0) (16f * density).toInt() else 0
+        }
+        val safeEndPx = if (isMobileDevice) {
+            maxOf(endPaddingPx, maxOf(aspectRightGapPx, rightCutoutPx) + marginPadPx)
+        } else {
+            endPaddingPx
+        }
+        var changed = false
+        if (lp.marginEnd != safeEndPx) {
+            lp.marginEnd = safeEndPx
+            changed = true
+        }
+        if (lp.marginStart != safeStartPx) {
+            lp.marginStart = safeStartPx
+            changed = true
+        }
+        view.setFractionalTextSize(computeEffectiveSubtitleTextFraction(endPaddingPx), true)
+        if (changed) {
+            view.layoutParams = lp
+            view.requestLayout()
+            view.invalidate()
+        }
+    }
+
+    private fun applyAssHorizontalAvoidanceInternal(container: FrameLayout, endPaddingPx: Int) {
+        applyAssTransformInternal(container, endPaddingPx = endPaddingPx, liftFraction = currentOverlayLift)
+    }
+
+    private fun applyAssVerticalLiftInternal(container: FrameLayout, liftFraction: Float) {
+        applyAssTransformInternal(container, endPaddingPx = currentSubtitleEndAvoidancePx, liftFraction = liftFraction)
+    }
+
+    /**
+     * Unified libass canvas geometry transform:
+     * - NEVER apply negative `translationY` that pushes top ASS signs / OP lyrics above the video top edge.
+     * - Idle full/portrait (`endPaddingPx == 0 && liftFraction <= 0.05f`): untouched 1:1 native ASS coordinates.
+     * - Right floating card open (`endPaddingPx > 0`): left-center anchor (`pivotX = 0f, pivotY = 0.5f`)
+     *   scales horizontally clear of the 300dp card without dropping top signs.
+     * - Controls visible (`endPaddingPx == 0 && liftFraction > 0.05f`):
+     *   - `:android-tv` (`!isMobileDevice`): keeps legacy gentle top-anchored shrink (`1 - lift * 0.52`, `pivotY = 0f`)
+     *     for 100% zero regression on TV OSD overlays.
+     *   - `:android-mobile` (`isMobileDevice`): frames ASS cleanly inside the safe middle window using
+     *     `mobileAssPivotRatioY` (0.16H in portrait compact single-row dock; 0.44H in landscape/tablet).
+     */
+    private fun applyAssTransformInternal(
+        container: FrameLayout,
+        endPaddingPx: Int,
+        liftFraction: Float,
+    ) {
+        val videoW = container.width
+        val videoH = container.height
+        container.translationX = 0f
+        container.translationY = 0f
+        if (videoW <= 0 || videoH <= 0) {
+            container.scaleX = 1f
+            container.scaleY = 1f
+            return
+        }
+        val aspectParent = container.parent as? View
+        val rootParent = aspectParent?.parent as? View
+        val rootW = rootParent?.width?.takeIf { it > 0 } ?: videoW
+        val rootH = rootParent?.height?.takeIf { it > 0 } ?: videoH
+        // When VideoAspectMode.FILL (RESIZE_MODE_ZOOM) expands aspectFrame beyond the screen viewport,
+        // keep assOverlayContainer strictly inside aspectFrame (preserving 1:1 SurfaceView parity for
+        // ass-media AssRender.setFrameSize) and multiply by geometric containment scale so ASS lines
+        // and top signs stay 100% inside visible screen bounds with zero clipping or horizontal drift.
+        val zoomContainScale = if (currentAspectMode == VideoAspectMode.FILL) {
+            minOf(rootW.toFloat() / videoW.toFloat(), rootH.toFloat() / videoH.toFloat())
+                .coerceIn(0.55f, 1.0f)
+        } else {
+            1.0f
+        }
+        if (endPaddingPx > 0) {
+            val safeGapPx = (14f * appContext.resources.displayMetrics.density).toInt()
+            // Under FILL/ZOOM on ultrawide (e.g. 2.39:1 on 16:10 tablet), `videoW > rootW`; pass
+            // the visible clamped viewport width so avoidance never clips left or invades the card.
+            val effectiveAvoidWidth = if (zoomContainScale < 0.999f) minOf(rootW, videoW) else videoW
+            val avoidScale = computeSafeAssAvoidanceScale(
+                rootWidthPx = rootW,
+                videoWidthPx = effectiveAvoidWidth,
+                endPaddingPx = endPaddingPx,
+                safeGapPx = safeGapPx,
+            )
+            val finalScale = (avoidScale * zoomContainScale).coerceIn(0.52f, 1.0f)
+            container.pivotX = if (zoomContainScale < 0.999f) videoW * 0.5f else 0f
+            container.pivotY = videoH * 0.5f
+            if (zoomContainScale < 0.999f) {
+                val visibleEndShift = ((endPaddingPx * 0.5f)).coerceAtMost(rootW * 0.25f)
+                container.translationX = -visibleEndShift
+            }
+            container.scaleX = finalScale
+            container.scaleY = finalScale
+        } else if (liftFraction > 0.05f) {
+            if (!isMobileDevice) {
+                val scale = ((1f - liftFraction * 0.52f).coerceIn(0.76f, 0.96f) * zoomContainScale)
+                    .coerceIn(0.52f, 1.0f)
+                container.pivotX = videoW * 0.5f
+                container.pivotY = if (zoomContainScale < 0.999f) videoH * 0.5f else 0f
+                container.scaleX = scale
+                container.scaleY = scale
+            } else {
+                val scale = ((1f - liftFraction * 1.15f).coerceIn(0.64f, 0.96f) * zoomContainScale)
+                    .coerceIn(0.52f, 1.0f)
+                container.pivotX = videoW * 0.5f
+                container.pivotY = if (zoomContainScale < 0.999f) videoH * 0.5f else videoH * mobileAssPivotRatioY
+                container.scaleX = scale
+                container.scaleY = scale
+            }
+        } else {
+            container.pivotX = videoW * 0.5f
+            container.pivotY = videoH * 0.5f
+            container.scaleX = zoomContainScale
+            container.scaleY = zoomContainScale
+        }
+    }
+
     override fun release() {
         runOnMain {
             // Release ExoPlayer FIRST so no in-flight buffering thread observes cleared session state (P1-03).
             releasePlayerInternal(clearPlan = true)
             frameRateController?.restoreOriginalMode()
             resetMediaOffsetsInternal()
-            activeSessionHttpHandle?.clearRedirectCache()
+            activeSessionHttpHandle?.close()
             activeSessionHttpHandle = null
             activeBoundAuth = null
             currentSpeed = 1.0f
+            videoTrackDisabled = false
+            currentAspectMode = VideoAspectMode.FIT
+            currentSubtitleEndAvoidancePx = 0
             pcmOnlyForSpeed = false
             isAudioPassthrough = false
             hasActiveAudioDecoder = false
@@ -1062,11 +1409,13 @@ class Media3PlayerEngine(
         view.setApplyEmbeddedStyles(false)
         view.setApplyEmbeddedFontSizes(false)
         view.setStyle(style)
-        view.setFractionalTextSize(0.058f * appearance.scale, true)
+        view.setFractionalTextSize(computeEffectiveSubtitleTextFraction(currentSubtitleEndAvoidancePx), true)
         view.setBottomPaddingFraction(
-            computeEffectiveSubtitleBottomPadding(
+            computeMobileSrtSubtitleBottomPadding(
                 appearance.bottomPaddingFraction,
                 currentOverlayLift,
+                isMobileDevice = isMobileDevice,
+                fontScale = currentSubtitleFontScale(),
             ),
         )
         if (lastRawCues.isNotEmpty()) {
@@ -1085,9 +1434,11 @@ class Media3PlayerEngine(
      */
     private fun normalizeCuesForUserStyle(cues: List<Cue>): List<Cue> {
         if (cues.isEmpty()) return cues
-        val effectiveBottom = computeEffectiveSubtitleBottomPadding(
+        val effectiveBottom = computeMobileSrtSubtitleBottomPadding(
             currentSubtitleAppearance.bottomPaddingFraction,
             currentOverlayLift,
+            isMobileDevice = isMobileDevice,
+            fontScale = currentSubtitleFontScale(),
         )
         val scale = currentSubtitleAppearance.scale
         val preset = currentSubtitleAppearance.stylePreset
@@ -1237,6 +1588,15 @@ class Media3PlayerEngine(
         }
         container.addView(view)
         activeAssSubtitleView = view
+        player?.let { exo ->
+            val renderTimeUs = applySubtitleRenderOffsetUs(
+                exo.currentPosition.coerceAtLeast(0L) * 1_000L,
+                subtitleOffsetMs.get(),
+            )
+            handler.videoTime = renderTimeUs
+            handler.videoTimeCallback?.invoke(renderTimeUs)
+            view.postInvalidate()
+        }
     }
 
     private fun detachAssOverlayViewInternal() {
@@ -1261,7 +1621,7 @@ class Media3PlayerEngine(
         )
     }
 
-    private fun releasePlayerInternal(clearPlan: Boolean) {
+    private fun releasePlayerInternal(clearPlan: Boolean, replacingPlayer: Boolean = false) {
         mainHandler.removeCallbacks(progressTicker)
         mainHandler.removeCallbacks(subtitleResyncRunnable)
         mainHandler.removeCallbacks(pausedAssRefreshRunnable)
@@ -1279,6 +1639,9 @@ class Media3PlayerEngine(
             exo.release()
         }
         player = null
+        if (!replacingPlayer) {
+            onExoPlayerChanged?.invoke(null)
+        }
         activeAssHandler?.let { handler ->
             runCatching { handler.release() }
         }
@@ -1292,7 +1655,11 @@ class Media3PlayerEngine(
     private fun ensurePlayer(): ExoPlayer {
         player?.let { return it }
 
-        val forcePcm = pcmOnlyForSpeed
+        // On mobile (phone/tablet speakers & headphones), decode multi-channel AC3/EAC3/DTS to PCM
+        // via FFmpeg/MediaCodec + Sonic from the start so 0.5x~3.0x speed & hold-2x NEVER trigger an
+        // ExoPlayer teardown/rebuild black-frame hiccup. Android TV (`!isMobileDevice`) retains full
+        // HDMI bitstream passthrough for AV receivers at 1.0x.
+        val forcePcm = pcmOnlyForSpeed || isMobileDevice
         // Prefer platform MediaCodec for 4K HDR/DV video; FFmpeg audio extension kicks in automatically
         // for DTS/TrueHD/EAC3 or when PCM software decoding is required for reliable Sonic speed control.
         val baseRenderersFactory = object : DefaultRenderersFactory(appContext) {
@@ -1382,19 +1749,24 @@ class Media3PlayerEngine(
         // Default factory carries zero auth; every actual playback binds an immutable per-session
         // MediaSource with its frozen auth snapshot via `buildSessionMediaSource`.
         val anonymousFactory = DefaultMediaSourceFactory(
-            OkHttpDataSource.Factory(EmbyOriginSafeHttp.createSessionMediaClientHandle(boundAuth = null).client),
+            OkHttpDataSource.Factory(defaultAnonymousHttpHandle.client),
         )
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .build()
 
+        val hasWakeLockPermission = androidx.core.content.ContextCompat.checkSelfPermission(
+            appContext,
+            android.Manifest.permission.WAKE_LOCK,
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
         val exo = ExoPlayer.Builder(appContext, effectiveRenderersFactory)
             .setMediaSourceFactory(anonymousFactory)
             .setLoadControl(buildLoadControl(currentPreset))
             .setSeekParameters(SeekParameters.CLOSEST_SYNC)
             .setAudioAttributes(audioAttributes, true)
             .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(if (hasWakeLockPermission) C.WAKE_MODE_NETWORK else C.WAKE_MODE_NONE)
             .build()
         exo.setVideoChangeFrameRateStrategy(
             if (autoFrameRateEnabled) {
@@ -1407,6 +1779,7 @@ class Media3PlayerEngine(
         exo.addListener(playerListener)
         exo.addAnalyticsListener(analyticsListener)
         player = exo
+        onExoPlayerChanged?.invoke(exo)
 
         if (assHandler != null) {
             // Register AssHandler BEFORE setVideoSurfaceView so it never misses onSurfaceSizeChanged;
@@ -1422,12 +1795,14 @@ class Media3PlayerEngine(
             }
         }
 
-        mediaSessionSeq += 1L
-        mediaSession = runCatching {
-            MediaSession.Builder(appContext, exo)
-                .setId("frama-tv-playback-$mediaSessionSeq")
-                .build()
-        }.getOrNull()
+        if (!externalMediaSessionManaged) {
+            mediaSessionSeq += 1L
+            mediaSession = runCatching {
+                MediaSession.Builder(appContext, exo)
+                    .setId("frama-tv-playback-$mediaSessionSeq")
+                    .build()
+            }.getOrNull()
+        }
         return exo
     }
 
@@ -1435,8 +1810,21 @@ class Media3PlayerEngine(
         plan: PlaybackPlan,
         sessionHandle: EmbyOriginSafeHttp.MediaHttpClientHandle,
     ): MediaSource {
-        val dataSourceFactory = OkHttpDataSource.Factory(sessionHandle.client)
+        val httpFactory = OkHttpDataSource.Factory(sessionHandle.client)
             .setTransferListener(streamTransferListener)
+        val allowedLocalRoots = listOf(
+            File(appContext.filesDir, "offline_media"),
+            File(appContext.filesDir, "local_subtitles"),
+        )
+        // Strictly allow ONLY `http`/`https` (via origin-safe OkHttp) and whitelisted private
+        // `file://` paths under `filesDir/offline_media/` or `filesDir/local_subtitles/`.
+        // Reject arbitrary `file://`, `content://`, `asset://`, or `data://` URIs so neither TV
+        // nor Mobile can be tricked by a hostile media server into reading private app files.
+        val dataSourceFactory = WhitelistMediaDataSourceFactory(
+            httpFactory = httpFactory,
+            fileFactory = FileDataSource.Factory().setListener(streamTransferListener),
+            allowedLocalRoots = allowedLocalRoots,
+        )
         val assHandler = activeAssHandler
         val mediaSourceFactory = if (assHandler != null) {
             val assParserFactory = AssSubtitleParserFactory(assHandler)
@@ -1458,14 +1846,19 @@ class Media3PlayerEngine(
                 .setMimeType(sub.mimeType)
                 .build()
         }
+        val titleParts = plan.title.split(" · ", limit = 2)
+        val metaBuilder = MediaMetadata.Builder()
+            .setTitle(titleParts.firstOrNull()?.takeIf { it.isNotBlank() } ?: plan.title)
+        titleParts.getOrNull(1)?.takeIf { it.isNotBlank() }?.let { metaBuilder.setSubtitle(it) }
+        plan.posterUrl?.trim()?.takeIf { url ->
+            url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true)
+        }?.let { safePoster ->
+            runCatching { Uri.parse(safePoster) }.getOrNull()?.let { metaBuilder.setArtworkUri(it) }
+        }
         val builder = MediaItem.Builder()
             .setMediaId(plan.itemId)
             .setUri(Uri.parse(selectEffectivePlaybackUrl(plan)))
-            .setMediaMetadata(
-                MediaMetadata.Builder()
-                    .setTitle(plan.title)
-                    .build(),
-            )
+            .setMediaMetadata(metaBuilder.build())
             .setSubtitleConfigurations(subtitles)
         if (isHlsStreamUrl(plan.streamUrl)) {
             builder.setMimeType(MimeTypes.APPLICATION_M3U8)
@@ -1550,11 +1943,18 @@ class Media3PlayerEngine(
                     modified = true
                 }
             } else if (catalog.subtitleTracks.isNotEmpty() && (!appliedInitialSubtitlePreference || !subtitleMatchWasExact)) {
+                // When user explicitly enabled "优先匹配简体中文/双语字幕" on mobile, prefer Chinese ahead of
+                // non-Chinese server defaults (e.g. `eng`), while still respecting explicit per-item rememberedSelection.
+                val effectiveFallbackLanguage = when (preferChineseSubtitleOverride) {
+                    true -> "chi"
+                    false -> null
+                    null -> plan.preferredSubtitleLanguage
+                }
                 when (
                     val res = resolveInitialSubtitleTrack(
                         subtitleTracks = catalog.subtitleTracks,
                         remembered = plan.rememberedSelection,
-                        fallbackLanguage = plan.preferredSubtitleLanguage,
+                        fallbackLanguage = effectiveFallbackLanguage,
                     )
                 ) {
                     SubtitleTrackResolution.Disable -> {
@@ -1607,20 +2007,35 @@ class Media3PlayerEngine(
                     for (tIdx in 0 until group.length) {
                         if (!group.isTrackSupported(tIdx)) continue
                         val fmt = group.getTrackFormat(tIdx)
-                        val codec = fmt.codecs ?: fmt.sampleMimeType?.substringAfter("/")
-                        val ch = fmt.channelCount.takeIf { it > 0 }?.let { "${it}ch" }
-                        val parts = listOfNotNull(
-                            fmt.label?.takeIf { it.isNotBlank() },
-                            fmt.language?.uppercase(Locale.ROOT)?.takeIf { it.isNotBlank() && it != "UND" },
-                            codec?.uppercase(Locale.ROOT),
-                            ch,
-                        ).distinct()
+                        val friendlyCodec = formatFriendlyAudioCodec(fmt.codecs, fmt.sampleMimeType)
+                        val ch = fmt.channelCount.takeIf { it > 0 }?.let { count ->
+                            when (count) {
+                                1 -> "1.0"
+                                2 -> "2.0"
+                                6 -> "5.1"
+                                8 -> "7.1"
+                                else -> "${count}ch"
+                            }
+                        }
+                        val rawLabel = fmt.label?.trim()?.takeIf { it.isNotEmpty() }
+                        val lowerLabel = rawLabel?.lowercase(Locale.ROOT).orEmpty()
+                        val langToken = fmt.language?.trim()?.uppercase(Locale.ROOT)
+                            ?.takeIf { it.isNotEmpty() && it != "UND" }
+                            ?.takeUnless { token ->
+                                val low = token.lowercase(Locale.ROOT)
+                                low in lowerLabel ||
+                                    (low in setOf("zh", "zho", "chi") && ("中" in lowerLabel || "国语" in lowerLabel || "粤语" in lowerLabel)) ||
+                                    (low in setOf("en", "eng") && ("英" in lowerLabel || "english" in lowerLabel))
+                            }
+                        val codecToken = friendlyCodec?.takeUnless { it.lowercase(Locale.ROOT) in lowerLabel }
+                        val chToken = ch?.takeUnless { it in lowerLabel }
+                        val parts = listOfNotNull(rawLabel, langToken, codecToken, chToken).distinct()
                         val idx = audio.size
                         audio += TrackInfo(
                             id = "$gIdx:$tIdx",
                             label = if (parts.isEmpty()) "音轨 ${idx + 1}" else parts.joinToString(" · "),
                             language = fmt.language,
-                            codec = codec,
+                            codec = friendlyCodec,
                             isSelected = group.isTrackSelected(tIdx),
                             streamIndex = idx,
                             formatId = fmt.id,
@@ -1645,11 +2060,22 @@ class Media3PlayerEngine(
                             codecsLower.contains("vtt") -> "VTT"
                             else -> null
                         }
-                        val parts = listOfNotNull(
-                            fmt.label?.takeIf { it.isNotBlank() },
-                            fmt.language?.uppercase(Locale.ROOT)?.takeIf { it.isNotBlank() && it != "UND" },
-                            displayCodec,
-                        ).distinct()
+                        val rawLabel = fmt.label?.trim()?.takeIf { it.isNotEmpty() }
+                        val lowerLabel = rawLabel?.lowercase(Locale.ROOT).orEmpty()
+                        val langToken = fmt.language?.trim()?.uppercase(Locale.ROOT)
+                            ?.takeIf { it.isNotEmpty() && it != "UND" }
+                            ?.takeUnless { token ->
+                                val low = token.lowercase(Locale.ROOT)
+                                low in lowerLabel ||
+                                    (low in setOf("zh", "zho", "chi") && ("中" in lowerLabel || "简" in lowerLabel || "繁" in lowerLabel || "双语" in lowerLabel)) ||
+                                    (low in setOf("en", "eng") && ("英" in lowerLabel || "english" in lowerLabel)) ||
+                                    (low in setOf("ja", "jpn") && ("日" in lowerLabel || "japanese" in lowerLabel))
+                            }
+                        val codecToken = displayCodec?.takeUnless { token ->
+                            val low = token.lowercase(Locale.ROOT)
+                            low in lowerLabel || (low == "ass" && "ssa" in lowerLabel)
+                        }
+                        val parts = listOfNotNull(rawLabel, langToken, codecToken).distinct()
                         val idx = subs.size
                         subs += TrackInfo(
                             id = "$gIdx:$tIdx",
@@ -1795,10 +2221,20 @@ class Media3PlayerEngine(
         private val assHandler: AssHandler,
         private val offsetMsProvider: () -> Long,
     ) : NoSampleRenderer() {
+        private var currentStreamOffsetUs: Long = INITIAL_RENDERER_POSITION_OFFSET_US
+
         override fun getName(): String = "FramaOffsettableAssRenderer"
 
+        override fun onRendererOffsetChanged(offsetUs: Long) {
+            currentStreamOffsetUs = offsetUs
+        }
+
+        override fun onReset() {
+            currentStreamOffsetUs = INITIAL_RENDERER_POSITION_OFFSET_US
+        }
+
         override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
-            val mediaPosUs = (positionUs - INITIAL_RENDERER_POSITION_OFFSET_US).coerceAtLeast(0L)
+            val mediaPosUs = (positionUs - currentStreamOffsetUs).coerceAtLeast(0L)
             assHandler.videoTime = applySubtitleRenderOffsetUs(mediaPosUs, offsetMsProvider())
         }
     }
@@ -1807,6 +2243,107 @@ class Media3PlayerEngine(
         const val SUBTITLE_OFFSET_RESYNC_DEBOUNCE_MS = 350L
         const val PAUSED_ASS_OVERLAY_FOLLOWUP_MS = 180L
         const val INITIAL_RENDERER_POSITION_OFFSET_US = 1_000_000_000_000L
+    }
+}
+
+private val ALLOWED_LOCAL_MEDIA_EXTENSIONS: Set<String> = setOf(
+    "media",
+    "mkv",
+    "mp4",
+    "m4v",
+    "mov",
+    "ts",
+    "m2ts",
+    "webm",
+    "avi",
+    "flv",
+    "ass",
+    "ssa",
+    "srt",
+    "vtt",
+    "sub",
+    "sup",
+)
+
+internal fun isAllowedWhitelistedLocalFilePath(
+    scheme: String?,
+    rawPath: String?,
+    allowedRoots: List<File>,
+): Boolean {
+    if (!scheme.equals("file", ignoreCase = true)) return false
+    val path = rawPath?.takeIf { it.isNotBlank() } ?: return false
+    val targetCanonical = runCatching { File(path).canonicalPath }.getOrNull() ?: return false
+    val targetFile = File(targetCanonical)
+    val ext = targetFile.extension.lowercase(Locale.ROOT)
+    if (ext !in ALLOWED_LOCAL_MEDIA_EXTENSIONS) {
+        return false
+    }
+    val insideAllowed = allowedRoots.any { root ->
+        val rootCanonical = runCatching { root.canonicalPath }.getOrNull() ?: return@any false
+        targetCanonical.startsWith(rootCanonical + File.separator)
+    }
+    return insideAllowed && targetFile.isFile
+}
+
+@OptIn(UnstableApi::class)
+internal fun isAllowedWhitelistedLocalFileUri(uri: Uri, allowedRoots: List<File>): Boolean =
+    isAllowedWhitelistedLocalFilePath(uri.scheme, uri.path, allowedRoots)
+
+@OptIn(UnstableApi::class)
+private class WhitelistMediaDataSourceFactory(
+    private val httpFactory: DataSource.Factory,
+    private val fileFactory: DataSource.Factory,
+    private val allowedLocalRoots: List<File>,
+) : DataSource.Factory {
+    override fun createDataSource(): DataSource = WhitelistMediaDataSource(
+        httpDataSource = httpFactory.createDataSource(),
+        fileDataSource = fileFactory.createDataSource(),
+        allowedLocalRoots = allowedLocalRoots,
+    )
+}
+
+@OptIn(UnstableApi::class)
+private class WhitelistMediaDataSource(
+    private val httpDataSource: DataSource,
+    private val fileDataSource: DataSource,
+    private val allowedLocalRoots: List<File>,
+) : DataSource {
+    private var active: DataSource? = null
+
+    override fun addTransferListener(transferListener: TransferListener) {
+        httpDataSource.addTransferListener(transferListener)
+        fileDataSource.addTransferListener(transferListener)
+    }
+
+    override fun open(dataSpec: DataSpec): Long {
+        val uri = dataSpec.uri
+        val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+        val chosen = when (scheme) {
+            "http", "https" -> httpDataSource
+            "file" -> {
+                if (!isAllowedWhitelistedLocalFileUri(uri, allowedLocalRoots)) {
+                    throw IOException("Blocked non-whitelisted local file URI in playback engine")
+                }
+                fileDataSource
+            }
+            else -> throw IOException("Unsupported playback URI scheme: $scheme")
+        }
+        active = chosen
+        return chosen.open(dataSpec)
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+        active?.read(buffer, offset, length) ?: C.RESULT_END_OF_INPUT
+
+    override fun getUri(): Uri? = active?.uri
+
+    override fun getResponseHeaders(): Map<String, List<String>> =
+        active?.responseHeaders ?: emptyMap()
+
+    override fun close() {
+        val current = active
+        active = null
+        current?.close()
     }
 }
 
@@ -1876,4 +2413,40 @@ internal fun formatMedia3HdrLabel(
         C.COLOR_TRANSFER_HLG -> "HLG"
         else -> null
     }
+}
+
+/**
+ * Pure snapshot helper for hot ExoPlayer rebuilds (`setAssLibassEnabled`, `setBufferPreset`,
+ * TV passthrough->PCM speed transitions). Captures currently selected non-default audio/subtitle
+ * tracks or explicit subtitle OFF into `plan.rememberedSelection` with normalized external IDs.
+ */
+internal fun buildRebuildTrackSnapshotPlan(
+    plan: PlaybackPlan,
+    catalog: TrackCatalog,
+    isTextTrackDisabled: Boolean,
+): PlaybackPlan {
+    val selAudio = catalog.audioTracks.firstOrNull { it.isSelected }
+    val selSub = catalog.subtitleTracks.firstOrNull { it.isSelected }
+    val subExplicitlyDisabled = isTextTrackDisabled ||
+        (catalog.subtitleTracks.isNotEmpty() && selSub == null)
+    val prev = plan.rememberedSelection
+    val merged = io.github.luissuarez.frama.domain.RememberedTrackSelection(
+        exactSourceMatch = true,
+        audioLanguage = selAudio?.language ?: prev?.audioLanguage,
+        audioLabel = selAudio?.label ?: prev?.audioLabel,
+        audioCodec = selAudio?.codec ?: prev?.audioCodec,
+        audioTrackIndex = selAudio?.streamIndex ?: prev?.audioTrackIndex,
+        subtitleMode = when {
+            subExplicitlyDisabled -> "off"
+            selSub != null -> "track"
+            else -> prev?.subtitleMode
+        },
+        subtitleLanguage = selSub?.language ?: if (subExplicitlyDisabled) null else prev?.subtitleLanguage,
+        subtitleLabel = selSub?.label ?: if (subExplicitlyDisabled) null else prev?.subtitleLabel,
+        subtitleCodec = selSub?.codec ?: if (subExplicitlyDisabled) null else prev?.subtitleCodec,
+        subtitleTrackIndex = selSub?.streamIndex ?: if (subExplicitlyDisabled) null else prev?.subtitleTrackIndex,
+        subtitleExternalId = normalizeSubtitleExternalId(selSub?.formatId)
+            ?: if (subExplicitlyDisabled) null else normalizeSubtitleExternalId(prev?.subtitleExternalId),
+    )
+    return plan.copy(rememberedSelection = merged)
 }

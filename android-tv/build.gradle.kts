@@ -136,6 +136,14 @@ android {
             // Preserve upstream Apache-2.0 / LGPL-2.1 license notices inside the APK instead of stripping them.
             pickFirsts += listOf("/META-INF/AL2.0", "/META-INF/LGPL2.1")
         }
+        jniLibs {
+            excludes += setOf(
+                "lib/armeabi/**",
+                "lib/mips/**",
+                "lib/mips64/**",
+                "lib/x86/**",
+            )
+        }
     }
 }
 

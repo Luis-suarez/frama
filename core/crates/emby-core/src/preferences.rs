@@ -427,7 +427,7 @@ impl EmbyCore {
                 .apk_url
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && top_level_apk_matches_flavor(s, preferred_abi))
             {
                 let resolved = Url::parse(raw_apk)
                     .or_else(|_| release_api_url.join(raw_apk))
@@ -563,7 +563,14 @@ pub(crate) fn resolve_update_route(
     let parsed = Url::parse(raw).map_err(|e| CoreError::InvalidInput {
         detail: format!("更新源地址无效：{e}"),
     })?;
+    let host_lower = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
     let path_lower = parsed.path().to_ascii_lowercase();
+    let is_official_github = (host_lower == "api.github.com"
+        && path_lower.starts_with("/repos/luis-suarez/frama/releases"))
+        || (host_lower == "github.com" && path_lower.starts_with("/luis-suarez/frama/releases"));
+    if is_official_github {
+        return Ok((parsed, None, "GitHub Releases"));
+    }
     let is_direct_manifest = path_lower.ends_with(".json")
         || path_lower.contains("/releases/latest")
         || path_lower.contains("/update");
@@ -596,10 +603,69 @@ pub(crate) fn normalize_subtitle_style(raw: Option<&str>) -> &'static str {
     }
 }
 
+pub(crate) fn top_level_apk_matches_flavor(raw_apk_url: &str, preferred_abi: &str) -> bool {
+    let pref_lower = preferred_abi.trim().to_ascii_lowercase();
+    let flavor_prefix = pref_lower.split_once(':').map(|(f, _)| f);
+    let basename = Url::parse(raw_apk_url)
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut s| s.next_back().map(str::to_string))
+        })
+        .unwrap_or_else(|| {
+            raw_apk_url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(raw_apk_url)
+                .rsplit('/')
+                .next()
+                .unwrap_or(raw_apk_url)
+                .to_string()
+        })
+        .to_ascii_lowercase();
+    let is_mobile_asset = basename.starts_with("frama-mobile-")
+        || basename.starts_with("android-mobile-")
+        || basename.contains("-mobile-");
+    let is_tv_asset = basename.starts_with("frama-tv-")
+        || basename.starts_with("android-tv-")
+        || basename.contains("-tv-")
+        || (!is_mobile_asset && basename.ends_with(".apk"));
+    match flavor_prefix {
+        Some("mobile") => is_mobile_asset,
+        Some("tv") | None => !is_mobile_asset && is_tv_asset,
+        Some(other) => basename.contains(&format!("-{other}-")),
+    }
+}
+
 pub(crate) fn normalize_buffer_preset(raw: Option<&str>) -> &'static str {
     match raw.map(str::trim).unwrap_or("standard") {
         "high_bitrate" => "high_bitrate",
         "fast_start" => "fast_start",
         _ => "standard",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::top_level_apk_matches_flavor;
+
+    #[test]
+    fn top_level_apk_url_strictly_enforces_mobile_and_tv_flavor_isolation() {
+        assert!(top_level_apk_matches_flavor(
+            "https://example.invalid/frama-mobile-v1.0.0-arm64-v8a.apk",
+            "mobile:arm64-v8a"
+        ));
+        assert!(!top_level_apk_matches_flavor(
+            "https://mobile-mirror.example.invalid/releases/frama-tv-v1.0.0-arm64-v8a.apk",
+            "mobile:arm64-v8a"
+        ));
+        assert!(top_level_apk_matches_flavor(
+            "https://mobile-mirror.example.invalid/releases/frama-tv-v1.0.0-arm64-v8a.apk",
+            "arm64-v8a"
+        ));
+        assert!(!top_level_apk_matches_flavor(
+            "https://example.invalid/frama-mobile-v1.0.0-arm64-v8a.apk",
+            "arm64-v8a"
+        ));
     }
 }

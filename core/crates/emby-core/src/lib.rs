@@ -3,6 +3,7 @@ mod backends;
 mod browse;
 mod capabilities;
 mod diagnostics;
+mod edition_match;
 mod mappers;
 mod playback;
 mod playback_extras;
@@ -89,6 +90,7 @@ pub struct EmbyCore {
     pub(crate) last_endpoint_probe: Mutex<HashMap<String, Instant>>,
     pub(crate) recent_item_details: Mutex<HashMap<(String, String), (Instant, MediaItemDto)>>,
     pub(crate) kids_readonly_borrow: std::sync::atomic::AtomicBool,
+    pub(crate) profile_switch_lock: tokio::sync::Mutex<()>,
     pub(crate) offline_flush_lock: tokio::sync::Mutex<()>,
 }
 
@@ -149,6 +151,7 @@ impl EmbyCore {
             last_endpoint_probe: Mutex::new(HashMap::new()),
             recent_item_details: Mutex::new(HashMap::new()),
             kids_readonly_borrow: std::sync::atomic::AtomicBool::new(false),
+            profile_switch_lock: tokio::sync::Mutex::new(()),
             offline_flush_lock: tokio::sync::Mutex::new(()),
         }))
     }
@@ -398,6 +401,17 @@ impl EmbyCore {
             .await
     }
 
+    pub async fn search_items_in_library(
+        &self,
+        keyword: String,
+        parent_id: String,
+        limit: u32,
+        include_item_types: Option<String>,
+    ) -> Result<Vec<MediaCard>, CoreError> {
+        self.search_items_in_library_impl(keyword, parent_id, limit, include_item_types)
+            .await
+    }
+
     pub async fn get_app_preferences(&self) -> Result<AppPreferences, CoreError> {
         self.get_app_preferences_impl().await
     }
@@ -619,6 +633,43 @@ impl EmbyCore {
     pub fn set_kids_readonly_borrow_mode(&self, enabled: bool) {
         self.kids_readonly_borrow
             .store(enabled, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Atomically lock read-only Kids borrow mode, switch to the personal profile, and activate
+    /// ONLY the explicitly authorized server inside a single serialized SQLite transaction.
+    /// Serialized by `profile_switch_lock`; on failure SQLite rolls back atomically and
+    /// `kids_readonly_borrow` is restored to its exact prior value (never clearing another active borrow lock).
+    pub async fn enter_kids_readonly_borrow(
+        &self,
+        personal_profile_id: String,
+        authorized_server_id: String,
+        fallback_kids_profile_id: String,
+    ) -> Result<Vec<ServerProfile>, CoreError> {
+        self.enter_kids_readonly_borrow_impl(
+            personal_profile_id,
+            authorized_server_id,
+            fallback_kids_profile_id,
+        )
+        .await
+    }
+
+    /// Atomically exit read-only Kids borrow mode by switching SQLite active profile to
+    /// `target_profile_id` FIRST under `profile_switch_lock`, and clearing `kids_readonly_borrow`
+    /// only after the switch commits.
+    pub async fn exit_kids_readonly_borrow(
+        &self,
+        target_profile_id: String,
+    ) -> Result<UserProfile, CoreError> {
+        self.exit_kids_readonly_borrow_impl(target_profile_id).await
+    }
+
+    /// Read-only fetch of library views for a specific profile's active server WITHOUT switching
+    /// SQLite `local_profiles.is_active` (zero concurrent profile-switch race).
+    pub async fn list_profile_home_libraries(
+        &self,
+        profile_id: String,
+    ) -> Result<Option<ProfileLibrariesSnapshot>, CoreError> {
+        self.list_profile_home_libraries_impl(profile_id).await
     }
 
     pub fn allocate_client_playback_seq(&self) -> u64 {

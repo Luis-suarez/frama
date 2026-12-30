@@ -137,25 +137,25 @@ enum class ServerKind(
         storageKey = "emby",
         displayLabel = "Emby",
         shortBadge = "Emby",
-        urlHint = "https://emby.example.com:8920",
+        urlHint = "https://cinema.home.example:8920",
     ),
     JELLYFIN(
         storageKey = "jellyfin",
         displayLabel = "Jellyfin",
         shortBadge = "Jellyfin",
-        urlHint = "http://192.168.1.10:8096",
+        urlHint = "http://nas.home.example:8096",
     ),
     PLEX(
         storageKey = "plex",
         displayLabel = "Plex",
         shortBadge = "Plex",
-        urlHint = "http://192.168.1.10:32400",
+        urlHint = "http://nas.home.example:32400",
     ),
     FNOS(
         storageKey = "fnos",
         displayLabel = "飞牛影视",
         shortBadge = "飞牛",
-        urlHint = "http://192.168.1.10:5666",
+        urlHint = "http://nas.home.example:5666",
     ),
     ;
 
@@ -346,6 +346,7 @@ data class MediaCard(
     val playedPercentage: Double?,
     val resumePositionMs: Long = 0L,
     val durationMs: Long? = null,
+    val genres: List<String> = emptyList(),
 )
 
 data class HomeSection(

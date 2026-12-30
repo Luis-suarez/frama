@@ -166,25 +166,49 @@ impl EmbyCore {
                     detail: format!("未找到指定的媒体版本源 '{req_id}'"),
                 })?
         } else if effective_bitrate_cap.is_some() || require_avplayer_compatible {
-            pb.media_sources
-                .iter()
-                .filter(|s| can_play_source(s) || server_kind == ServerKind::Plex)
-                .max_by_key(|s| {
-                    let fits_cap = match (effective_bitrate_cap, s.bitrate) {
-                        (Some(cap), Some(br)) => br <= cap,
-                        (Some(_), None) => false,
-                        (None, _) => true,
-                    };
-                    let av_native = !require_avplayer_compatible || is_avplayer_native_container(s);
-                    let has_hls = has_transcode_stream(s);
-                    let br_rank = if fits_cap {
-                        s.bitrate.unwrap_or(0)
-                    } else {
-                        u64::MAX.saturating_sub(s.bitrate.unwrap_or(0))
-                    };
-                    (fits_cap, av_native || has_hls, av_native, br_rank)
-                })
-                .unwrap_or(&pb.media_sources[0])
+            // Honor a remembered edition when it already fits within the active cellular cap
+            // (and AVPlayer compatibility constraint if required), so switching between multiple
+            // cap-compliant editions (e.g. 1080p Mandarin 5 Mbps vs 1080p Original 6.5 Mbps)
+            // never gets overridden by raw bitrate rank.
+            let remembered_within_cap = pick_remembered_media_source_dto(
+                &pb.media_sources,
+                item_mem.as_ref(),
+                series_mem.as_ref(),
+            )
+            .filter(|s| {
+                let playable = can_play_source(s) || server_kind == ServerKind::Plex;
+                let fits_cap = match (effective_bitrate_cap, s.bitrate) {
+                    (Some(cap), Some(br)) => br <= cap,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                let av_ok = !require_avplayer_compatible
+                    || is_avplayer_native_container(s)
+                    || has_transcode_stream(s);
+                playable && fits_cap && av_ok
+            });
+            remembered_within_cap.unwrap_or_else(|| {
+                pb.media_sources
+                    .iter()
+                    .filter(|s| can_play_source(s) || server_kind == ServerKind::Plex)
+                    .max_by_key(|s| {
+                        let fits_cap = match (effective_bitrate_cap, s.bitrate) {
+                            (Some(cap), Some(br)) => br <= cap,
+                            (Some(_), None) => false,
+                            (None, _) => true,
+                        };
+                        let av_native =
+                            !require_avplayer_compatible || is_avplayer_native_container(s);
+                        let has_hls = has_transcode_stream(s);
+                        let br_rank = if fits_cap {
+                            s.bitrate.unwrap_or(0)
+                        } else {
+                            u64::MAX.saturating_sub(s.bitrate.unwrap_or(0))
+                        };
+                        (fits_cap, av_native || has_hls, av_native, br_rank)
+                    })
+                    .unwrap_or(&pb.media_sources[0])
+            })
         } else if let Some(remembered) = pick_remembered_media_source_dto(
             &pb.media_sources,
             item_mem.as_ref(),
@@ -392,7 +416,7 @@ impl EmbyCore {
                 &auth_context,
                 &mut external_subtitles,
                 true,
-                true,
+                require_avplayer_compatible,
             )
             .await?;
 
@@ -576,32 +600,37 @@ impl EmbyCore {
             });
         }
 
+        let clean_series_id = normalize_opt_string(detail.series_id.as_deref());
+        let srv_for_mem = active.id.clone();
+        let item_scope = item_memory_scope_key(&item_id);
+        let series_scope = clean_series_id.as_deref().map(series_memory_scope_key);
+        let (item_mem, series_mem) = self
+            .store
+            .run(move |db| {
+                let im = db
+                    .get_playback_track_memory(&srv_for_mem, &item_scope)
+                    .ok()
+                    .flatten();
+                let sm = series_scope.as_deref().and_then(|scope| {
+                    db.get_playback_track_memory(&srv_for_mem, scope)
+                        .ok()
+                        .flatten()
+                });
+                Ok((im, sm))
+            })
+            .await?;
+
         let requested_id = media_source_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let selected: &MediaSourceDto = if let Some(req_id) = requested_id {
-            pb.media_sources
-                .iter()
-                .find(|s| s.id == req_id)
-                .ok_or_else(|| CoreError::UnsupportedMedia {
-                    detail: format!("未找到指定的媒体版本源 '{req_id}'"),
-                })?
-        } else if require_avplayer_compatible {
-            pb.media_sources
-                .iter()
-                .find(|s| {
-                    !is_disc_image_media_source(s)
-                        && is_avplayer_native_container(s)
-                        && can_direct_play(s)
-                })
-                .unwrap_or(&pb.media_sources[0])
-        } else {
-            pb.media_sources
-                .iter()
-                .find(|s| !is_disc_image_media_source(s) && can_direct_play(s))
-                .unwrap_or(&pb.media_sources[0])
-        };
+        let selected: &MediaSourceDto = pick_offline_media_source_dto(
+            &pb.media_sources,
+            requested_id,
+            item_mem.as_ref(),
+            series_mem.as_ref(),
+            require_avplayer_compatible,
+        )?;
 
         if is_disc_image_media_source(selected) {
             return Err(CoreError::UnsupportedMedia {
@@ -685,6 +714,26 @@ impl EmbyCore {
             .or(detail.run_time_ticks)
             .filter(|&t| t > 0)
             .map(ticks_to_ms);
+        let skip_scope_id = clean_series_id
+            .as_deref()
+            .unwrap_or(item_id.as_str())
+            .to_string();
+        let srv_for_skip = active.id.clone();
+        let custom_skip = self
+            .store
+            .run(move |db| db.get_series_skip_preference(&srv_for_skip, &skip_scope_id))
+            .await
+            .ok()
+            .flatten();
+        let custom_intro_end_ms = custom_skip.as_ref().and_then(|p| p.intro_end_ms);
+        let custom_outro_duration_ms = custom_skip.as_ref().and_then(|p| p.outro_duration_ms);
+        let chapter_markers = extract_skip_markers(&detail.chapters, duration_ms);
+        let skip_markers = resolve_effective_skip_markers(
+            &detail.chapters,
+            duration_ms,
+            custom_intro_end_ms,
+            custom_outro_duration_ms,
+        );
         let all_sources: Vec<MediaSourceSummary> = pb
             .media_sources
             .iter()
@@ -702,7 +751,7 @@ impl EmbyCore {
             server_id: active.id.clone(),
             auth_context,
             item_id,
-            series_id: normalize_opt_string(detail.series_id.as_deref()),
+            series_id: clean_series_id,
             title: detail.name.clone(),
             stream_url: direct_url,
             relay_stream_url,
@@ -714,18 +763,22 @@ impl EmbyCore {
             audio_tracks: Vec::new(),
             subtitle_tracks: Vec::new(),
             external_subtitles: ext_subs,
-            preferred_audio_language: None,
-            preferred_subtitle_language: None,
-            remembered_selection: None,
+            preferred_audio_language: pick_preferred_audio_language(&selected.media_streams),
+            preferred_subtitle_language: pick_preferred_subtitle_language(&selected.media_streams),
+            remembered_selection: build_remembered_track_selection(
+                &selected.id,
+                item_mem.as_ref(),
+                series_mem.as_ref(),
+            ),
             media_sources: all_sources,
-            intro_start_ms: None,
-            intro_end_ms: None,
-            outro_start_ms: None,
-            chapter_intro_start_ms: None,
-            chapter_intro_end_ms: None,
-            chapter_outro_start_ms: None,
-            custom_intro_end_ms: None,
-            custom_outro_duration_ms: None,
+            intro_start_ms: skip_markers.intro_start_ms,
+            intro_end_ms: skip_markers.intro_end_ms,
+            outro_start_ms: skip_markers.outro_start_ms,
+            chapter_intro_start_ms: chapter_markers.intro_start_ms,
+            chapter_intro_end_ms: chapter_markers.intro_end_ms,
+            chapter_outro_start_ms: chapter_markers.outro_start_ms,
+            custom_intro_end_ms,
+            custom_outro_duration_ms,
         })
     }
 
@@ -870,5 +923,48 @@ impl EmbyCore {
             )
             .await?;
         Ok(bytes)
+    }
+}
+
+/// Select the media source for offline downloads:
+/// 1. Explicit `requested_id` (error if absent);
+/// 2. Series/item `playback_track_memory` match (`pick_remembered_media_source_dto`) so "Cache Season"
+///    faithfully inherits the user's chosen 1080p/lightweight version instead of silently downloading a 4K REMUX;
+/// 3. Fallback to first AVPlayer-compatible (iOS) or direct-playable non-ISO source.
+pub(crate) fn pick_offline_media_source_dto<'a>(
+    sources: &'a [MediaSourceDto],
+    requested_id: Option<&str>,
+    item_mem: Option<&emby_store::PlaybackTrackMemoryRecord>,
+    series_mem: Option<&emby_store::PlaybackTrackMemoryRecord>,
+    require_avplayer_compatible: bool,
+) -> Result<&'a MediaSourceDto, CoreError> {
+    if let Some(req_id) = requested_id {
+        return sources.iter().find(|s| s.id == req_id).ok_or_else(|| {
+            CoreError::UnsupportedMedia {
+                detail: format!("未找到指定的媒体版本源 '{req_id}'"),
+            }
+        });
+    }
+    if let Some(remembered) = pick_remembered_media_source_dto(sources, item_mem, series_mem) {
+        if !is_disc_image_media_source(remembered)
+            && (require_avplayer_compatible || can_direct_play(remembered))
+        {
+            return Ok(remembered);
+        }
+    }
+    if require_avplayer_compatible {
+        Ok(sources
+            .iter()
+            .find(|s| {
+                !is_disc_image_media_source(s)
+                    && is_avplayer_native_container(s)
+                    && can_direct_play(s)
+            })
+            .unwrap_or(&sources[0]))
+    } else {
+        Ok(sources
+            .iter()
+            .find(|s| !is_disc_image_media_source(s) && can_direct_play(s))
+            .unwrap_or(&sources[0]))
     }
 }

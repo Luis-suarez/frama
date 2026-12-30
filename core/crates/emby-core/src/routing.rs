@@ -71,6 +71,8 @@ impl EmbyCore {
         &self,
         profile_id: String,
     ) -> Result<UserProfile, CoreError> {
+        let _guard = self.profile_switch_lock.lock().await;
+        self.ensure_not_kids_readonly_borrow()?;
         let clean = profile_id.trim().to_string();
         if clean.is_empty() {
             return Err(CoreError::InvalidInput {
@@ -82,6 +84,69 @@ impl EmbyCore {
             .store
             .run(move |db| db.switch_active_profile(&clean, now))
             .await?;
+        self.media_relay.revoke_all();
+        Ok(UserProfile::from(switched))
+    }
+
+    pub(crate) async fn enter_kids_readonly_borrow_impl(
+        &self,
+        personal_profile_id: String,
+        authorized_server_id: String,
+        fallback_kids_profile_id: String,
+    ) -> Result<Vec<ServerProfile>, CoreError> {
+        let _guard = self.profile_switch_lock.lock().await;
+        let clean_personal = personal_profile_id.trim().to_string();
+        let clean_server = authorized_server_id.trim().to_string();
+        let clean_kids = fallback_kids_profile_id.trim().to_string();
+        if clean_personal.is_empty() || clean_server.is_empty() || clean_kids.is_empty() {
+            return Err(CoreError::InvalidInput {
+                detail: "儿童只读借用参数不能为空".to_string(),
+            });
+        }
+        // Arm read-only borrow guard BEFORE touching active profile/server so concurrent coroutines
+        // can NEVER slip a mutation onto Personal Space during the switch. Record prior state so a
+        // failed re-entrant/concurrent call NEVER clears an already-active borrow lock.
+        let prev_borrow = self
+            .kids_readonly_borrow
+            .swap(true, std::sync::atomic::Ordering::SeqCst);
+        let now = now_epoch_secs();
+        let result = self
+            .store
+            .run(move |db| db.switch_active_profile_and_server(&clean_personal, &clean_server, now))
+            .await;
+
+        match result {
+            Ok(rows) => {
+                self.media_relay.revoke_all();
+                Ok(rows.into_iter().map(ServerProfile::from).collect())
+            }
+            Err(err) => {
+                self.kids_readonly_borrow
+                    .store(prev_borrow, std::sync::atomic::Ordering::SeqCst);
+                self.media_relay.revoke_all();
+                Err(CoreError::from(err))
+            }
+        }
+    }
+
+    pub(crate) async fn exit_kids_readonly_borrow_impl(
+        &self,
+        target_profile_id: String,
+    ) -> Result<UserProfile, CoreError> {
+        let _guard = self.profile_switch_lock.lock().await;
+        let clean = target_profile_id.trim().to_string();
+        if clean.is_empty() {
+            return Err(CoreError::InvalidInput {
+                detail: "profile_id 不能为空".to_string(),
+            });
+        }
+        let now = now_epoch_secs();
+        let switched = self
+            .store
+            .run(move |db| db.switch_active_profile(&clean, now))
+            .await?;
+        self.kids_readonly_borrow
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         self.media_relay.revoke_all();
         Ok(UserProfile::from(switched))
     }

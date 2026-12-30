@@ -116,6 +116,10 @@ class CheckArchGuardsTests(unittest.TestCase):
             'fun log(api_key: String) { Log.d("Frama", "key=$api_key") }\n',
         )
         self._write(
+            "android-mobile/src/main/kotlin/MobileApp.kt",
+            'fun log(access_token: String) { Log.d("Frama", "tok=$access_token") }\n',
+        )
+        self._write(
             "apple/Sources/FramaCoreKit/Client.swift",
             'func log(access_token: String) {\n'
             '    logger.info("tok=\\(access_token)")\n'
@@ -123,8 +127,21 @@ class CheckArchGuardsTests(unittest.TestCase):
             '}\n',
         )
         violations = mod.check_repo(self.root)
-        self.assertEqual(len(violations), 3)
+        self.assertEqual(len(violations), 4)
         self.assertTrue(all(v.rule == "no-unredacted-secret-logs" for v in violations))
+
+    def test_android_mobile_blocks_direct_emby_http(self) -> None:
+        self._write(
+            "android-mobile/src/main/kotlin/BadClient.kt",
+            'val url = "$base/Users/AuthenticateByName"\n',
+        )
+        self._write(
+            "android-mobile/src/androidTest/kotlin/FakeServerTest.kt",
+            'val url = "$base/Users/AuthenticateByName"\n',
+        )
+        violations = mod.check_repo(self.root)
+        self.assertEqual(len(violations), 1)
+        self.assertEqual(violations[0].rule, "ui-no-direct-emby-http")
 
     def test_apple_guards_block_direct_http_gpl_and_ios_hot_update(self) -> None:
         self._write(

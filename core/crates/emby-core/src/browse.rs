@@ -10,7 +10,7 @@ use crate::mappers::{
 };
 use crate::types::{
     CoreError, EpisodeItem, HomeData, ItemDetail, LibraryQuery, MediaCard, MediaLibraryView,
-    PagedItems, SeasonInfo, ServerKind, ServerLoginInput, ServerProfile,
+    PagedItems, ProfileLibrariesSnapshot, SeasonInfo, ServerKind, ServerLoginInput, ServerProfile,
 };
 use crate::EmbyCore;
 
@@ -43,9 +43,25 @@ impl EmbyCore {
                 detail: "推送非 Plex 服务器时登录用户名不能为空".to_string(),
             });
         }
-        if input.server_kind == ServerKind::Plex && input.password.trim().is_empty() {
+        let mut effective_password = input.password;
+        if input.server_kind == ServerKind::Plex && effective_password.trim().is_empty() {
+            // Seamlessly reuse the active logged-in Plex server's encrypted token inside Rust Core
+            // (never exposing plaintext tokens to Kotlin UI) when pushing the same Plex server to TV.
+            if let Ok(active) = self.require_active_server().await {
+                let normalized_active_url = normalize_base_url(&active.base_url)
+                    .map(|u| u.as_str().trim_end_matches('/').to_string())
+                    .unwrap_or_else(|_| active.base_url.trim_end_matches('/').to_string());
+                if ServerKind::from_storage_key(&active.server_type) == ServerKind::Plex
+                    && normalized_active_url.eq_ignore_ascii_case(&clean_server_url)
+                    && !active.access_token.trim().is_empty()
+                {
+                    effective_password = active.access_token;
+                }
+            }
+        }
+        if input.server_kind == ServerKind::Plex && effective_password.trim().is_empty() {
             return Err(CoreError::InvalidInput {
-                detail: "推送 Plex 服务器至电视端时必须提供有效 X-Plex-Token".to_string(),
+                detail: "推送 Plex 服务器至电视端时必须提供有效 Plex 访问令牌（或先在本机登录同一 Plex 服务器后直接推送）".to_string(),
             });
         }
         let clean_tv_proxy =
@@ -61,7 +77,7 @@ impl EmbyCore {
             ("server_kind", input.server_kind.as_storage_key()),
             ("server_url", clean_server_url.as_str()),
             ("username", clean_username.as_str()),
-            ("password", input.password.as_str()),
+            ("password", effective_password.as_str()),
             ("display_name", display_name.as_str()),
             ("proxy_url", proxy_field.as_str()),
         ];
@@ -117,6 +133,40 @@ impl EmbyCore {
             .into_iter()
             .map(|dto| map_library_view(server_kind, &base_url, dto))
             .collect())
+    }
+
+    pub(crate) async fn list_profile_home_libraries_impl(
+        &self,
+        profile_id: String,
+    ) -> Result<Option<ProfileLibrariesSnapshot>, CoreError> {
+        let clean = profile_id.trim().to_string();
+        if clean.is_empty() {
+            return Err(CoreError::InvalidInput {
+                detail: "profile_id 不能为空".to_string(),
+            });
+        }
+        let server = self
+            .store
+            .run(move |db| db.get_active_server_for_profile(&clean))
+            .await?;
+        let Some(server) = server else {
+            return Ok(None);
+        };
+        if server.access_token.trim().is_empty() {
+            return Ok(None);
+        }
+        let api = self.api_for_server(&server)?;
+        let server_kind = ServerKind::from_storage_key(&server.server_type);
+        let base_url = normalize_base_url(&server.base_url)?;
+        let items = backends::get_library_views(&api, &server, &base_url).await?;
+        let libraries = items
+            .into_iter()
+            .map(|dto| map_library_view(server_kind, &base_url, dto))
+            .collect();
+        Ok(Some(ProfileLibrariesSnapshot {
+            server_id: server.id,
+            libraries,
+        }))
     }
 
     pub(crate) async fn get_home_data_impl(&self) -> Result<HomeData, CoreError> {
@@ -323,6 +373,95 @@ impl EmbyCore {
         Ok(cards)
     }
 
+    pub(crate) async fn search_items_in_library_impl(
+        &self,
+        keyword: String,
+        parent_id: String,
+        limit: u32,
+        include_item_types: Option<String>,
+    ) -> Result<Vec<MediaCard>, CoreError> {
+        let trimmed = keyword.trim();
+        let clean_parent = parent_id.trim();
+        if trimmed.is_empty() || clean_parent.is_empty() {
+            return Ok(Vec::new());
+        }
+        let active = self.require_active_server().await?;
+        let api = self.api_for_server(&active)?;
+        let server_kind = ServerKind::from_storage_key(&active.server_type);
+        let base_url = normalize_base_url(&active.base_url)?;
+        let clamped_limit = limit.clamp(1, 40);
+
+        let items = match server_kind {
+            ServerKind::Emby | ServerKind::Jellyfin => {
+                // Native server-side ParentId scoping: works on arbitrarily large libraries in 1
+                // request and never leaks items outside the authorized library.
+                api.search_items_in_parent(
+                    &base_url,
+                    &active.user_id,
+                    &active.access_token,
+                    trimmed,
+                    clamped_limit,
+                    include_item_types.as_deref(),
+                    Some(clean_parent),
+                )
+                .await?
+            }
+            ServerKind::Plex | ServerKind::FnOs => {
+                // Scoped fallback for backends without native ParentId search query parameter:
+                // inspect bounded pages strictly inside `clean_parent` without touching other libraries.
+                let lower_kw = trimmed.to_lowercase();
+                let mut matched = Vec::new();
+                let mut offset: u32 = 0;
+                for _ in 0..4 {
+                    let query = LibraryQuery {
+                        parent_id: clean_parent.to_string(),
+                        start_index: offset,
+                        limit: 60,
+                        sort_by: None,
+                        sort_order: None,
+                        include_item_types: include_item_types.clone(),
+                        filters: None,
+                        min_year: None,
+                        max_year: None,
+                        genre: None,
+                    };
+                    let resp =
+                        backends::get_library_items(&api, &active, &base_url, &query).await?;
+                    let page_len = resp.items.len() as u32;
+                    for dto in resp.items {
+                        let name_hit = dto.name.to_lowercase().contains(&lower_kw);
+                        let series_hit = dto
+                            .series_name
+                            .as_deref()
+                            .is_some_and(|n| n.to_lowercase().contains(&lower_kw));
+                        if name_hit || series_hit {
+                            matched.push(dto);
+                            if matched.len() >= clamped_limit as usize {
+                                break;
+                            }
+                        }
+                    }
+                    offset = offset.saturating_add(page_len);
+                    if page_len < 60
+                        || offset >= resp.total_record_count
+                        || matched.len() >= clamped_limit as usize
+                    {
+                        break;
+                    }
+                }
+                matched
+            }
+        };
+
+        let mut cards: Vec<MediaCard> = items
+            .into_iter()
+            .map(|dto| map_media_card(server_kind, &base_url, dto))
+            .collect();
+        self.cache_and_fill_card_ratings(&active.id, &mut cards, &HashMap::new())
+            .await;
+        Ok(cards)
+    }
+
     pub(crate) async fn set_item_played_impl(
         &self,
         item_id: String,
@@ -334,12 +473,51 @@ impl EmbyCore {
         let active = self.require_active_server().await?;
         let api = self.api_for_server(&active)?;
         let base_url = normalize_base_url(&active.base_url)?;
+        let cached_item_type = self
+            .take_cached_item_detail(&active.id, &item_id)
+            .map(|dto| dto.item_type);
         backends::set_item_played(&api, &active, &base_url, &item_id, played).await?;
         self.invalidate_recent_item_detail(&active.id, &item_id);
+
+        let mut ids_to_clear = vec![item_id.clone()];
+        let srv_check = active.id.clone();
+        let item_check = item_id.clone();
+        let has_other_progress = self
+            .store
+            .run(move |db| db.has_other_local_or_offline_progress(&srv_check, &item_check))
+            .await
+            .unwrap_or(false);
+        // When marking a Series watched/unwatched while the server has other local progress or
+        // queued offline events, cascade-clear episode progress & offline queue entries so child
+        // episodes can never roll back or re-upload stale positions.
+        if has_other_progress {
+            let is_series = match cached_item_type.as_deref() {
+                Some(t) => t.eq_ignore_ascii_case("Series"),
+                None => backends::get_item_detail_dto(&api, &active, &base_url, &item_id)
+                    .await
+                    .is_ok_and(|dto| dto.item_type.eq_ignore_ascii_case("Series")),
+            };
+            if is_series {
+                if let Ok(seasons) = backends::get_seasons(&api, &active, &base_url, &item_id).await
+                {
+                    for season in seasons {
+                        if let Ok(eps) =
+                            backends::get_episodes(&api, &active, &base_url, &item_id, &season.id)
+                                .await
+                        {
+                            for ep in eps {
+                                self.invalidate_recent_item_detail(&active.id, &ep.id);
+                                ids_to_clear.push(ep.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let srv_id = active.id.clone();
         let _ = self
             .store
-            .run(move |db| db.delete_local_playback_progress(&srv_id, &item_id))
+            .run(move |db| db.clear_item_progress_and_offline_events(&srv_id, &ids_to_clear))
             .await;
         Ok(())
     }

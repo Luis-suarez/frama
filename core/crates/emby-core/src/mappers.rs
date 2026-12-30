@@ -3,6 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use emby_api::{
     build_backdrop_image_url, build_primary_image_url, is_disc_image_media_source,
     is_hls_stream_url, ticks_to_ms, MediaItemDto, MediaSourceDto, MediaStreamDto, PersonDto,
+    UserDataDto,
 };
 use emby_store::PlaybackTrackMemoryRecord;
 use url::Url;
@@ -53,148 +54,9 @@ pub(crate) fn normalize_opt_string(raw: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-pub(crate) fn extract_source_signature_tokens(
-    name: Option<&str>,
-    badge: Option<&str>,
-) -> Vec<String> {
-    let combined =
-        format!("{} {}", name.unwrap_or_default(), badge.unwrap_or_default()).to_ascii_lowercase();
-    let mut tokens = Vec::new();
-    for raw in combined.split(|c: char| !c.is_ascii_alphanumeric() && c != '+') {
-        let tok = raw.trim();
-        if tok.is_empty() {
-            continue;
-        }
-        let canonical = match tok {
-            "2160p" | "4k" | "uhd" => Some("4k"),
-            "1080p" | "fhd" => Some("1080p"),
-            "720p" | "hd" => Some("720p"),
-            "remux" => Some("remux"),
-            "bluray" | "bdrip" | "bdremux" => Some("bluray"),
-            "webdl" | "webrip" | "web" => Some("web"),
-            "dv" | "dovi" | "dolbyvision" => Some("dv"),
-            "hdr10+" | "hdr10plus" => Some("hdr10+"),
-            "hdr10" | "hdr" => Some("hdr"),
-            "sdr" => Some("sdr"),
-            "hevc" | "x265" | "h265" => Some("hevc"),
-            "avc" | "x264" | "h264" => Some("avc"),
-            "av1" => Some("av1"),
-            "atmos" | "truehd" => Some("atmos"),
-            "dts" | "dtshd" => Some("dts"),
-            _ if tok.len() >= 3 => Some(tok),
-            _ => None,
-        };
-        if let Some(c) = canonical {
-            if !tokens.iter().any(|existing| existing == c) {
-                tokens.push(c.to_string());
-            }
-        }
-    }
-    tokens
-}
-
-pub(crate) fn score_media_source_hint(
-    candidate_name: Option<&str>,
-    candidate_badge: Option<&str>,
-    target_name: Option<&str>,
-    target_badge: Option<&str>,
-) -> u32 {
-    let mut score = 0u32;
-    let c_name = candidate_name.map(str::trim).filter(|s| !s.is_empty());
-    let t_name = target_name.map(str::trim).filter(|s| !s.is_empty());
-    if let (Some(cn), Some(tn)) = (c_name, t_name) {
-        if cn.eq_ignore_ascii_case(tn) {
-            score += 120;
-        }
-    }
-    let c_badge = candidate_badge.map(str::trim).filter(|s| !s.is_empty());
-    let t_badge = target_badge.map(str::trim).filter(|s| !s.is_empty());
-    if let (Some(cb), Some(tb)) = (c_badge, t_badge) {
-        if cb.eq_ignore_ascii_case(tb) {
-            score += 60;
-        } else {
-            let c_res = cb.split('·').next().map(str::trim).unwrap_or("");
-            let t_res = tb.split('·').next().map(str::trim).unwrap_or("");
-            if !c_res.is_empty() && c_res.eq_ignore_ascii_case(t_res) {
-                score += 25;
-            }
-        }
-    }
-    let target_tokens = extract_source_signature_tokens(t_name, t_badge);
-    if !target_tokens.is_empty() {
-        let candidate_tokens = extract_source_signature_tokens(c_name, c_badge);
-        let overlap = target_tokens
-            .iter()
-            .filter(|t| candidate_tokens.contains(*t))
-            .count() as u32;
-        score += overlap * 15;
-    }
-    score
-}
-
-pub(crate) fn pick_remembered_media_source_dto<'a>(
-    sources: &'a [MediaSourceDto],
-    item_mem: Option<&PlaybackTrackMemoryRecord>,
-    series_mem: Option<&PlaybackTrackMemoryRecord>,
-) -> Option<&'a MediaSourceDto> {
-    if let Some(id) = item_mem.and_then(|m| m.media_source_id.as_deref()) {
-        if let Some(exact) = sources.iter().find(|s| s.id == id && can_play_source(s)) {
-            return Some(exact);
-        }
-    }
-    let hint = [item_mem, series_mem]
-        .into_iter()
-        .flatten()
-        .find(|m| m.media_source_name.is_some() || m.media_source_badge.is_some())?;
-    sources
-        .iter()
-        .filter(|s| can_play_source(s))
-        .filter_map(|s| {
-            let badge = build_video_badge(s);
-            let sc = score_media_source_hint(
-                s.name.as_deref(),
-                badge.as_deref(),
-                hint.media_source_name.as_deref(),
-                hint.media_source_badge.as_deref(),
-            );
-            (sc > 0).then_some((sc, s))
-        })
-        .max_by_key(|(sc, _)| *sc)
-        .map(|(_, s)| s)
-}
-
-pub(crate) fn pick_remembered_media_source_summary<'a>(
-    sources: &'a [MediaSourceSummary],
-    item_mem: Option<&PlaybackTrackMemoryRecord>,
-    series_mem: Option<&PlaybackTrackMemoryRecord>,
-) -> Option<&'a MediaSourceSummary> {
-    if let Some(id) = item_mem.and_then(|m| m.media_source_id.as_deref()) {
-        if let Some(exact) = sources
-            .iter()
-            .find(|s| s.id == id && (s.supports_direct_play || s.supports_direct_stream))
-        {
-            return Some(exact);
-        }
-    }
-    let hint = [item_mem, series_mem]
-        .into_iter()
-        .flatten()
-        .find(|m| m.media_source_name.is_some() || m.media_source_badge.is_some())?;
-    sources
-        .iter()
-        .filter(|s| s.supports_direct_play || s.supports_direct_stream)
-        .filter_map(|s| {
-            let sc = score_media_source_hint(
-                Some(s.name.as_str()),
-                s.video_badge.as_deref(),
-                hint.media_source_name.as_deref(),
-                hint.media_source_badge.as_deref(),
-            );
-            (sc > 0).then_some((sc, s))
-        })
-        .max_by_key(|(sc, _)| *sc)
-        .map(|(_, s)| s)
-}
+pub(crate) use crate::edition_match::{
+    pick_remembered_media_source_dto, pick_remembered_media_source_summary,
+};
 
 fn has_audio_memory(rec: &PlaybackTrackMemoryRecord) -> bool {
     rec.audio_language.is_some()
@@ -707,6 +569,24 @@ pub(crate) fn resolve_display_year(dto: &MediaItemDto) -> Option<u32> {
     })
 }
 
+/// Normalize `played_percentage` against the authoritative `user_data.played` flag so that:
+/// - manually marked-as-watched items (`played == true`, `played_percentage == Some(0.0)` or `None`)
+///   consistently report `Some(100.0)` across cards, details, and episodes;
+/// - explicitly unwatched items (`played == false`) never display a stale `>= 95%` watched badge
+///   even if a media server leaves behind a stale `played_percentage == 100.0`.
+pub(crate) fn resolve_normalized_played_percentage(user_data: Option<&UserDataDto>) -> Option<f64> {
+    let ud = user_data?;
+    if ud.played {
+        return Some(100.0);
+    }
+    if ud.playback_position_ticks == 0 {
+        return None;
+    }
+    ud.played_percentage
+        .filter(|&p| p > 0.0)
+        .map(|p| p.min(94.9))
+}
+
 pub(crate) fn map_media_card(
     server_kind: ServerKind,
     base_url: &Url,
@@ -723,7 +603,7 @@ pub(crate) fn map_media_card(
         360,
     );
     let backdrop_url = resolve_dto_backdrop_image_url(server_kind, base_url, &dto, 1280);
-    let played_percentage = dto.user_data.as_ref().and_then(|u| u.played_percentage);
+    let played_percentage = resolve_normalized_played_percentage(dto.user_data.as_ref());
     let resume_position_ms = dto
         .user_data
         .as_ref()
@@ -828,7 +708,7 @@ pub(crate) fn map_item_detail(
         .as_ref()
         .map(|u| ticks_to_ms(u.playback_position_ticks))
         .unwrap_or(0);
-    let played_percentage = dto.user_data.as_ref().and_then(|u| u.played_percentage);
+    let played_percentage = resolve_normalized_played_percentage(dto.user_data.as_ref());
     let is_played = dto.user_data.as_ref().map(|u| u.played).unwrap_or(false);
     let is_favorite = dto
         .user_data
@@ -906,7 +786,7 @@ pub(crate) fn map_episode(
         .as_ref()
         .map(|u| ticks_to_ms(u.playback_position_ticks))
         .unwrap_or(0);
-    let played_percentage = dto.user_data.as_ref().and_then(|u| u.played_percentage);
+    let played_percentage = resolve_normalized_played_percentage(dto.user_data.as_ref());
     let duration_ms = dto.run_time_ticks.filter(|&t| t > 0).map(ticks_to_ms);
 
     EpisodeItem {
@@ -935,4 +815,45 @@ pub(crate) fn now_epoch_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod played_badge_tests {
+    use super::*;
+
+    #[test]
+    fn manual_watched_without_percentage_reports_100() {
+        let ud = UserDataDto {
+            playback_position_ticks: 0,
+            played_percentage: Some(0.0),
+            played: true,
+            is_favorite: false,
+            last_played_date: None,
+        };
+        assert_eq!(resolve_normalized_played_percentage(Some(&ud)), Some(100.0));
+    }
+
+    #[test]
+    fn unwatched_with_stale_100_percentage_never_shows_watched_badge() {
+        let cleared = UserDataDto {
+            playback_position_ticks: 0,
+            played_percentage: Some(100.0),
+            played: false,
+            is_favorite: false,
+            last_played_date: None,
+        };
+        assert_eq!(resolve_normalized_played_percentage(Some(&cleared)), None);
+
+        let resumed = UserDataDto {
+            playback_position_ticks: 100_000_000,
+            played_percentage: Some(100.0),
+            played: false,
+            is_favorite: false,
+            last_played_date: None,
+        };
+        assert_eq!(
+            resolve_normalized_played_percentage(Some(&resumed)),
+            Some(94.9)
+        );
+    }
 }

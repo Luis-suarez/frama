@@ -83,9 +83,12 @@ object EmbyOriginSafeHttp {
      * - Non-null valid HTTP proxy ALWAYS returns `Proxy(HTTP, createUnresolved(host, port))` so
      *   target hostnames are resolved remotely by the trusted proxy.
      */
-    private class FixedServerProxySelector(proxyUrl: String?) : ProxySelector() {
-        private val fixedProxy: Proxy = if (proxyUrl.isNullOrBlank()) {
-            Proxy.NO_PROXY
+    private class FixedServerProxySelector(
+        proxyUrl: String?,
+        private val followSystemProxy: Boolean = false,
+    ) : ProxySelector() {
+        private val fixedProxy: Proxy? = if (proxyUrl.isNullOrBlank()) {
+            if (followSystemProxy) null else Proxy.NO_PROXY
         } else {
             val parsed = parsePasswordlessHttpProxyUrl(proxyUrl)
                 ?: throw IllegalArgumentException("Invalid Phase-1 passwordless HTTP proxy URL")
@@ -96,7 +99,18 @@ object EmbyOriginSafeHttp {
             if (isLocalLoopbackHost(uri?.host)) {
                 return mutableListOf(Proxy.NO_PROXY)
             }
-            return mutableListOf(fixedProxy)
+            val fixed = fixedProxy
+            if (fixed != null) {
+                return mutableListOf(fixed)
+            }
+            val systemSelected = runCatching {
+                ProxySelector.getDefault()?.select(uri)
+            }.getOrNull()
+            return if (!systemSelected.isNullOrEmpty()) {
+                systemSelected.toMutableList()
+            } else {
+                mutableListOf(Proxy.NO_PROXY)
+            }
         }
 
         override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit
@@ -205,6 +219,11 @@ object EmbyOriginSafeHttp {
         fun clearRedirectCache() {
             redirectCache?.clear()
         }
+
+        fun close() {
+            redirectCache?.clear()
+            runCatching { client.connectionPool.evictAll() }
+        }
     }
 
     /**
@@ -216,6 +235,7 @@ object EmbyOriginSafeHttp {
         boundAuth: ServerAuthContext?,
         redirectCacheTtlMs: Long = DEFAULT_REDIRECT_CACHE_TTL_MS,
         clockMs: () -> Long = ::monotonicClockMs,
+        followSystemProxy: Boolean = false,
     ): MediaHttpClientHandle {
         val redirectCache = if (redirectCacheTtlMs > 0L) {
             RedirectTargetCache(
@@ -226,18 +246,18 @@ object EmbyOriginSafeHttp {
         } else {
             null
         }
-        val rawProxy = boundAuth?.proxyUrl?.trim()?.takeIf { it.isNotEmpty() }
+        val rawProxy = if (followSystemProxy) null else boundAuth?.proxyUrl?.trim()?.takeIf { it.isNotEmpty() }
         val parsedProxy = rawProxy?.let(::parsePasswordlessHttpProxyUrl)
         val builder = SHARED_MEDIA_BASE_CLIENT.newBuilder()
         if (rawProxy != null && parsedProxy == null) {
             // Strict proxy fail-closed: NEVER silently fall back to direct networking.
             builder
-                .proxySelector(FixedServerProxySelector(null))
+                .proxySelector(FixedServerProxySelector(null, followSystemProxy = false))
                 .addInterceptor(InvalidProxyFailClosedInterceptor("无效的服务器 HTTP 代理配置，已中止直连"))
         } else {
             val normalizedProxy = parsedProxy?.normalizedUrl
             builder
-                .proxySelector(FixedServerProxySelector(normalizedProxy))
+                .proxySelector(FixedServerProxySelector(normalizedProxy, followSystemProxy = followSystemProxy))
                 .connectionPool(ConnectionPool(2, 30, TimeUnit.SECONDS))
                 .addInterceptor(
                     OriginSafeRedirectInterceptor(
@@ -318,6 +338,7 @@ object EmbyOriginSafeHttp {
      * - Fails closed (never silently falls back to direct) when a server specifies an invalid proxy.
      */
     fun createImageCallFactory(
+        followSystemProxy: Boolean = false,
         authProvider: () -> ServerAuthContext?,
     ): Call.Factory {
         val sharedDispatcher = Dispatcher().apply {
@@ -332,7 +353,7 @@ object EmbyOriginSafeHttp {
         val lock = Any()
 
         fun clientForProxy(normalizedProxy: String?): OkHttpClient {
-            val key = normalizedProxy ?: "DIRECT"
+            val key = normalizedProxy ?: if (followSystemProxy) "SYSTEM" else "DIRECT"
             synchronized(lock) {
                 clientsByProxy[key]?.let { return it }
                 val created = OkHttpClient.Builder()
@@ -342,7 +363,7 @@ object EmbyOriginSafeHttp {
                     .readTimeout(20, TimeUnit.SECONDS)
                     .followRedirects(false)
                     .followSslRedirects(false)
-                    .proxySelector(FixedServerProxySelector(normalizedProxy))
+                    .proxySelector(FixedServerProxySelector(normalizedProxy, followSystemProxy = followSystemProxy))
                     .addInterceptor(
                         OriginSafeRedirectInterceptor(
                             authProvider = { null },
@@ -357,7 +378,7 @@ object EmbyOriginSafeHttp {
 
         return Call.Factory { request ->
             val frozenAuth = authProvider()
-            val rawProxy = frozenAuth?.proxyUrl?.trim()?.takeIf { it.isNotEmpty() }
+            val rawProxy = if (followSystemProxy) null else frozenAuth?.proxyUrl?.trim()?.takeIf { it.isNotEmpty() }
             val normalizedProxy = if (rawProxy != null) {
                 parsePasswordlessHttpProxyUrl(rawProxy)?.normalizedUrl
                     ?: return@Factory FailingCall(
@@ -622,7 +643,7 @@ object EmbyOriginSafeHttp {
                 }
                 return builder.build()
             }
-            SENSITIVE_HEADERS.filterNot { it == "Cookie" }.forEach { builder.removeHeader(it) }
+            SENSITIVE_HEADERS.forEach { builder.removeHeader(it) }
             return builder.build()
         }
 

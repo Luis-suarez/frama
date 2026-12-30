@@ -5,6 +5,7 @@ import io.github.luissuarez.frama.domain.PlaybackFailureReport
 import io.github.luissuarez.frama.domain.RememberedTrackSelection
 import io.github.luissuarez.frama.domain.ServerAuthContext
 import io.github.luissuarez.frama.domain.StreamTrackMetadata
+import io.github.luissuarez.frama.domain.VideoAspectMode
 import io.github.luissuarez.frama.domain.redactUrlOriginOnly
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -258,6 +259,7 @@ data class PlaybackPlan(
     val chapterIntroStartMs: Long? = null,
     val chapterIntroEndMs: Long? = null,
     val chapterOutroStartMs: Long? = null,
+    val posterUrl: String? = null,
 ) {
     override fun toString(): String =
         "PlaybackPlan(itemId=$itemId, serverId=$serverId, clientSessionId=$clientSessionId, title=$title, streamUrl=${redactUrlOriginOnly(streamUrl)}, relayStreamUrl=${relayStreamUrl?.let(::redactUrlOriginOnly)}, playSessionId=$playSessionId, mediaSourceId=$mediaSourceId, resumePositionMs=$resumePositionMs)"
@@ -326,6 +328,10 @@ interface PlayerEngine {
     fun setAudioOffsetMs(offsetMs: Long) {}
     fun setAssLibassEnabled(enabled: Boolean) {}
     fun setAutoFrameRateEnabled(enabled: Boolean) {}
+    fun setVideoTrackDisabled(disabled: Boolean) {}
+    fun setVideoAspectMode(mode: VideoAspectMode) {}
+    fun setSubtitleHorizontalAvoidancePx(endPaddingPx: Int) {}
+    fun setPreferChineseSubtitle(prefer: Boolean) {}
     fun release()
 }
 
@@ -440,6 +446,28 @@ fun computeEffectiveSubtitleBottomPadding(
     val safeBase = baseFraction.coerceIn(0.03f, 0.30f)
     val safeLift = controlsOverlayLift.coerceIn(0f, 0.36f)
     return maxOf(safeBase, safeLift).coerceIn(0.03f, 0.36f)
+}
+
+/**
+ * Map overlay lift to `SubtitleView.setBottomPaddingFraction(...)`:
+ * - `:android-tv` (`!isMobileDevice`) keeps legacy 1:1 padding for zero regression.
+ * - `:android-mobile` (`isMobileDevice`) decouples text SRT bottom padding from the larger ASS
+ *   safe-window shrink factor (`0.36f`), lifting SRT cleanly above the bottom SeekBar (`<= 0.205f`)
+ *   without floating giant captions into the center of the frame.
+ */
+fun computeMobileSrtSubtitleBottomPadding(
+    baseFraction: Float,
+    controlsOverlayLift: Float,
+    isMobileDevice: Boolean,
+    fontScale: Float = 1.0f,
+): Float {
+    if (!isMobileDevice) {
+        return computeEffectiveSubtitleBottomPadding(baseFraction, controlsOverlayLift)
+    }
+    val safeBase = baseFraction.coerceIn(0.03f, 0.25f)
+    val scaleBonus = if (controlsOverlayLift >= 0.30f && fontScale >= 1.2f) 0.020f else 0f
+    val srtLift = (controlsOverlayLift.coerceIn(0f, 0.54f) * 0.70f + scaleBonus).coerceIn(0f, 0.275f)
+    return maxOf(safeBase, srtLift).coerceIn(0.03f, 0.275f)
 }
 
 data class BitmapCueLayout(
@@ -801,9 +829,27 @@ fun resolveInitialAudioTrackId(
 }
 
 /**
+ * Strip Media3 `MergingMediaPeriod`'s leading `"<periodIndex>:"` prefix (e.g. `"1:local-abc"` ->
+ * `"local-abc"`, `"2:ext-6"` -> `"ext-6"`) so remembered external/local subtitle IDs match
+ * reliably across multi-source Media3 periods.
+ */
+fun normalizeSubtitleExternalId(raw: String?): String? {
+    val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val colonIdx = trimmed.indexOf(':')
+    if (colonIdx > 0 && colonIdx < trimmed.lastIndex) {
+        val prefix = trimmed.substring(0, colonIdx)
+        if (prefix.all { it.isDigit() }) {
+            return trimmed.substring(colonIdx + 1).trim().takeIf { it.isNotEmpty() } ?: trimmed
+        }
+    }
+    return trimmed
+}
+
+/**
  * Resolve the initial subtitle track (or explicit OFF state) to activate on playback start:
  * 1) Explicit remembered OFF -> always Disable (never auto-re-enable Chinese subtitles).
- * 2) Remembered TRACK -> external ID -> same-source streamIndex -> exact label -> trait/language/codec score.
+ * 2) Remembered TRACK -> external ID (MergingMediaPeriod-prefix-safe) -> same-source streamIndex
+ *    -> exact/prefix label -> trait/language/codec score.
  * 3) Fallback server preferredSubtitleLanguage policy.
  */
 fun resolveInitialSubtitleTrack(
@@ -821,8 +867,12 @@ fun resolveInitialSubtitleTrack(
 
     if (mode == "track") {
         val targetExtId = remembered.subtitleExternalId?.trim()?.takeIf { it.isNotEmpty() }
-        if (remembered.exactSourceMatch && targetExtId != null) {
-            subtitleTracks.firstOrNull { it.formatId == targetExtId }?.let {
+        val normalizedTargetExtId = normalizeSubtitleExternalId(targetExtId)
+        if (remembered.exactSourceMatch && normalizedTargetExtId != null) {
+            subtitleTracks.firstOrNull { track ->
+                track.formatId == targetExtId ||
+                    normalizeSubtitleExternalId(track.formatId).equals(normalizedTargetExtId, ignoreCase = true)
+            }?.let {
                 return SubtitleTrackResolution.Select(it.id, exactMatch = true)
             }
         }
@@ -841,6 +891,16 @@ fun resolveInitialSubtitleTrack(
         val targetLabel = remembered.subtitleLabel?.trim()?.takeIf { it.isNotEmpty() }
         if (targetLabel != null) {
             subtitleTracks.firstOrNull { it.label.trim().equals(targetLabel, ignoreCase = true) }?.let {
+                return SubtitleTrackResolution.Select(it.id, exactMatch = true)
+            }
+            // Match labels decorated by LocalSubtitleStore ("<name> (ASS · 本地)") or buildTrackCatalog ("<name> · ZH · ASS")
+            subtitleTracks.firstOrNull { track ->
+                val cand = track.label.trim()
+                cand.startsWith("$targetLabel (", ignoreCase = true) ||
+                    cand.startsWith("$targetLabel ·", ignoreCase = true) ||
+                    targetLabel.startsWith("$cand (", ignoreCase = true) ||
+                    targetLabel.startsWith("$cand ·", ignoreCase = true)
+            }?.let {
                 return SubtitleTrackResolution.Select(it.id, exactMatch = true)
             }
         }
@@ -887,5 +947,51 @@ fun resolveInitialSubtitleTrack(
         SubtitleTrackResolution.Select(match.id, exactMatch = false)
     } else {
         SubtitleTrackResolution.KeepDefault
+    }
+}
+
+/**
+ * Compute uniform scale factor for the libass overlay container when a right-hand floating card
+ * overlaps the active video bounds, ensuring bilingual bottom ASS lines NEVER clip off the left
+ * edge of AspectRatioFrameLayout and NEVER collide with the right floating card.
+ */
+fun computeSafeAssAvoidanceScale(
+    rootWidthPx: Int,
+    videoWidthPx: Int,
+    endPaddingPx: Int,
+    safeGapPx: Int = 24,
+): Float {
+    if (endPaddingPx <= 0 || videoWidthPx <= 0) return 1f
+    val rightLetterboxPx = ((rootWidthPx - videoWidthPx) / 2).coerceAtLeast(0)
+    val overlapInVideoPx = (endPaddingPx - rightLetterboxPx).coerceAtLeast(0)
+    if (overlapInVideoPx <= 0) return 1f
+    val availableWidth = (videoWidthPx - overlapInVideoPx - safeGapPx).coerceAtLeast(1)
+    return (availableWidth.toFloat() / videoWidthPx.toFloat()).coerceIn(0.68f, 1.0f)
+}
+
+/**
+ * Format raw Media3 codec/MIME strings (e.g. `mp4a.40.2`, `ec-3`, `vnd.dts.hd`) into concise,
+ * user-friendly cinema labels without leaking raw technical MIME codes.
+ */
+fun formatFriendlyAudioCodec(rawCodec: String?, sampleMimeType: String?): String? {
+    val probe = listOfNotNull(rawCodec, sampleMimeType)
+        .joinToString(" ")
+        .trim()
+        .lowercase()
+    if (probe.isEmpty()) return null
+    return when {
+        "truehd" in probe || "mlp" in probe -> "TrueHD"
+        "ec-3" in probe || "eac3" in probe || "eac-3" in probe -> "EAC3"
+        "ac-3" in probe || "ac3" in probe -> "AC3"
+        "dts" in probe -> "DTS"
+        "mp4a" in probe || "aac" in probe -> "AAC"
+        "opus" in probe -> "Opus"
+        "flac" in probe -> "FLAC"
+        "alac" in probe -> "ALAC"
+        "vorbis" in probe -> "Vorbis"
+        "mpeg" in probe || "mp3" in probe -> "MP3"
+        "pcm" in probe || "raw" in probe -> "PCM"
+        else -> rawCodec?.trim()?.takeIf { it.isNotEmpty() }?.uppercase()
+            ?: sampleMimeType?.substringAfter("/")?.trim()?.takeIf { it.isNotEmpty() }?.uppercase()
     }
 }

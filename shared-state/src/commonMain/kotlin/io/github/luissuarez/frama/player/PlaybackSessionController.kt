@@ -68,9 +68,18 @@ class PlaybackSessionController(
     suspend fun resolvePlaybackManaged(
         itemId: String,
         mediaSourceId: String? = null,
+        maxBitrateBps: Long? = null,
     ): PlaybackPlan {
         val deferred = appScope.async {
-            repository.resolvePlayback(itemId, mediaSourceId)
+            if (maxBitrateBps != null) {
+                repository.resolvePlaybackWithOptions(
+                    itemId = itemId,
+                    mediaSourceId = mediaSourceId,
+                    maxBitrateBps = maxBitrateBps,
+                )
+            } else {
+                repository.resolvePlayback(itemId, mediaSourceId)
+            }
         }
         return try {
             deferred.await()
@@ -128,6 +137,31 @@ class PlaybackSessionController(
             }
         }
         enqueueEvent(plan, PlaybackEventKind.START, clampedStart, isPaused = !autoPlay)
+    }
+
+    /**
+     * Hot-reload the native player with an updated [PlaybackPlan] (for example after attaching or
+     * removing a local external subtitle) WITHOUT finalizing the active cloud session or re-emitting
+     * a duplicate START on the same `clientSessionId`. Returns `true` when hot-reloaded in-place,
+     * or `false` if no active non-terminated session matches and the caller should resolve a fresh session.
+     */
+    fun reloadActivePlan(
+        plan: PlaybackPlan,
+        startPositionMs: Long,
+        autoPlay: Boolean = true,
+    ): Boolean {
+        val prev = activePlan ?: return false
+        if (stoppedReported) return false
+        val prevCid = prev.clientSessionId.trim()
+        val nextCid = plan.clientSessionId.trim()
+        if (prevCid.isEmpty() || prevCid != nextCid || prev.playSessionId != plan.playSessionId) {
+            return false
+        }
+        val clampedStart = startPositionMs.coerceAtLeast(0L)
+        activePlan = plan
+        lastKnownPositionMs = clampedStart
+        engine.load(plan, clampedStart, autoPlay = autoPlay)
+        return true
     }
 
     fun reportPeriodicProgress(isPaused: Boolean) {
@@ -197,6 +231,33 @@ class PlaybackSessionController(
     }
 
     /**
+     * Abandon the active playback session WITHOUT emitting a `STOPPED(pos)` report — used when
+     * the user explicitly marks the currently active item/series as watched so periodic heartbeats,
+     * background pauses, or exiting the player never overwrite the manual "Watched" status with a
+     * stale mid-video resume timestamp.
+     */
+    fun abandonSessionAfterManualPlayed(releaseEngine: Boolean = false) {
+        val plan = activePlan
+        stoppedReported = true
+        lastFinalizedSessionKey = null
+        lastFinalizedPositionMs = null
+        if (releaseEngine) {
+            engine.release()
+            val cidToRevoke = plan?.clientSessionId
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && it != revokedRelaySessionId }
+            if (cidToRevoke != null) {
+                revokedRelaySessionId = cidToRevoke
+                lastFinalizationJob = appScope.launch {
+                    withContext(NonCancellable) {
+                        runCatching { repository.revokePlaybackRelay(cidToRevoke) }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Return the finalized position captured for [plan], even when host `onStop()`
      * finalized the session before Compose observed `HostLifecycleEvent.STOPPED`.
      */
@@ -216,7 +277,7 @@ class PlaybackSessionController(
 
     fun currentActivePlan(): PlaybackPlan? = activePlan
 
-    fun isSessionTerminated(): Boolean = stoppedReported
+    fun isSessionTerminated(): Boolean = stoppedReported || activePlan == null
 
     /**
      * Persist a sanitized playback failure sample on the long-lived `appScope` with cancellable

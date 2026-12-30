@@ -908,6 +908,85 @@ impl StoreInner {
         }
     }
 
+    /// Read the active server for a specific profile WITHOUT mutating `local_profiles.is_active`.
+    /// Falls back to the most recently updated server in that profile if none is flagged active.
+    pub fn get_active_server_for_profile(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<ServerRecord>, StoreError> {
+        let conn = &self.conn;
+        let row = conn
+            .query_row(
+                "SELECT id, server_type, name, base_url, user_id, username, access_token, auth_extra, is_active, created_at, updated_at, proxy_url
+                 FROM servers
+                 WHERE profile_id = ?1
+                 ORDER BY is_active DESC, updated_at DESC
+                 LIMIT 1",
+                params![profile_id],
+                map_server_row,
+            )
+            .optional()?;
+        row.map(|srv| self.decrypt_server_record(srv)).transpose()
+    }
+
+    /// Atomically switch the active profile AND active server inside a single SQLite transaction.
+    /// If either `profile_id` or `server_id` (belonging to `profile_id`) does not exist, SQLite
+    /// automatically rolls back the entire transaction with zero partial state.
+    pub fn switch_active_profile_and_server(
+        &mut self,
+        profile_id: &str,
+        server_id: &str,
+        now: i64,
+    ) -> Result<Vec<ServerRecord>, StoreError> {
+        let conn = &mut self.conn;
+        let tx = conn.transaction()?;
+        let profile_exists: i64 = tx.query_row(
+            "SELECT COUNT(1) FROM local_profiles WHERE id = ?1",
+            params![profile_id],
+            |r| r.get(0),
+        )?;
+        if profile_exists == 0 {
+            return Err(StoreError::NotFound(format!("profile:{profile_id}")));
+        }
+        let server_exists: i64 = tx.query_row(
+            "SELECT COUNT(1) FROM servers WHERE id = ?1 AND profile_id = ?2",
+            params![server_id, profile_id],
+            |r| r.get(0),
+        )?;
+        if server_exists == 0 {
+            return Err(StoreError::NotFound(server_id.to_string()));
+        }
+        tx.execute("UPDATE local_profiles SET is_active = 0", [])?;
+        tx.execute(
+            "UPDATE local_profiles SET is_active = 1, updated_at = ?2 WHERE id = ?1",
+            params![profile_id, now],
+        )?;
+        tx.execute(
+            "UPDATE servers SET is_active = 0 WHERE profile_id = ?1",
+            params![profile_id],
+        )?;
+        tx.execute(
+            "UPDATE servers SET is_active = 1 WHERE id = ?1 AND profile_id = ?2",
+            params![server_id, profile_id],
+        )?;
+        let out = {
+            let mut stmt = tx.prepare(
+                "SELECT id, server_type, name, base_url, user_id, username, '', '', is_active, created_at, updated_at, proxy_url
+                 FROM servers
+                 WHERE profile_id = ?1
+                 ORDER BY is_active DESC, updated_at DESC",
+            )?;
+            let rows = stmt.query_map(params![profile_id], map_server_row)?;
+            let mut summaries = Vec::new();
+            for row in rows {
+                summaries.push(row?);
+            }
+            summaries
+        };
+        tx.commit()?;
+        Ok(out)
+    }
+
     pub fn get_server_by_id(&self, server_id: &str) -> Result<Option<ServerRecord>, StoreError> {
         let conn = &self.conn;
         let row = conn
@@ -1802,6 +1881,59 @@ impl StoreInner {
             params![server_id, item_id],
         )?;
         Ok(())
+    }
+
+    /// Clear both short-lived local playback progress caches AND queued offline playback events
+    /// for one or more items (e.g. a movie or a whole series + its episodes) after an explicit
+    /// `set_item_played` mutation so stale local/offline progress can NEVER roll back watched state.
+    pub fn clear_item_progress_and_offline_events(
+        &mut self,
+        server_id: &str,
+        item_ids: &[String],
+    ) -> Result<(), StoreError> {
+        if item_ids.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut del_local = tx.prepare(
+                "DELETE FROM local_playback_progress WHERE server_id = ?1 AND item_id = ?2",
+            )?;
+            let mut del_offline = tx.prepare(
+                "DELETE FROM offline_playback_events WHERE server_id = ?1 AND item_id = ?2",
+            )?;
+            for item_id in item_ids {
+                let clean = item_id.trim();
+                if clean.is_empty() {
+                    continue;
+                }
+                del_local.execute(params![server_id, clean])?;
+                del_offline.execute(params![server_id, clean])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn has_other_local_or_offline_progress(
+        &self,
+        server_id: &str,
+        exclude_item_id: &str,
+    ) -> Result<bool, StoreError> {
+        let has_local: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_playback_progress WHERE server_id = ?1 AND item_id != ?2)",
+            params![server_id, exclude_item_id],
+            |row| row.get(0),
+        )?;
+        if has_local != 0 {
+            return Ok(true);
+        }
+        let has_offline: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM offline_playback_events WHERE server_id = ?1 AND item_id != ?2)",
+            params![server_id, exclude_item_id],
+            |row| row.get(0),
+        )?;
+        Ok(has_offline != 0)
     }
 
     pub fn list_pending_offline_item_ids(
@@ -2813,6 +2945,28 @@ impl EmbyStore {
         let server_id = server_id.to_string();
         let item_id = item_id.to_string();
         self.exec_sync(move |db| db.delete_local_playback_progress(&server_id, &item_id))
+    }
+
+    pub fn clear_item_progress_and_offline_events(
+        &self,
+        server_id: &str,
+        item_ids: &[String],
+    ) -> Result<(), StoreError> {
+        let server_id = server_id.to_string();
+        let item_ids = item_ids.to_vec();
+        self.exec_sync(move |db| db.clear_item_progress_and_offline_events(&server_id, &item_ids))
+    }
+
+    pub fn has_other_local_or_offline_progress(
+        &self,
+        server_id: &str,
+        exclude_item_id: &str,
+    ) -> Result<bool, StoreError> {
+        let server_id = server_id.to_string();
+        let exclude_item_id = exclude_item_id.to_string();
+        self.exec_sync(move |db| {
+            db.has_other_local_or_offline_progress(&server_id, &exclude_item_id)
+        })
     }
 
     pub fn list_pending_offline_item_ids(
