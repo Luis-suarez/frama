@@ -279,6 +279,57 @@ class PlaybackSessionControllerTest {
         assertEquals(listOf("cid-5g-cancel"), revoked)
     }
 
+    @Test
+    fun abandonSessionAfterManualPlayedSuppressesStoppedAndRevokesRelayOnRelease() = runTest {
+        val events = mutableListOf<PlaybackEventInput>()
+        val revoked = mutableListOf<String>()
+        val plan = PlaybackPlan(
+            itemId = "m-watched",
+            title = "Watched Movie",
+            streamUrl = "https://emby.example/watched",
+            playSessionId = "ps-watched",
+            mediaSourceId = "src-1",
+            serverId = "srv-a",
+            clientSessionId = "cid-watched-1",
+            relayStreamUrl = "http://127.0.0.1:45001/r/0123456789abcdef0123456789abcdef",
+        )
+        val repo = FakeRecordingRepository(events = events, revokedSessions = revoked)
+        val engine = FakePlayerEngine()
+        val controller = PlaybackSessionController(repo, engine, this)
+
+        controller.startSession(plan, startPositionMs = 0L)
+        engine.simulatedPositionMs = 900_000L
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(PlaybackEventKind.START), events.map { it.kind })
+
+        // User marks the active item as watched: abandon session without emitting STOPPED(900s).
+        controller.abandonSessionAfterManualPlayed(releaseEngine = false)
+        assertTrue(controller.isSessionTerminated())
+        controller.reportPeriodicProgress(isPaused = false)
+        controller.reportPaused(isPaused = true)
+        controller.finishSession(releaseEngine = false)
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(PlaybackEventKind.START), events.map { it.kind })
+        assertEquals(emptyList(), revoked)
+
+        // Exiting the player still releases the engine & revokes loopback relay WITHOUT sending STOPPED.
+        controller.finishSession(releaseEngine = true)
+        controller.awaitFinalization()
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(PlaybackEventKind.START), events.map { it.kind })
+        assertEquals(listOf("cid-watched-1"), revoked)
+
+        // Direct abandon with releaseEngine = true immediately revokes relay without STOPPED.
+        val plan2 = plan.copy(playSessionId = "ps-watched-2", clientSessionId = "cid-watched-2")
+        controller.startSession(plan2, startPositionMs = 0L)
+        testScheduler.advanceUntilIdle()
+        controller.abandonSessionAfterManualPlayed(releaseEngine = true)
+        controller.awaitFinalization()
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(PlaybackEventKind.START, PlaybackEventKind.START), events.map { it.kind })
+        assertEquals(listOf("cid-watched-1", "cid-watched-2"), revoked)
+    }
+
     private class DelayedStartRecordingRepository(
         private val completedOrder: MutableList<PlaybackEventKind>,
     ) : EmbyRepository {

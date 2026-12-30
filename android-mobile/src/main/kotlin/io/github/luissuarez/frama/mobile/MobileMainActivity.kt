@@ -570,9 +570,15 @@ class MobileMainActivity : ComponentActivity() {
             lifecycle.currentState == androidx.lifecycle.Lifecycle.State.CREATED
     }
 
+    override fun onStart() {
+        super.onStart()
+        stateHolder?.onActivityForegroundChanged(inForeground = true)
+    }
+
     override fun onResume() {
         super.onResume()
         pipDismissedPendingStop = false
+        stateHolder?.onActivityForegroundChanged(inForeground = true)
         io.github.luissuarez.frama.mobile.platform.FramaOfflineDownloadService.promoteIfPending(this)
     }
 
@@ -580,6 +586,7 @@ class MobileMainActivity : ComponentActivity() {
         // Immediately revoke any active Kids Mode parental-gate grace window on backgrounding
         // so handing the phone/tablet to a child NEVER leaves a 60s bypass window open.
         if (!isChangingConfigurations) {
+            stateHolder?.onActivityForegroundChanged(inForeground = false)
             stateHolder?.clearParentalGateGrace()
         }
         val st = stateHolder?.uiState?.value

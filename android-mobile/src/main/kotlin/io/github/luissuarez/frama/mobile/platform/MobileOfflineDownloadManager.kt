@@ -141,6 +141,9 @@ class MobileOfflineDownloadManager(
      * Locate a completed, verified local cache matching a playback request (either a standalone
      * movie `itemId` or a specific episode `episodeId == targetItemId`) within the active profile
      * and server so tapping Play from Detail or Episode lists plays locally with zero data usage.
+     *
+     * When [allowFallbackAnyCompleted] is true (e.g. device is offline), falls back to any verified
+     * completed local file for the same item if the preferred edition wasn't cached locally.
      */
     fun findCompletedRecordForPlayback(
         profileId: String,
@@ -149,26 +152,28 @@ class MobileOfflineDownloadManager(
         requestedMediaSourceId: String? = null,
         preferredSourceName: String? = null,
         preferredSourceBadge: String? = null,
+        allowFallbackAnyCompleted: Boolean = false,
     ): OfflineDownloadRecord? {
         val cleanSource = requestedMediaSourceId?.trim()?.takeIf { it.isNotEmpty() }
-        return _records.value.values.firstOrNull { rec ->
-            if (rec.profileId != profileId || rec.serverId != serverId) return@firstOrNull false
-            if (rec.status != OfflineDownloadStatus.COMPLETED) return@firstOrNull false
+        val candidates = _records.value.values.filter { rec ->
+            if (rec.profileId != profileId || rec.serverId != serverId) return@filter false
+            if (rec.status != OfflineDownloadStatus.COMPLETED) return@filter false
             val matchesTarget = (rec.episodeId != null && rec.episodeId == targetItemId) ||
                 (rec.episodeId == null && rec.itemId == targetItemId)
-            if (!matchesTarget) return@firstOrNull false
-            if (isSwitchingOfflinePreferredVersion(
-                    existing = rec,
-                    requestedSourceId = cleanSource,
-                    preferredSourceName = preferredSourceName,
-                    preferredSourceBadge = preferredSourceBadge,
-                )
-            ) {
-                return@firstOrNull false
-            }
+            if (!matchesTarget) return@filter false
             val file = File(rec.localFilePath)
             isWithinBaseDirForRead(file) && file.length() > 0L
         }
+        val exactMatch = candidates.firstOrNull { rec ->
+            !isSwitchingOfflinePreferredVersion(
+                existing = rec,
+                requestedSourceId = cleanSource,
+                preferredSourceName = preferredSourceName,
+                preferredSourceBadge = preferredSourceBadge,
+            )
+        }
+        if (exactMatch != null) return exactMatch
+        return if (allowFallbackAnyCompleted) candidates.firstOrNull() else null
     }
 
     /**
@@ -831,7 +836,7 @@ class MobileOfflineDownloadManager(
                     partFile.delete()
                 }
 
-                val finalized = updateIfPresent(key) { cur ->
+                val finalized = updateIfPresent(key, persist = false) { cur ->
                     if (cur.status != OfflineDownloadStatus.DOWNLOADING) {
                         cur
                     } else {
@@ -854,7 +859,11 @@ class MobileOfflineDownloadManager(
                         )
                     }
                 }
-                if (!finalized) {
+                if (finalized) {
+                    // Synchronously flush + fsync COMPLETED state while still holding keyMutex so
+                    // an immediate process kill right after `.part -> .media` rename never loses it.
+                    persistIndexSync()
+                } else {
                     // Record was deleted/paused concurrently during final commit: purge orphaned files.
                     if (isWithinBaseDirForDelete(finalFile)) runCatching { finalFile.delete() }
                     savedSubEntries.forEach { entry ->
@@ -927,8 +936,13 @@ class MobileOfflineDownloadManager(
             return
         }
         activeAttemptIds.remove(key)
+        val partLen = File("${current.localFilePath}.part").takeIf { it.isFile }?.length() ?: 0L
+        val mergedBytes = maxOf(current.downloadedBytes, partLen).let { bytes ->
+            current.totalBytes?.let { total -> bytes.coerceAtMost(total) } ?: bytes
+        }
         upsertRecord(
             current.copy(
+                downloadedBytes = mergedBytes,
                 status = OfflineDownloadStatus.PAUSED,
                 pausedByWifiPolicy = false,
                 errorMessage = "已暂停（保留断点）",
@@ -1252,6 +1266,7 @@ class MobileOfflineDownloadManager(
             return emptyMap<String, OfflineDownloadRecord>() to true
         }
         val arr = loaded.value ?: return emptyMap<String, OfflineDownloadRecord>() to false
+        var reconciledAny = false
         val records = buildMap {
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
@@ -1261,15 +1276,29 @@ class MobileOfflineDownloadManager(
                 val rawStatus = obj.optString("status", OfflineDownloadStatus.PAUSED.name)
                 val parsedStatus = runCatching { OfflineDownloadStatus.valueOf(rawStatus) }
                     .getOrDefault(OfflineDownloadStatus.PAUSED)
-                if (parsedStatus == OfflineDownloadStatus.COMPLETED && !isWithinBaseDirForRead(File(localPath))) continue
-                // Interrupted downloads across app restart resume as PAUSED with partial bytes intact.
-                val restoredStatus = if (parsedStatus == OfflineDownloadStatus.DOWNLOADING ||
-                    parsedStatus == OfflineDownloadStatus.QUEUED
-                ) {
-                    OfflineDownloadStatus.PAUSED
-                } else {
-                    parsedStatus
+                val finalFile = File(localPath)
+                val partFile = File("$localPath.part")
+                val finalReadable = isWithinBaseDirForRead(finalFile)
+                val finalLen = if (finalReadable) finalFile.length() else 0L
+                val partLen = if (partFile.isFile) partFile.length() else 0L
+                if (parsedStatus == OfflineDownloadStatus.COMPLETED && !finalReadable) continue
+                val totalBytes = if (obj.has("totalBytes")) obj.optLong("totalBytes").takeIf { it > 0L } else null
+                val storedBytes = obj.optLong("downloadedBytes", 0L).coerceAtLeast(0L)
+                val reconciled = resolveRestoredOfflineRecordState(
+                    parsedStatus = parsedStatus,
+                    finalFileReadable = finalReadable,
+                    finalFileLength = finalLen,
+                    partFileExists = partFile.isFile,
+                    partFileLength = partLen,
+                    storedBytes = storedBytes,
+                    totalBytes = totalBytes,
+                )
+                if (reconciled.promotedToCompleted) {
+                    reconciledAny = true
                 }
+                val restoredStatus = reconciled.status
+                val restoredBytes = reconciled.downloadedBytes
+                val restoredTotalBytes = reconciled.totalBytes
                 val subsArr = obj.optJSONArray("localSubtitlePaths")
                 val subPaths = buildList {
                     if (subsArr != null) {
@@ -1298,18 +1327,6 @@ class MobileOfflineDownloadManager(
                         }
                     }
                 }
-                val totalBytes = if (obj.has("totalBytes")) obj.optLong("totalBytes").takeIf { it > 0L } else null
-                val storedBytes = obj.optLong("downloadedBytes", 0L).coerceAtLeast(0L)
-                val restoredBytes = if (restoredStatus == OfflineDownloadStatus.COMPLETED) {
-                    val completedLen = File(localPath).takeIf { it.isFile }?.length() ?: 0L
-                    maxOf(storedBytes, completedLen)
-                } else {
-                    // Recover actual on-disk `.part` checkpoint bytes if the app was force-killed
-                    // before periodic index persistence flushed the latest downloadedBytes.
-                    val partLen = File("$localPath.part").takeIf { it.isFile }?.length() ?: 0L
-                    val merged = maxOf(storedBytes, partLen)
-                    if (totalBytes != null) merged.coerceAtMost(totalBytes) else merged
-                }
                 put(
                     key,
                     OfflineDownloadRecord(
@@ -1327,7 +1344,7 @@ class MobileOfflineDownloadManager(
                         localSubtitlePaths = subPaths,
                         localSubtitleEntries = subEntries,
                         downloadedBytes = restoredBytes,
-                        totalBytes = totalBytes,
+                        totalBytes = restoredTotalBytes,
                         durationMs = if (obj.has("durationMs")) obj.optLong("durationMs") else null,
                         lastPositionMs = obj.optLong("lastPositionMs", 0L).coerceAtLeast(0L),
                         seasonNumber = if (obj.has("seasonNumber")) obj.optInt("seasonNumber") else null,
@@ -1338,15 +1355,21 @@ class MobileOfflineDownloadManager(
                         outroEndMs = if (obj.has("outroEndMs")) obj.optLong("outroEndMs") else null,
                         videoBadge = obj.optString("videoBadge").takeIf { it.isNotBlank() },
                         status = restoredStatus,
-                        pausedByWifiPolicy = obj.optBoolean("pausedByWifiPolicy", false),
-                        errorMessage = obj.optString("errorMessage").takeIf { it.isNotBlank() },
+                        pausedByWifiPolicy = if (reconciled.promotedToCompleted) false else obj.optBoolean("pausedByWifiPolicy", false),
+                        errorMessage = if (reconciled.promotedToCompleted) null else obj.optString("errorMessage").takeIf { it.isNotBlank() },
                         createdAtMs = obj.optLong("createdAtMs", 0L),
-                        completedAtMs = if (obj.has("completedAtMs")) obj.optLong("completedAtMs") else null,
+                        completedAtMs = if (obj.has("completedAtMs")) {
+                            obj.optLong("completedAtMs")
+                        } else if (reconciled.promotedToCompleted) {
+                            finalFile.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
+                        } else {
+                            null
+                        },
                     ),
                 )
             }
         }
-        if (loaded.recoveredFromBackup) {
+        if (loaded.recoveredFromBackup || reconciledAny) {
             runCatching {
                 synchronized(indexFileLock) {
                     writeIndexPayloadAtomically(
@@ -1426,6 +1449,290 @@ class MobileOfflineDownloadManager(
             return prev != next
         }
 
+        internal data class RestoredOfflineRecordState(
+            val status: OfflineDownloadStatus,
+            val downloadedBytes: Long,
+            val totalBytes: Long?,
+            val promotedToCompleted: Boolean,
+        )
+
+        /**
+         * Reconcile persisted index state against on-disk `.media` / `.part` artifacts on startup:
+         * if a force-kill happened in the tiny window after renaming `.part -> .media` but before
+         * `index.json` persisted COMPLETED, promote the intact file back to COMPLETED instead of
+         * downgrading it to PAUSED and triggering a full redownload.
+         */
+        internal fun resolveRestoredOfflineRecordState(
+            parsedStatus: OfflineDownloadStatus,
+            finalFileReadable: Boolean,
+            finalFileLength: Long,
+            partFileExists: Boolean,
+            partFileLength: Long,
+            storedBytes: Long,
+            totalBytes: Long?,
+        ): RestoredOfflineRecordState {
+            val safeStored = storedBytes.coerceAtLeast(0L)
+            if (parsedStatus == OfflineDownloadStatus.DOWNLOADING ||
+                parsedStatus == OfflineDownloadStatus.QUEUED
+            ) {
+                val completeOnDisk = !partFileExists &&
+                    finalFileReadable &&
+                    finalFileLength > 0L &&
+                    (totalBytes == null || finalFileLength == totalBytes)
+                if (completeOnDisk) {
+                    return RestoredOfflineRecordState(
+                        status = OfflineDownloadStatus.COMPLETED,
+                        downloadedBytes = finalFileLength,
+                        totalBytes = totalBytes ?: finalFileLength,
+                        promotedToCompleted = true,
+                    )
+                }
+                val merged = maxOf(safeStored, if (partFileExists) partFileLength else 0L)
+                val clamped = if (totalBytes != null) merged.coerceAtMost(totalBytes) else merged
+                return RestoredOfflineRecordState(
+                    status = OfflineDownloadStatus.PAUSED,
+                    downloadedBytes = clamped,
+                    totalBytes = totalBytes,
+                    promotedToCompleted = false,
+                )
+            }
+            val restoredBytes = if (parsedStatus == OfflineDownloadStatus.COMPLETED) {
+                maxOf(safeStored, if (finalFileReadable) finalFileLength else 0L)
+            } else {
+                val merged = maxOf(safeStored, if (partFileExists) partFileLength else 0L)
+                if (totalBytes != null) merged.coerceAtMost(totalBytes) else merged
+            }
+            return RestoredOfflineRecordState(
+                status = parsedStatus,
+                downloadedBytes = restoredBytes,
+                totalBytes = totalBytes,
+                promotedToCompleted = false,
+            )
+        }
+
+        private val EPISODE_CODE_REGEX = Regex(
+            "(?i)(?:\\bS\\d{1,3}\\s*E\\d{1,4}(?:[-–~]E?\\d{1,4})?\\b|\\bEP?\\d{1,4}\\b|\\b\\d{1,2}x\\d{1,4}\\b|第\\s*\\d{1,4}\\s*[集话話期])",
+        )
+        private val BITRATE_NOISE_REGEX = Regex(
+            "(?i)\\b\\d+(?:\\.\\d+)?\\s*(?:kbps|mbps|kb/s|mb/s|bps)\\b",
+        )
+        private val CONTAINER_EXT_REGEX = Regex(
+            "(?i)\\.(?:mkv|mp4|m2ts|ts|avi|mov|wmv|flv|webm|iso)\\b",
+        )
+        private val EDITION_DISTINCT_KEYWORDS = listOf(
+            "国语", "粤语", "日语", "英语", "韩语", "双语", "配音", "原声",
+            "轻量", "省流", "移动", "标清", "流畅", "原盘", "原画", "无损",
+            "导剪", "剪辑", "加长", "重制", "未删减", "高码", "低码",
+            "director", "extended", "theatrical", "uncut", "unrated", "remastered", "imax", "lite", "mobile",
+        )
+
+        internal data class EditionSignature(
+            val resolution: String?,
+            val source: String?,
+            val dynamicRange: String?,
+            val codec: String?,
+            val normalizedName: String,
+            val tokens: Set<String>,
+            val distinctKeywords: Set<String>,
+        ) {
+            fun hasStructuredSpec(): Boolean =
+                resolution != null || source != null || dynamicRange != null || codec != null
+        }
+
+        private fun stripEpisodeAndBitrateNoise(raw: String): String {
+            var cleaned = raw.trim()
+            if (cleaned.isEmpty()) return ""
+            cleaned = cleaned.replace(CONTAINER_EXT_REGEX, " ")
+            cleaned = cleaned.replace(EPISODE_CODE_REGEX, " ")
+            cleaned = cleaned.replace(BITRATE_NOISE_REGEX, " ")
+            // Collapse compound release tags before tokenization (aligns with Rust mappers.rs).
+            cleaned = cleaned
+                .replace(Regex("(?i)web[-_\\s.]?dl"), "webdl")
+                .replace(Regex("(?i)web[-_\\s.]?rip"), "webrip")
+                .replace(Regex("(?i)blu[-_\\s.]?ray"), "bluray")
+                .replace(Regex("(?i)h\\.?265"), "h265")
+                .replace(Regex("(?i)h\\.?264"), "h264")
+                .replace(Regex("(?i)dts[-_\\s.]?hd"), "dtshd")
+                .replace(Regex("(?i)dolby[-_\\s.]?vision"), "dolbyvision")
+                .replace(Regex("(?i)hdr10\\+"), "hdr10+")
+            return cleaned
+        }
+
+        internal fun extractEditionSignature(
+            name: String?,
+            badge: String?,
+        ): EditionSignature {
+            val strippedName = stripEpisodeAndBitrateNoise(name.orEmpty())
+            val strippedBadge = stripEpisodeAndBitrateNoise(badge.orEmpty())
+            val combined = "$strippedName $strippedBadge".lowercase(Locale.ROOT)
+            val normName = strippedName
+                .lowercase(Locale.ROOT)
+                .replace(Regex("[^a-z0-9\\u4e00-\\u9fff+]+"), " ")
+                .trim()
+
+            var resolution: String? = null
+            var source: String? = null
+            var dynamicRange: String? = null
+            var codec: String? = null
+            val tokens = linkedSetOf<String>()
+            val distinct = linkedSetOf<String>()
+
+            combined.split(Regex("[^a-z0-9+]+")).forEach { rawTok ->
+                val tok = rawTok.trim()
+                if (tok.isEmpty()) return@forEach
+                when (tok) {
+                    "2160p", "4k", "uhd" -> {
+                        if (resolution == null) resolution = "4k"
+                        tokens += "4k"
+                    }
+                    "1080p", "fhd" -> {
+                        if (resolution == null) resolution = "1080p"
+                        tokens += "1080p"
+                    }
+                    "720p", "hd" -> {
+                        if (resolution == null) resolution = "720p"
+                        tokens += "720p"
+                    }
+                    "576p", "480p", "sd" -> {
+                        if (resolution == null) resolution = "480p"
+                        tokens += "480p"
+                    }
+                    "remux", "bdremux" -> {
+                        if (source == null) source = "remux"
+                        tokens += "remux"
+                    }
+                    "bluray", "bdrip" -> {
+                        if (source == null) source = "bluray"
+                        tokens += "bluray"
+                    }
+                    "webdl", "webrip", "web" -> {
+                        if (source == null) source = "web"
+                        tokens += "web"
+                    }
+                    "hdtv" -> {
+                        if (source == null) source = "hdtv"
+                        tokens += "hdtv"
+                    }
+                    "dv", "dovi", "dolbyvision" -> {
+                        if (dynamicRange == null) dynamicRange = "dv"
+                        tokens += "dv"
+                    }
+                    "hdr10+", "hdr10plus" -> {
+                        if (dynamicRange == null) dynamicRange = "hdr10+"
+                        tokens += "hdr10+"
+                    }
+                    "hdr10", "hdr" -> {
+                        if (dynamicRange == null) dynamicRange = "hdr"
+                        tokens += "hdr"
+                    }
+                    "sdr" -> {
+                        if (dynamicRange == null) dynamicRange = "sdr"
+                        tokens += "sdr"
+                    }
+                    "hevc", "x265", "h265" -> {
+                        if (codec == null) codec = "hevc"
+                        tokens += "hevc"
+                    }
+                    "avc", "x264", "h264" -> {
+                        if (codec == null) codec = "avc"
+                        tokens += "avc"
+                    }
+                    "av1" -> {
+                        if (codec == null) codec = "av1"
+                        tokens += "av1"
+                    }
+                    "vp9" -> {
+                        if (codec == null) codec = "vp9"
+                        tokens += "vp9"
+                    }
+                    "atmos", "truehd" -> tokens += "atmos"
+                    "dts", "dtshd", "dtsma" -> tokens += "dts"
+                    "ddp", "eac3" -> tokens += "ddp"
+                    else -> if (tok.length >= 3 && !tok.all { it.isDigit() }) {
+                        tokens += tok
+                    }
+                }
+            }
+
+            if (combined.contains("杜比视界")) {
+                if (dynamicRange == null) dynamicRange = "dv"
+                tokens += "dv"
+            }
+            if (combined.contains("原盘") && source == null) {
+                source = "remux"
+                tokens += "remux"
+            }
+            EDITION_DISTINCT_KEYWORDS.forEach { kw ->
+                if (combined.contains(kw)) {
+                    distinct += kw
+                    tokens += kw
+                }
+            }
+
+            return EditionSignature(
+                resolution = resolution,
+                source = source,
+                dynamicRange = dynamicRange,
+                codec = codec,
+                normalizedName = normName,
+                tokens = tokens,
+                distinctKeywords = distinct,
+            )
+        }
+
+        internal fun scoreMediaSourceEditionMatch(
+            candidateName: String?,
+            candidateBadge: String?,
+            preferredName: String?,
+            preferredBadge: String?,
+        ): Int {
+            val cRawName = candidateName?.trim()?.takeIf { it.isNotEmpty() }
+            val pRawName = preferredName?.trim()?.takeIf { it.isNotEmpty() }
+            val cRawBadge = candidateBadge?.trim()?.takeIf { it.isNotEmpty() }
+            val pRawBadge = preferredBadge?.trim()?.takeIf { it.isNotEmpty() }
+            if (pRawName == null && pRawBadge == null) return 0
+
+            val cSig = extractEditionSignature(cRawName, cRawBadge)
+            val pSig = extractEditionSignature(pRawName, pRawBadge)
+            var score = 0
+
+            if (cRawName != null && pRawName != null && cRawName.equals(pRawName, ignoreCase = true)) {
+                score += 120
+            } else if (cSig.normalizedName.isNotEmpty() &&
+                pSig.normalizedName.isNotEmpty() &&
+                cSig.normalizedName == pSig.normalizedName
+            ) {
+                score += 100
+            }
+
+            if (cRawBadge != null && pRawBadge != null && cRawBadge.equals(pRawBadge, ignoreCase = true)) {
+                score += 60
+            }
+
+            fun scoreDimension(cVal: String?, pVal: String?, matchPts: Int, conflictPenalty: Int) {
+                if (cVal != null && pVal != null) {
+                    score += if (cVal == pVal) matchPts else -conflictPenalty
+                }
+            }
+            scoreDimension(cSig.resolution, pSig.resolution, matchPts = 35, conflictPenalty = 60)
+            scoreDimension(cSig.source, pSig.source, matchPts = 25, conflictPenalty = 40)
+            scoreDimension(cSig.dynamicRange, pSig.dynamicRange, matchPts = 20, conflictPenalty = 30)
+            scoreDimension(cSig.codec, pSig.codec, matchPts = 20, conflictPenalty = 30)
+
+            if (pSig.distinctKeywords.isNotEmpty() || cSig.distinctKeywords.isNotEmpty()) {
+                val overlapKw = pSig.distinctKeywords.intersect(cSig.distinctKeywords).size
+                val diffKw = (pSig.distinctKeywords - cSig.distinctKeywords).size +
+                    (cSig.distinctKeywords - pSig.distinctKeywords).size
+                score += overlapKw * 30 - diffKw * 25
+            }
+
+            if (pSig.tokens.isNotEmpty() && cSig.tokens.isNotEmpty()) {
+                val overlap = pSig.tokens.intersect(cSig.tokens).size
+                score += overlap * 15
+            }
+            return score
+        }
+
         internal fun isSwitchingOfflinePreferredVersion(
             existing: OfflineDownloadRecord?,
             requestedSourceId: String?,
@@ -1438,14 +1745,53 @@ class MobileOfflineDownloadManager(
                 return isSwitchingOfflineMediaSource(existing.mediaSourceId, reqId)
             }
             val prefName = preferredSourceName?.trim()?.takeIf { it.isNotEmpty() }
-            val existName = existing.mediaSourceName?.trim()?.takeIf { it.isNotEmpty() }
-            if (prefName != null && existName != null) {
-                return !prefName.equals(existName, ignoreCase = true)
-            }
             val prefBadge = preferredSourceBadge?.trim()?.takeIf { it.isNotEmpty() }
+            if (prefName == null && prefBadge == null) return false
+            val existName = existing.mediaSourceName?.trim()?.takeIf { it.isNotEmpty() }
             val existBadge = existing.videoBadge?.trim()?.takeIf { it.isNotEmpty() }
-            if (prefBadge != null && existBadge != null) {
-                return !prefBadge.equals(existBadge, ignoreCase = true)
+            if (existName == null && existBadge == null) return false
+
+            val prefSig = extractEditionSignature(prefName, prefBadge)
+            val existSig = extractEditionSignature(existName, existBadge)
+
+            // Explicit conflict on any normalized technical dimension -> definitely a different edition.
+            if (prefSig.resolution != null && existSig.resolution != null && prefSig.resolution != existSig.resolution) {
+                return true
+            }
+            if (prefSig.source != null && existSig.source != null && prefSig.source != existSig.source) {
+                return true
+            }
+            if (prefSig.dynamicRange != null && existSig.dynamicRange != null && prefSig.dynamicRange != existSig.dynamicRange) {
+                return true
+            }
+            if (prefSig.codec != null && existSig.codec != null && prefSig.codec != existSig.codec) {
+                return true
+            }
+            // Explicit conflict on edition keywords (e.g. "国语" vs "日语", "移动轻量" vs "原画", "Director" vs "Theatrical").
+            if (prefSig.distinctKeywords != existSig.distinctKeywords) {
+                return true
+            }
+            // Same normalized name after stripping episode number & floating bitrate -> same edition.
+            if (prefSig.normalizedName.isNotEmpty() &&
+                existSig.normalizedName.isNotEmpty() &&
+                prefSig.normalizedName == existSig.normalizedName
+            ) {
+                return false
+            }
+            // Cross-episode PT/NAS files often include per-episode titles ("S01E01.Pilot" vs
+            // "S01E02.Winter") and slightly different bitrates ("8.2 Mbps" vs "7.9 Mbps"): if both
+            // carry structured specs that agree with zero dimension conflicts, treat as the same edition.
+            val sharedStructuredSpec =
+                (prefSig.resolution != null && prefSig.resolution == existSig.resolution) ||
+                    (prefSig.source != null && prefSig.source == existSig.source) ||
+                    (prefSig.dynamicRange != null && prefSig.dynamicRange == existSig.dynamicRange) ||
+                    (prefSig.codec != null && prefSig.codec == existSig.codec)
+            if (sharedStructuredSpec) {
+                return false
+            }
+            // Neither side had matching technical specs: fall back to normalized name equality.
+            if (prefSig.normalizedName.isNotEmpty() && existSig.normalizedName.isNotEmpty()) {
+                return prefSig.normalizedName != existSig.normalizedName
             }
             return false
         }
@@ -1501,26 +1847,20 @@ class MobileOfflineDownloadManager(
             preferredBadge: String?,
         ): String? {
             if (sources.isEmpty()) return null
-            val normName = preferredName?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
-            val normBadge = preferredBadge?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
-            if (normName != null) {
-                sources.firstOrNull { it.name.trim().lowercase(Locale.ROOT) == normName }
-                    ?.let { return it.id }
+            val cleanName = preferredName?.trim()?.takeIf { it.isNotEmpty() }
+            val cleanBadge = preferredBadge?.trim()?.takeIf { it.isNotEmpty() }
+            if (cleanName == null && cleanBadge == null) return null
+
+            val scored = sources.map { src ->
+                src to scoreMediaSourceEditionMatch(
+                    candidateName = src.name,
+                    candidateBadge = src.videoBadge,
+                    preferredName = cleanName,
+                    preferredBadge = cleanBadge,
+                )
             }
-            if (normBadge != null) {
-                sources.firstOrNull { it.videoBadge.orEmpty().trim().lowercase(Locale.ROOT) == normBadge }
-                    ?.let { return it.id }
-            }
-            if (normName != null) {
-                val tokens = normName.split(Regex("[\\s·\\-_/()\\[\\]]+")).filter { it.length >= 2 }
-                if (tokens.isNotEmpty()) {
-                    sources.firstOrNull { src ->
-                        val hay = "${src.name} ${src.videoBadge.orEmpty()}".lowercase(Locale.ROOT)
-                        tokens.all { tok -> hay.contains(tok) }
-                    }?.let { return it.id }
-                }
-            }
-            return null
+            val best = scored.maxByOrNull { it.second } ?: return null
+            return best.first.id.takeIf { best.second >= 20 }
         }
 
         /**

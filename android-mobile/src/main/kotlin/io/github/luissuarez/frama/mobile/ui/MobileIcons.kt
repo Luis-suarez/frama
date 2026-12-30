@@ -603,7 +603,7 @@ fun MobileVectorIcon(
             }
 
             MobileIcon.REWIND_10 -> {
-                // Counter-clockwise arc starting at 12 o'clock (-90°) with crisp arrowhead exactly anchored at arc tip
+                // Rewind-10 glyph: clockwise 275° arc from 12 o'clock (-90°) whose tip points counter-clockwise (left)
                 drawArc(tint, -90f, 275f, false, Offset(w * 0.18f, h * 0.22f), Size(w * 0.64f, h * 0.64f), style = stroke)
                 val arrow = Path().apply {
                     moveTo(w * 0.56f, h * 0.11f); lineTo(w * 0.42f, h * 0.22f); lineTo(w * 0.56f, h * 0.33f)
@@ -612,7 +612,7 @@ fun MobileVectorIcon(
             }
 
             MobileIcon.FORWARD_10 -> {
-                // Clockwise arc starting at 12 o'clock (-90°) with crisp arrowhead exactly anchored at arc tip
+                // Forward-10 glyph: counter-clockwise -275° arc from 12 o'clock (-90°) whose tip points clockwise (right)
                 drawArc(tint, -90f, -275f, false, Offset(w * 0.18f, h * 0.22f), Size(w * 0.64f, h * 0.64f), style = stroke)
                 val arrow = Path().apply {
                     moveTo(w * 0.44f, h * 0.11f); lineTo(w * 0.58f, h * 0.22f); lineTo(w * 0.44f, h * 0.33f)

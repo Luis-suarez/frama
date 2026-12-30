@@ -350,10 +350,32 @@ class MobileAppStateHolder(
 
     private var lastSeriesPlayedSnapshots: Map<String, List<EpisodePlayedSnapshot>> = emptyMap()
     private var lastHandledEndedSessionId: String? = null
+    // Tracks whether the host Activity is currently in the foreground (onStart..onStop).
+    // When Bluetooth/lockscreen media controls resume playback while backgrounded in standard
+    // video mode, we automatically promote to Audio-Only mode so MediaCodec never decodes 4K
+    // video onto a detached surface and Activity teardown never tears down active audio.
+    @Volatile
+    private var isActivityInForeground: Boolean = true
+    private var autoEnteredAudioOnlyFromBackground: Boolean = false
+    // Suppresses stale offline bookmark writes/STOPPED flushes when the user explicitly marked
+    // the currently loaded offline item/series as watched until playback is actively resumed.
+    private var suppressedOfflineProgressRecordKey: String? = null
     // Session-level cellular cap exemption per server: once the user opts into "Original Quality"
     // on a direct-play-only server over 5G, consecutive auto-play next episodes, source switches,
     // and remote subtitle reloads stay smooth without hitting the 8 Mbps cap on every episode.
     private val sessionCellularBypassServerIds = mutableSetOf<String>()
+
+    fun onActivityForegroundChanged(inForeground: Boolean) {
+        isActivityInForeground = inForeground
+        if (inForeground && autoEnteredAudioOnlyFromBackground) {
+            autoEnteredAudioOnlyFromBackground = false
+            val st = _uiState.value
+            if (st.audioOnlyMode && st.route is MobileRoute.Player) {
+                _uiState.update { it.copy(audioOnlyMode = false) }
+                playerEngine.setVideoTrackDisabled(false)
+            }
+        }
+    }
 
     private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> = try {
         Result.success(block())
@@ -420,6 +442,18 @@ class MobileAppStateHolder(
                         val isOffline = stNow.playingOfflineRecord != null
                         if (!evt.isPaused) {
                             lastHandledEndedSessionId = null
+                            suppressedOfflineProgressRecordKey = null
+                            if (!isActivityInForeground &&
+                                !stNow.audioOnlyMode &&
+                                stNow.route is MobileRoute.Player
+                            ) {
+                                // Lockscreen/Bluetooth resumed playback while the Activity was
+                                // backgrounded in regular video mode: promote cleanly to Audio-Only
+                                // so video decoding stops immediately and background policies apply.
+                                autoEnteredAudioOnlyFromBackground = true
+                                playerEngine.setVideoTrackDisabled(true)
+                                _uiState.update { it.copy(audioOnlyMode = true) }
+                            }
                             if (!stNow.playerLoading &&
                                 shouldRebuildOnlineSessionOnSeekOrResume(
                                     isOffline = isOffline,
@@ -451,6 +485,7 @@ class MobileAppStateHolder(
                         val stNow = _uiState.value
                         val isOffline = stNow.playingOfflineRecord != null
                         lastHandledEndedSessionId = null
+                        suppressedOfflineProgressRecordKey = null
                         if (!stNow.playerLoading &&
                             shouldRebuildOnlineSessionOnSeekOrResume(
                                 isOffline = isOffline,
@@ -772,7 +807,7 @@ class MobileAppStateHolder(
                 val hasRecoverablePlayerErr =
                     (st.playerError != null || playerEngine.state.value.errorMessage != null) &&
                         !blockedByStillOnMeteredCap
-                if (hasRecoverablePlayerErr && st.playingOfflineRecord == null) {
+                if (hasRecoverablePlayerErr && !st.playerLoading && st.playingOfflineRecord == null) {
                     val matchingPlan = st.activePlan?.takeIf { it.itemId == r.itemId }
                     val targetSourceId = matchingPlan?.mediaSourceId?.takeIf { it.isNotBlank() } ?: r.mediaSourceId
                     val resumePosMs = if (matchingPlan != null) {
@@ -2181,6 +2216,27 @@ class MobileAppStateHolder(
         }
 
         if (nextPlayed) {
+            // If this item/series is currently loaded in the player (e.g. companion panel or
+            // background audio listening), pause and silence future STOPPED/progress reports so
+            // exiting the player or a 12s heartbeat NEVER overwrites the manual "Watched" status.
+            val liveSt = _uiState.value
+            val activePlan = liveSt.activePlan
+            val activeOffline = liveSt.playingOfflineRecord
+            val matchesActiveOnline = activeOffline == null && activePlan != null &&
+                (activePlan.itemId == det.id || (isSeries && activePlan.seriesId == det.id))
+            val matchesActiveOffline = activeOffline != null &&
+                (activeOffline.itemId == det.id || activeOffline.episodeId == det.id)
+            if (matchesActiveOnline || matchesActiveOffline) {
+                progressReportJob?.cancel()
+                progressReportJob = null
+                playerEngine.pause()
+                if (matchesActiveOnline) {
+                    sessionController.abandonSessionAfterManualPlayed(releaseEngine = false)
+                }
+                if (matchesActiveOffline) {
+                    suppressedOfflineProgressRecordKey = activeOffline?.key
+                }
+            }
             val effectivePrevResumeMs = maxOf(
                 det.resumePositionMs.coerceAtLeast(0L),
                 capturedDetailOfflinePrevMs,
@@ -2248,6 +2304,7 @@ class MobileAppStateHolder(
                 )
             }
         } else {
+            suppressedOfflineProgressRecordKey = null
             // Read-only peek BEFORE network call so weak-network failures NEVER destroy restore snapshots!
             val restored = prefsStore.peekWatchedRestoreSnapshot(profileId, serverId, det.id)
             seriesSnapshotsToRestore = lastSeriesPlayedSnapshots[snapshotKey]
@@ -2485,6 +2542,7 @@ class MobileAppStateHolder(
                     showToast(msg)
                 }
             }.onFailure { err ->
+                suppressedOfflineProgressRecordKey = null
                 // Roll back optimistic local offline bookmark mutations so weak-network failures
                 // NEVER zero out or corrupt on-disk cached playback positions.
                 if (isSeries) {
@@ -2785,6 +2843,7 @@ class MobileAppStateHolder(
      */
     fun checkpointOfflineInteraction(explicitPositionMs: Long? = null) {
         val offlineRec = _uiState.value.playingOfflineRecord ?: return
+        if (suppressedOfflineProgressRecordKey == offlineRec.key) return
         val posMs = (explicitPositionMs ?: playerEngine.currentPositionMs()).coerceAtLeast(0L)
         offlineManager.updatePlaybackProgress(offlineRec.key, posMs)
     }
@@ -2817,6 +2876,7 @@ class MobileAppStateHolder(
         forceCompleted: Boolean = false,
     ): Job? {
         val offlineRec = _uiState.value.playingOfflineRecord ?: return null
+        if (!forceCompleted && suppressedOfflineProgressRecordKey == offlineRec.key) return null
         val rawPosMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
         val engineTransport = playerEngine.state.value.transport
         val posMs = when {
@@ -2903,15 +2963,26 @@ class MobileAppStateHolder(
             st.playerSeasonEpisodes.firstOrNull { it.id == itemId },
             st.episodeContext.seasonEpisodes.firstOrNull { it.id == itemId },
         )
-        val homeMatch = st.homeData?.resumeItems?.firstOrNull { it.id == itemId }
+        val home = st.homeData
+        val cardMatches = buildList {
+            home?.resumeItems?.firstOrNull { it.id == itemId }?.let(::add)
+            home?.favoriteItems?.firstOrNull { it.id == itemId }?.let(::add)
+            home?.latestSections?.forEach { sec ->
+                sec.items.firstOrNull { it.id == itemId }?.let(::add)
+            }
+            st.libraryItems.firstOrNull { it.id == itemId }?.let(::add)
+        }
         val isCloudCompleted = (detMatch?.isPlayed == true) ||
-            epMatches.any { (it.playedPercentage ?: 0.0) >= 95.0 }
+            epMatches.any { (it.playedPercentage ?: 0.0) >= 95.0 } ||
+            cardMatches.any { (it.playedPercentage ?: 0.0) >= 95.0 }
         val maxInProgressMs = maxOf(
             detMatch?.takeIf { !it.isPlayed }?.resumePositionMs ?: 0L,
             epMatches.maxOfOrNull { ep ->
                 if ((ep.playedPercentage ?: 0.0) < 95.0) ep.resumePositionMs else 0L
             } ?: 0L,
-            homeMatch?.resumePositionMs ?: 0L,
+            cardMatches.maxOfOrNull { card ->
+                if ((card.playedPercentage ?: 0.0) < 95.0) card.resumePositionMs else 0L
+            } ?: 0L,
         )
         return when {
             isCloudCompleted -> CloudResumeState.Completed
@@ -2929,8 +3000,10 @@ class MobileAppStateHolder(
         overrideResumePositionMs: Long? = null,
         preferredSourceName: String? = null,
         preferredSourceBadge: String? = null,
+        offlinePreferredSourceId: String? = mediaSourceId,
     ) {
         parentalGateGraceUntilMs = 0L
+        suppressedOfflineProgressRecordKey = null
         // When a verified completed offline cache exists for this exact item/episode (and matches
         // the active or remembered multi-version preference), automatically play locally with zero data usage.
         val activeSrvId = _uiState.value.activeServer?.id
@@ -2940,14 +3013,29 @@ class MobileAppStateHolder(
         }
         val offlineLookupServerId = playingOfflineSrvId?.takeIf { it.isNotBlank() } ?: activeSrvId
         if (preferOfflineCache && !bypassCellularCap && !offlineLookupServerId.isNullOrBlank()) {
-            val cached = offlineManager.findCompletedRecordForPlayback(
+            val isOfflineNow = !MobileNetworkHelper.isNetworkConnected(appContext)
+            val exactCached = offlineManager.findCompletedRecordForPlayback(
                 profileId = activeIsolationProfileId(),
                 serverId = offlineLookupServerId,
                 targetItemId = itemId,
-                requestedMediaSourceId = mediaSourceId,
+                requestedMediaSourceId = offlinePreferredSourceId,
                 preferredSourceName = preferredSourceName,
                 preferredSourceBadge = preferredSourceBadge,
+                allowFallbackAnyCompleted = false,
             )
+            val cached = exactCached ?: if (isOfflineNow) {
+                offlineManager.findCompletedRecordForPlayback(
+                    profileId = activeIsolationProfileId(),
+                    serverId = offlineLookupServerId,
+                    targetItemId = itemId,
+                    requestedMediaSourceId = offlinePreferredSourceId,
+                    preferredSourceName = preferredSourceName,
+                    preferredSourceBadge = preferredSourceBadge,
+                    allowFallbackAnyCompleted = true,
+                )
+            } else {
+                null
+            }
             if (cached != null) {
                 val sameActiveSrv = activeSrvId == cached.serverId
                 val cloudState = if (startFromBeginning || !sameActiveSrv) {
@@ -2970,7 +3058,13 @@ class MobileAppStateHolder(
                     startFromBeginning = startFromBeginning || cloudState is CloudResumeState.Completed,
                     overrideResumePositionMs = resolvedResumeMs,
                 )
-                showToast("已从本地离线缓存直读（免流量）")
+                showToast(
+                    if (exactCached != null) {
+                        "已从本地离线缓存直读（免流量）"
+                    } else {
+                        "当前离线，已自动直读本地已缓存版本"
+                    },
+                )
                 return
             }
         }
@@ -3158,6 +3252,7 @@ class MobileAppStateHolder(
         startFromBeginning: Boolean = false,
         overrideResumePositionMs: Long? = null,
     ) {
+        suppressedOfflineProgressRecordKey = null
         val latestRecord = offlineManager.findRecord(
             profileId = record.profileId,
             serverId = record.serverId,
@@ -3619,8 +3714,17 @@ class MobileAppStateHolder(
     }
 
     fun searchRemoteSubtitles(language: String = "chi") {
-        val plan = _uiState.value.activePlan ?: return
-        if (!_uiState.value.capabilities.supportsRemoteSubtitleSearch) {
+        val st = _uiState.value
+        val plan = st.activePlan ?: return
+        if (st.playingOfflineRecord != null) {
+            showToast("离线播放模式不支持在线字幕搜索，可从本机导入外挂字幕")
+            return
+        }
+        if (st.kidsBorrowingPersonalServer) {
+            showToast("儿童只读模式下不支持在线字幕搜索")
+            return
+        }
+        if (!st.capabilities.supportsRemoteSubtitleSearch) {
             showToast("当前服务器协议不支持在线字幕搜索", isError = true)
             return
         }
@@ -3631,7 +3735,10 @@ class MobileAppStateHolder(
             runCatchingCancellable {
                 repository.searchRemoteSubtitles(plan.itemId, language)
             }.onSuccess { list ->
-                if (playbackGen.get() != expectedGen || _uiState.value.route !is MobileRoute.Player) {
+                if (playbackGen.get() != expectedGen ||
+                    _uiState.value.route !is MobileRoute.Player ||
+                    _uiState.value.playingOfflineRecord != null
+                ) {
                     return@launch
                 }
                 _uiState.update { it.copy(remoteSubtitleSearching = false, remoteSubtitleCandidates = list) }
@@ -3649,9 +3756,18 @@ class MobileAppStateHolder(
         candidate: RemoteSubtitleCandidate,
         bypassCellularCap: Boolean = false,
     ) {
-        val plan = _uiState.value.activePlan ?: return
+        val st = _uiState.value
+        val plan = st.activePlan ?: return
+        if (st.playingOfflineRecord != null) {
+            showToast("离线播放模式不支持下载在线字幕")
+            return
+        }
+        if (st.kidsBorrowingPersonalServer) {
+            showToast("儿童只读模式下不支持下载在线字幕")
+            return
+        }
         if (bypassCellularCap) {
-            _uiState.value.activeServer?.id?.let { sessionCellularBypassServerIds += it }
+            st.activeServer?.id?.let { sessionCellularBypassServerIds += it }
         }
         val expectedGen = playbackGen.get()
         val resumeMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
@@ -3665,6 +3781,7 @@ class MobileAppStateHolder(
                 repository.downloadRemoteSubtitle(plan.itemId, candidate.id)
                 if (playbackGen.get() != expectedGen ||
                     _uiState.value.route !is MobileRoute.Player ||
+                    _uiState.value.playingOfflineRecord != null ||
                     _uiState.value.activePlan?.itemId != plan.itemId
                 ) {
                     return@runCatchingCancellable null
@@ -3700,6 +3817,7 @@ class MobileAppStateHolder(
                 if (reloaded == null) return@launch
                 if (playbackGen.get() != expectedGen ||
                     _uiState.value.route !is MobileRoute.Player ||
+                    _uiState.value.playingOfflineRecord != null ||
                     _uiState.value.activePlan?.itemId != plan.itemId
                 ) {
                     sessionController.revokeDiscardedPlan(reloaded)
@@ -3740,6 +3858,7 @@ class MobileAppStateHolder(
     }
 
     fun triggerIntroSkip(targetPositionMs: Long, isAutomatic: Boolean) {
+        suppressedOfflineProgressRecordKey = null
         val prevMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
         playerEngine.seekTo(targetPositionMs)
         sessionController.reportSeeked(targetPositionMs, isPaused = !playerEngine.state.value.playWhenReady)
@@ -3758,6 +3877,7 @@ class MobileAppStateHolder(
     }
 
     fun undoIntroSkip() {
+        suppressedOfflineProgressRecordKey = null
         val prevMs = _uiState.value.lastIntroSkipPositionMs ?: return
         introUndoClearJob?.cancel()
         introUndoClearJob = null
@@ -3793,9 +3913,33 @@ class MobileAppStateHolder(
         } else {
             curMem
         }
-        _uiState.value.playingOfflineRecord?.let { offlineRec ->
+        val offlineRecNow = _uiState.value.playingOfflineRecord
+        if (offlineRecNow != null) {
             if (cleanedMem !== curMem && cleanedMem != null) {
-                prefsStore.saveOfflineTrackSelection(offlineRec.key, cleanedMem)
+                prefsStore.saveOfflineTrackSelection(offlineRecNow.key, cleanedMem)
+            }
+        } else if (cleanedMem !== curMem &&
+            !_uiState.value.kidsBorrowingPersonalServer &&
+            _uiState.value.activeServer != null
+        ) {
+            // Clear stale Rust SQLite subtitle memory pointing at the deleted local file while
+            // leaving remembered audio track & media source untouched.
+            scope.launch {
+                runCatchingCancellable {
+                    repository.savePlaybackSelection(
+                        PlaybackSelectionMemoryInput(
+                            itemId = plan.itemId,
+                            seriesId = plan.seriesId,
+                            updateSubtitle = true,
+                            subtitleMode = null,
+                            subtitleLanguage = null,
+                            subtitleLabel = null,
+                            subtitleCodec = null,
+                            subtitleTrackIndex = null,
+                            subtitleExternalId = null,
+                        ),
+                    )
+                }
             }
         }
         val stripped = plan.copy(
@@ -3841,6 +3985,7 @@ class MobileAppStateHolder(
     }
 
     fun toggleAudioOnlyMode() {
+        autoEnteredAudioOnlyFromBackground = false
         val next = !_uiState.value.audioOnlyMode
         if (next) {
             onRequestNotificationPermissionCallback()
@@ -3940,6 +4085,7 @@ class MobileAppStateHolder(
                 return
             }
         }
+        suppressedOfflineProgressRecordKey = null
         playerEngine.seekTo(clamped)
         if (wasEnded && isOffline) {
             playerEngine.play()
@@ -3957,6 +4103,7 @@ class MobileAppStateHolder(
         if (pState.transport == TransportState.ENDED) {
             // One-tap replay from 00:00 when naturally ended.
             lastHandledEndedSessionId = null
+            suppressedOfflineProgressRecordKey = null
             val st = _uiState.value
             val offlineRec = st.playingOfflineRecord
             if (offlineRec != null) {
@@ -3991,16 +4138,39 @@ class MobileAppStateHolder(
             checkpointOfflineInteraction()
             return
         }
+        suppressedOfflineProgressRecordKey = null
+        val stResume = _uiState.value
+        val isOfflineResume = stResume.playingOfflineRecord != null
         if (pState.transport == TransportState.IDLE) {
-            val st = _uiState.value
-            val offlineRec = st.playingOfflineRecord
+            val offlineRec = stResume.playingOfflineRecord
             if (offlineRec != null) {
                 playOfflineRecord(offlineRec)
                 return
             }
-            val route = st.route as? MobileRoute.Player
+            val route = stResume.route as? MobileRoute.Player
             if (route != null) {
                 playItem(route.itemId, route.mediaSourceId)
+                return
+            }
+        }
+        if (!stResume.playerLoading &&
+            shouldRebuildOnlineSessionOnSeekOrResume(
+                isOffline = isOfflineResume,
+                isSessionTerminated = sessionController.isSessionTerminated(),
+                transport = pState.transport,
+            )
+        ) {
+            val targetItemId = stResume.activePlan?.itemId ?: (stResume.route as? MobileRoute.Player)?.itemId
+            val targetSourceId = stResume.activePlan?.mediaSourceId ?: (stResume.route as? MobileRoute.Player)?.mediaSourceId
+            if (!targetItemId.isNullOrBlank()) {
+                val pos = playerEngine.currentPositionMs().coerceAtLeast(0L)
+                playItem(
+                    itemId = targetItemId,
+                    mediaSourceId = targetSourceId,
+                    startFromBeginning = pos <= 1_000L,
+                    preferOfflineCache = false,
+                    overrideResumePositionMs = pos,
+                )
                 return
             }
         }
@@ -4339,6 +4509,7 @@ class MobileAppStateHolder(
         // Disable auto-PiP synchronously BEFORE tearing down player so leaving the app right after
         // closing the player can never pull Detail/Home into PiP.
         onPlaybackExitSyncCallback()
+        autoEnteredAudioOnlyFromBackground = false
         sessionCellularBypassServerIds.clear()
         playbackGen.incrementAndGet()
         playerSeasonGen.incrementAndGet()
@@ -4354,9 +4525,11 @@ class MobileAppStateHolder(
         val offlineRec = _uiState.value.playingOfflineRecord
         val offlineFinalizeJob: Job? = if (offlineRec != null) {
             val job = checkpointActiveOfflineProgress(markStopped = true, flushIfOnline = true)
+            suppressedOfflineProgressRecordKey = null
             playerEngine.release()
             job
         } else {
+            suppressedOfflineProgressRecordKey = null
             sessionController.finishSession(releaseEngine = true)
             null
         }

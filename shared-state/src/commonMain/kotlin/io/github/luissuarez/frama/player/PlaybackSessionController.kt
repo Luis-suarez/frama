@@ -231,6 +231,33 @@ class PlaybackSessionController(
     }
 
     /**
+     * Abandon the active playback session WITHOUT emitting a `STOPPED(pos)` report — used when
+     * the user explicitly marks the currently active item/series as watched so periodic heartbeats,
+     * background pauses, or exiting the player never overwrite the manual "Watched" status with a
+     * stale mid-video resume timestamp.
+     */
+    fun abandonSessionAfterManualPlayed(releaseEngine: Boolean = false) {
+        val plan = activePlan
+        stoppedReported = true
+        lastFinalizedSessionKey = null
+        lastFinalizedPositionMs = null
+        if (releaseEngine) {
+            engine.release()
+            val cidToRevoke = plan?.clientSessionId
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && it != revokedRelaySessionId }
+            if (cidToRevoke != null) {
+                revokedRelaySessionId = cidToRevoke
+                lastFinalizationJob = appScope.launch {
+                    withContext(NonCancellable) {
+                        runCatching { repository.revokePlaybackRelay(cidToRevoke) }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Return the finalized position captured for [plan], even when host `onStop()`
      * finalized the session before Compose observed `HostLifecycleEvent.STOPPED`.
      */

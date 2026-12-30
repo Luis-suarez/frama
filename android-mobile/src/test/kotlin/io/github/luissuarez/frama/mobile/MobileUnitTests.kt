@@ -1424,4 +1424,139 @@ class MobileUnitTests {
             ),
         )
     }
+
+    @Test
+    fun ptNasCrossEpisodeEditionMatchingIgnoresEpisodeCodeAndFloatingBitrate() {
+        val cachedEp2WebDl = OfflineDownloadRecord(
+            key = "default::srv1::series1::ep2",
+            profileId = "default",
+            serverId = "srv1",
+            itemId = "series1",
+            episodeId = "ep2",
+            mediaSourceId = "src-ep2-1080p",
+            mediaSourceName = "Severance.S01E02.Half.Loop.1080p.WEB-DL.DDP5.1.H.264-GROUP.mkv",
+            title = "S01E02",
+            subtitle = null,
+            posterUrl = null,
+            localFilePath = "/tmp/ep2.media",
+            videoBadge = "1080p · H264 · 7.9 Mbps",
+            status = OfflineDownloadStatus.COMPLETED,
+        )
+        // Same edition across episodes with different S01E01 vs S01E02, episode title, and bitrate -> NOT switching!
+        assertFalse(
+            MobileOfflineDownloadManager.isSwitchingOfflinePreferredVersion(
+                existing = cachedEp2WebDl,
+                requestedSourceId = null,
+                preferredSourceName = "Severance.S01E01.Good.News.1080p.WEB-DL.DDP5.1.H.264-GROUP.mkv",
+                preferredSourceBadge = "1080p · H264 · 8.2 Mbps",
+            ),
+        )
+        // Switching to 4K DV REMUX edition -> MUST detect switch!
+        assertTrue(
+            MobileOfflineDownloadManager.isSwitchingOfflinePreferredVersion(
+                existing = cachedEp2WebDl,
+                requestedSourceId = null,
+                preferredSourceName = "Severance.S01E01.Good.News.2160p.UHD.BluRay.REMUX.DV.HEVC-GROUP.mkv",
+                preferredSourceBadge = "4K · HEVC · DV · 64.5 Mbps",
+            ),
+        )
+        // Same resolution/codec but distinct language/cut keyword ("国语配音版" vs "日语原声版") -> MUST detect switch!
+        val cachedJpAudio = cachedEp2WebDl.copy(
+            mediaSourceName = "鬼灭之刃 第02集 日语原声版 1080p",
+            videoBadge = "1080p · H264 · 8.0 Mbps",
+        )
+        assertTrue(
+            MobileOfflineDownloadManager.isSwitchingOfflinePreferredVersion(
+                existing = cachedJpAudio,
+                requestedSourceId = null,
+                preferredSourceName = "鬼灭之刃 第01集 国语配音版 1080p",
+                preferredSourceBadge = "1080p · H264 · 8.1 Mbps",
+            ),
+        )
+        assertFalse(
+            MobileOfflineDownloadManager.isSwitchingOfflinePreferredVersion(
+                existing = cachedJpAudio,
+                requestedSourceId = null,
+                preferredSourceName = "鬼灭之刃 第01集 日语原声版 1080p",
+                preferredSourceBadge = "1080p · H264 · 8.4 Mbps",
+            ),
+        )
+
+        // Scoring matcher for "Cache Season" / episode handoff picks 1080p WEB-DL despite S01E01 vs S01E02 & bitrate drift!
+        val ep2Sources = listOf(
+            io.github.luissuarez.frama.domain.MediaSourceSummary(
+                id = "src-ep2-4k",
+                name = "Severance.S01E02.Half.Loop.2160p.UHD.BluRay.REMUX.DV.HEVC-GROUP.mkv",
+                container = "mkv",
+                sizeBytes = 32_000_000_000L,
+                bitrate = 65_100_000L,
+                videoBadge = "4K · HEVC · DV · 65.1 Mbps",
+                supportsDirectPlay = true,
+                supportsDirectStream = true,
+            ),
+            io.github.luissuarez.frama.domain.MediaSourceSummary(
+                id = "src-ep2-1080p",
+                name = "Severance.S01E02.Half.Loop.1080p.WEB-DL.DDP5.1.H.264-GROUP.mkv",
+                container = "mkv",
+                sizeBytes = 3_800_000_000L,
+                bitrate = 7_900_000L,
+                videoBadge = "1080p · H264 · 7.9 Mbps",
+                supportsDirectPlay = true,
+                supportsDirectStream = true,
+            ),
+        )
+        assertEquals(
+            "src-ep2-1080p",
+            MobileOfflineDownloadManager.matchPreferredOfflineMediaSourceId(
+                sources = ep2Sources,
+                preferredName = "Severance.S01E01.Good.News.1080p.WEB-DL.DDP5.1.H.264-GROUP.mkv",
+                preferredBadge = "1080p · H264 · 8.2 Mbps",
+            ),
+        )
+    }
+
+    @Test
+    fun resolveRestoredOfflineRecordStatePromotesCompletedMediaAfterCrashWindow() {
+        // Force-killed right after `.part -> .media` rename before index.json flushed COMPLETED -> promote to COMPLETED!
+        val promoted = MobileOfflineDownloadManager.resolveRestoredOfflineRecordState(
+            parsedStatus = OfflineDownloadStatus.DOWNLOADING,
+            finalFileReadable = true,
+            finalFileLength = 512_000_000L,
+            partFileExists = false,
+            partFileLength = 0L,
+            storedBytes = 490_000_000L,
+            totalBytes = 512_000_000L,
+        )
+        assertEquals(OfflineDownloadStatus.COMPLETED, promoted.status)
+        assertEquals(512_000_000L, promoted.downloadedBytes)
+        assertEquals(512_000_000L, promoted.totalBytes)
+        assertTrue(promoted.promotedToCompleted)
+
+        // Truncated `.media` that does NOT match expected totalBytes -> MUST remain PAUSED!
+        val truncated = MobileOfflineDownloadManager.resolveRestoredOfflineRecordState(
+            parsedStatus = OfflineDownloadStatus.DOWNLOADING,
+            finalFileReadable = true,
+            finalFileLength = 100_000L,
+            partFileExists = false,
+            partFileLength = 0L,
+            storedBytes = 100_000L,
+            totalBytes = 512_000_000L,
+        )
+        assertEquals(OfflineDownloadStatus.PAUSED, truncated.status)
+        assertFalse(truncated.promotedToCompleted)
+
+        // Normal interrupted download with `.part` still on disk -> PAUSED with latest `.part` byte length!
+        val paused = MobileOfflineDownloadManager.resolveRestoredOfflineRecordState(
+            parsedStatus = OfflineDownloadStatus.DOWNLOADING,
+            finalFileReadable = false,
+            finalFileLength = 0L,
+            partFileExists = true,
+            partFileLength = 250_000_000L,
+            storedBytes = 200_000_000L,
+            totalBytes = 512_000_000L,
+        )
+        assertEquals(OfflineDownloadStatus.PAUSED, paused.status)
+        assertEquals(250_000_000L, paused.downloadedBytes)
+        assertFalse(paused.promotedToCompleted)
+    }
 }

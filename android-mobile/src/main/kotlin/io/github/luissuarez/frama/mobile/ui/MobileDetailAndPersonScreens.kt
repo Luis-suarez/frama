@@ -94,6 +94,7 @@ fun MobileDetailScreen(
         startFromBeginning: Boolean,
         preferredSourceName: String?,
         preferredSourceBadge: String?,
+        offlinePreferredSourceId: String?,
     ) -> Unit,
     onToggleFavorite: () -> Unit,
     onTogglePlayed: () -> Unit,
@@ -238,15 +239,25 @@ fun MobileDetailScreen(
 
     // Unified play / download / source-selection lambdas shared by Tablet & Phone layouts
     // so dual-layout action semantics can NEVER drift (eliminates mobile source selection bug).
+    //
+    // Critical distinction between online explicit `mediaSourceId` and offline-cache preference:
+    // - Pass explicit `mediaSourceId` ONLY when the user manually switched sources in this Detail
+    //   session (`userExplicitlySelectedSource == true`), so un-picked multi-edition titles NEVER
+    //   short-circuit Rust Core's 5G bitrate-cap auto-downscaling or pollute SQLite edition memory.
+    // - Pass `offlinePreferredSourceId` / `preferredSourceName` / `preferredSourceBadge` whenever
+    //   the user either explicitly switched OR has a persisted `rememberedSourceId`, so re-entering
+    //   a Detail page remembered as 4K still avoids silent hijacking by an older 720p offline cache.
+    val hasActiveEditionPreference = userExplicitlySelectedSource ||
+        (hasMultiSources && !rememberedSourceId.isNullOrBlank())
     val handlePrimaryPlay: () -> Unit = {
         val restartWatchedStandalone = !isSeries && detail.isPlayed
-        val useSelectedSource = userExplicitlySelectedSource || hasMultiSources
         onPlay(
             primaryPlayTargetId,
-            if (useSelectedSource) primarySelectedSourceId else null,
+            if (userExplicitlySelectedSource) primarySelectedSourceId else null,
             restartWatchedStandalone,
-            if (useSelectedSource) activeSource?.name else null,
-            if (useSelectedSource) activeSource?.videoBadge else null,
+            if (hasActiveEditionPreference) activeSource?.name else null,
+            if (hasActiveEditionPreference) activeSource?.videoBadge else null,
+            if (hasActiveEditionPreference) primarySelectedSourceId else null,
         )
     }
     val handlePrimaryDownload: () -> Unit = {
@@ -278,14 +289,14 @@ fun MobileDetailScreen(
         onRememberSource(rememberTargetId, if (isSeries) seriesId else null, src)
     }
     val handlePlayEpisode: (EpisodeItem) -> Unit = { ep ->
-        val useSelectedSource = userExplicitlySelectedSource || hasMultiSources
-        val epSourceId = if (useSelectedSource && ep.id == uiState.detailPrimaryEpisodeId) selectedSourceId else null
+        val epMatchesSpecOwner = ep.id == uiState.detailPrimaryEpisodeId
         onPlay(
             ep.id,
-            epSourceId,
+            if (userExplicitlySelectedSource && epMatchesSpecOwner) selectedSourceId else null,
             false,
-            if (useSelectedSource) activeSource?.name else null,
-            if (useSelectedSource) activeSource?.videoBadge else null,
+            if (hasActiveEditionPreference) activeSource?.name else null,
+            if (hasActiveEditionPreference) activeSource?.videoBadge else null,
+            if (hasActiveEditionPreference && epMatchesSpecOwner) selectedSourceId else null,
         )
     }
     val handleDownloadEpisode: (EpisodeItem) -> Unit = { ep ->
