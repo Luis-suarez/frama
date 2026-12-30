@@ -7574,7 +7574,10 @@ async fn offline_cached_progress_and_online_session_share_monotonic_seq_and_kids
         .await
         .unwrap();
     assert_eq!(
-        borrowed_servers.iter().find(|s| s.is_active).map(|s| s.id.as_str()),
+        borrowed_servers
+            .iter()
+            .find(|s| s.is_active)
+            .map(|s| s.id.as_str()),
         Some(srv.id.as_str()),
         "atomic kids borrow must activate authorized non-active server srv"
     );
@@ -8139,7 +8142,9 @@ async fn kids_readonly_borrow_preserves_lock_on_nested_failure_guards_profile_sw
         )
         .await
         .unwrap();
-    assert!(borrowed.iter().any(|s| s.is_active && s.id == personal_srv.id));
+    assert!(borrowed
+        .iter()
+        .any(|s| s.is_active && s.id == personal_srv.id));
     assert!(core.is_kids_readonly_borrow());
 
     // 3. Uncontrolled switch_profile MUST be blocked while borrow lock is active

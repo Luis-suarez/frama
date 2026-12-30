@@ -19,8 +19,29 @@ const ASCII_DISTINCT_KEYWORDS: &[&str] = &[
 ];
 
 const CJK_DISTINCT_KEYWORDS: &[&str] = &[
-    "国语", "粤语", "日语", "英语", "韩语", "双语", "配音", "原声", "轻量", "省流", "移动", "标清",
-    "流畅", "原盘", "原画", "无损", "导剪", "剪辑", "加长", "重制", "未删减", "高码", "低码",
+    "国语",
+    "粤语",
+    "日语",
+    "英语",
+    "韩语",
+    "双语",
+    "配音",
+    "原声",
+    "轻量",
+    "省流",
+    "移动",
+    "标清",
+    "流畅",
+    "原盘",
+    "原画",
+    "无损",
+    "导剪",
+    "剪辑",
+    "加长",
+    "重制",
+    "未删减",
+    "高码",
+    "低码",
 ];
 
 const CONTAINER_EXTS: &[&str] = &[
@@ -506,17 +527,18 @@ pub(crate) fn score_media_source_hint(
         }
     }
 
-    let score_dim = |c_val: Option<&str>, t_val: Option<&str>, match_pts: i32, conflict_pen: i32| {
-        match (c_val, t_val) {
-            (Some(cv), Some(tv)) => {
-                if cv == tv {
-                    match_pts
-                } else {
-                    -conflict_pen
-                }
+    let score_dim = |c_val: Option<&str>,
+                     t_val: Option<&str>,
+                     match_pts: i32,
+                     conflict_pen: i32| match (c_val, t_val) {
+        (Some(cv), Some(tv)) => {
+            if cv == tv {
+                match_pts
+            } else {
+                -conflict_pen
             }
-            _ => 0,
         }
+        _ => 0,
     };
     score += score_dim(c_sig.resolution, t_sig.resolution, 35, 60);
     score += score_dim(c_sig.source, t_sig.source, 25, 45);

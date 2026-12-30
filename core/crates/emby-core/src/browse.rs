@@ -425,7 +425,8 @@ impl EmbyCore {
                         max_year: None,
                         genre: None,
                     };
-                    let resp = backends::get_library_items(&api, &active, &base_url, &query).await?;
+                    let resp =
+                        backends::get_library_items(&api, &active, &base_url, &query).await?;
                     let page_len = resp.items.len() as u32;
                     for dto in resp.items {
                         let name_hit = dto.name.to_lowercase().contains(&lower_kw);
@@ -500,14 +501,9 @@ impl EmbyCore {
                 if let Ok(seasons) = backends::get_seasons(&api, &active, &base_url, &item_id).await
                 {
                     for season in seasons {
-                        if let Ok(eps) = backends::get_episodes(
-                            &api,
-                            &active,
-                            &base_url,
-                            &item_id,
-                            &season.id,
-                        )
-                        .await
+                        if let Ok(eps) =
+                            backends::get_episodes(&api, &active, &base_url, &item_id, &season.id)
+                                .await
                         {
                             for ep in eps {
                                 self.invalidate_recent_item_detail(&active.id, &ep.id);

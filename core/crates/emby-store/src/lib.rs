@@ -2964,7 +2964,9 @@ impl EmbyStore {
     ) -> Result<bool, StoreError> {
         let server_id = server_id.to_string();
         let exclude_item_id = exclude_item_id.to_string();
-        self.exec_sync(move |db| db.has_other_local_or_offline_progress(&server_id, &exclude_item_id))
+        self.exec_sync(move |db| {
+            db.has_other_local_or_offline_progress(&server_id, &exclude_item_id)
+        })
     }
 
     pub fn list_pending_offline_item_ids(

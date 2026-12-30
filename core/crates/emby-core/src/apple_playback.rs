@@ -939,12 +939,11 @@ pub(crate) fn pick_offline_media_source_dto<'a>(
     require_avplayer_compatible: bool,
 ) -> Result<&'a MediaSourceDto, CoreError> {
     if let Some(req_id) = requested_id {
-        return sources
-            .iter()
-            .find(|s| s.id == req_id)
-            .ok_or_else(|| CoreError::UnsupportedMedia {
+        return sources.iter().find(|s| s.id == req_id).ok_or_else(|| {
+            CoreError::UnsupportedMedia {
                 detail: format!("未找到指定的媒体版本源 '{req_id}'"),
-            });
+            }
+        });
     }
     if let Some(remembered) = pick_remembered_media_source_dto(sources, item_mem, series_mem) {
         if !is_disc_image_media_source(remembered)

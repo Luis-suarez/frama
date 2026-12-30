@@ -112,9 +112,7 @@ impl EmbyCore {
         let now = now_epoch_secs();
         let result = self
             .store
-            .run(move |db| {
-                db.switch_active_profile_and_server(&clean_personal, &clean_server, now)
-            })
+            .run(move |db| db.switch_active_profile_and_server(&clean_personal, &clean_server, now))
             .await;
 
         match result {
