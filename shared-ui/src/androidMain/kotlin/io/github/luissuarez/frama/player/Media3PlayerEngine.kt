@@ -2221,10 +2221,20 @@ class Media3PlayerEngine(
         private val assHandler: AssHandler,
         private val offsetMsProvider: () -> Long,
     ) : NoSampleRenderer() {
+        private var currentStreamOffsetUs: Long = INITIAL_RENDERER_POSITION_OFFSET_US
+
         override fun getName(): String = "FramaOffsettableAssRenderer"
 
+        override fun onRendererOffsetChanged(offsetUs: Long) {
+            currentStreamOffsetUs = offsetUs
+        }
+
+        override fun onReset() {
+            currentStreamOffsetUs = INITIAL_RENDERER_POSITION_OFFSET_US
+        }
+
         override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
-            val mediaPosUs = (positionUs - INITIAL_RENDERER_POSITION_OFFSET_US).coerceAtLeast(0L)
+            val mediaPosUs = (positionUs - currentStreamOffsetUs).coerceAtLeast(0L)
             assHandler.videoTime = applySubtitleRenderOffsetUs(mediaPosUs, offsetMsProvider())
         }
     }

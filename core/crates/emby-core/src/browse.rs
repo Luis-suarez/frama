@@ -469,12 +469,56 @@ impl EmbyCore {
         let active = self.require_active_server().await?;
         let api = self.api_for_server(&active)?;
         let base_url = normalize_base_url(&active.base_url)?;
+        let cached_item_type = self
+            .take_cached_item_detail(&active.id, &item_id)
+            .map(|dto| dto.item_type);
         backends::set_item_played(&api, &active, &base_url, &item_id, played).await?;
         self.invalidate_recent_item_detail(&active.id, &item_id);
+
+        let mut ids_to_clear = vec![item_id.clone()];
+        let srv_check = active.id.clone();
+        let item_check = item_id.clone();
+        let has_other_progress = self
+            .store
+            .run(move |db| db.has_other_local_or_offline_progress(&srv_check, &item_check))
+            .await
+            .unwrap_or(false);
+        // When marking a Series watched/unwatched while the server has other local progress or
+        // queued offline events, cascade-clear episode progress & offline queue entries so child
+        // episodes can never roll back or re-upload stale positions.
+        if has_other_progress {
+            let is_series = match cached_item_type.as_deref() {
+                Some(t) => t.eq_ignore_ascii_case("Series"),
+                None => backends::get_item_detail_dto(&api, &active, &base_url, &item_id)
+                    .await
+                    .is_ok_and(|dto| dto.item_type.eq_ignore_ascii_case("Series")),
+            };
+            if is_series {
+                if let Ok(seasons) = backends::get_seasons(&api, &active, &base_url, &item_id).await
+                {
+                    for season in seasons {
+                        if let Ok(eps) = backends::get_episodes(
+                            &api,
+                            &active,
+                            &base_url,
+                            &item_id,
+                            &season.id,
+                        )
+                        .await
+                        {
+                            for ep in eps {
+                                self.invalidate_recent_item_detail(&active.id, &ep.id);
+                                ids_to_clear.push(ep.id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let srv_id = active.id.clone();
         let _ = self
             .store
-            .run(move |db| db.delete_local_playback_progress(&srv_id, &item_id))
+            .run(move |db| db.clear_item_progress_and_offline_events(&srv_id, &ids_to_clear))
             .await;
         Ok(())
     }

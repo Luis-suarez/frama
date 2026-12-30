@@ -131,6 +131,8 @@ data class OfflineDownloadRecord(
     val errorMessage: String? = null,
     val createdAtMs: Long = 0L,
     val completedAtMs: Long? = null,
+    val lastPlayedAtMs: Long = 0L,
+    val cloudCompletedBaseline: Boolean = false,
 ) {
     val progressFraction: Float
         get() {

@@ -419,6 +419,107 @@ class MobilePreferencesStore(context: Context) {
     private fun importedPendingKey(profileId: String): String =
         "imported_pending_servers_${profileId.trim()}"
 
+    data class RememberedEditionHint(
+        val mediaSourceId: String?,
+        val mediaSourceName: String?,
+        val mediaSourceBadge: String?,
+        val updatedAtMs: Long = 0L,
+    )
+
+    private fun rememberedEditionsKey(profileId: String, serverId: String): String =
+        "remembered_editions_${profileId.trim()}_${serverId.trim()}"
+
+    fun saveRememberedEditionHint(
+        profileId: String,
+        serverId: String,
+        itemId: String,
+        seriesId: String?,
+        mediaSourceId: String?,
+        mediaSourceName: String?,
+        mediaSourceBadge: String?,
+    ) {
+        val cleanServer = serverId.trim()
+        val cleanItem = itemId.trim()
+        if (cleanServer.isEmpty() || cleanItem.isEmpty()) return
+        val cleanId = mediaSourceId?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanName = mediaSourceName?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanBadge = mediaSourceBadge?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanId == null && cleanName == null && cleanBadge == null) return
+        val storeKey = rememberedEditionsKey(profileId, cleanServer)
+        val root = runCatching {
+            prefs.getString(storeKey, null)?.let(::JSONObject) ?: JSONObject()
+        }.getOrElse { JSONObject() }
+        val now = System.currentTimeMillis()
+        val itemObj = JSONObject().apply {
+            cleanId?.let { put("id", it) }
+            cleanName?.let { put("name", it) }
+            cleanBadge?.let { put("badge", it) }
+            put("ts", now)
+        }
+        root.put(cleanItem, itemObj)
+        val cleanSeries = seriesId?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanSeries != null && (cleanName != null || cleanBadge != null)) {
+            val seriesObj = JSONObject().apply {
+                cleanName?.let { put("name", it) }
+                cleanBadge?.let { put("badge", it) }
+                put("ts", now)
+            }
+            root.put("series:$cleanSeries", seriesObj)
+        }
+        // Cap persisted map to 128 most recent entries to keep SharedPreferences tiny.
+        if (root.length() > 128) {
+            val entries = mutableListOf<Pair<String, Long>>()
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val ts = root.optJSONObject(k)?.optLong("ts", 0L) ?: 0L
+                entries += k to ts
+            }
+            entries.sortedBy { it.second }.take(entries.size - 128).forEach { (oldKey, _) ->
+                root.remove(oldKey)
+            }
+        }
+        prefs.edit().putString(storeKey, root.toString()).apply()
+    }
+
+    fun getRememberedEditionHint(
+        profileId: String,
+        serverId: String,
+        itemId: String,
+        seriesId: String? = null,
+    ): RememberedEditionHint? {
+        val cleanServer = serverId.trim()
+        val cleanItem = itemId.trim()
+        if (cleanServer.isEmpty() || cleanItem.isEmpty()) return null
+        val raw = prefs.getString(rememberedEditionsKey(profileId, cleanServer), null) ?: return null
+        return runCatching {
+            val root = JSONObject(raw)
+            fun parseHint(obj: JSONObject?): RememberedEditionHint? {
+                if (obj == null) return null
+                val id = obj.optString("id").takeIf { it.isNotBlank() }
+                val name = obj.optString("name").takeIf { it.isNotBlank() }
+                val badge = obj.optString("badge").takeIf { it.isNotBlank() }
+                if (id == null && name == null && badge == null) return null
+                return RememberedEditionHint(
+                    mediaSourceId = id,
+                    mediaSourceName = name,
+                    mediaSourceBadge = badge,
+                    updatedAtMs = obj.optLong("ts", 0L),
+                )
+            }
+            val itemHint = parseHint(root.optJSONObject(cleanItem))
+            val seriesHint = seriesId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                parseHint(root.optJSONObject("series:$it"))
+            }
+            when {
+                itemHint != null && seriesHint != null ->
+                    if (seriesHint.updatedAtMs > itemHint.updatedAtMs) seriesHint else itemHint
+                itemHint != null -> itemHint
+                else -> seriesHint
+            }
+        }.getOrNull()
+    }
+
     private fun offlineTrackSelectionKey(recordKey: String): String =
         "offline_track_sel_${recordKey.trim()}"
 

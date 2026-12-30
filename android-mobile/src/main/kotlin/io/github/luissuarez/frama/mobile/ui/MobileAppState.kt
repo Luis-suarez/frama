@@ -443,6 +443,20 @@ class MobileAppStateHolder(
                         if (!evt.isPaused) {
                             lastHandledEndedSessionId = null
                             suppressedOfflineProgressRecordKey = null
+                            if (stNow.meteredPlaybackPauseNotice) {
+                                // Enforce the 5G bitrate-cap gate even when resumed via Bluetooth
+                                // headphones or lockscreen MediaSession controls.
+                                if (!isActivityInForeground &&
+                                    !stNow.audioOnlyMode &&
+                                    stNow.route is MobileRoute.Player
+                                ) {
+                                    autoEnteredAudioOnlyFromBackground = true
+                                    playerEngine.setVideoTrackDisabled(true)
+                                    _uiState.update { it.copy(audioOnlyMode = true) }
+                                }
+                                resumePlaybackWithCellularCap()
+                                return@collect
+                            }
                             if (!isActivityInForeground &&
                                 !stNow.audioOnlyMode &&
                                 stNow.route is MobileRoute.Player
@@ -453,6 +467,9 @@ class MobileAppStateHolder(
                                 autoEnteredAudioOnlyFromBackground = true
                                 playerEngine.setVideoTrackDisabled(true)
                                 _uiState.update { it.copy(audioOnlyMode = true) }
+                            }
+                            if (isOffline && progressReportJob?.isActive != true) {
+                                startPeriodicProgressReporter()
                             }
                             if (!stNow.playerLoading &&
                                 shouldRebuildOnlineSessionOnSeekOrResume(
@@ -2033,6 +2050,61 @@ class MobileAppStateHolder(
                 val initialEpisodes = resolved?.episodes.orEmpty().let { eps ->
                     if (borrowingKids) eps.map(::sanitizeEpisodeForKidsBorrow) else eps
                 }
+                // Sync lightweight remembered edition hints & cloud-completed baselines for offline caches
+                // so Home/Continue Watching taps honor remembered 4K editions and offline rewatches of
+                // already-watched titles never get wiped on reconnect.
+                val srvIdNow = _uiState.value.activeServer?.id
+                if (!borrowingKids && !srvIdNow.isNullOrBlank()) {
+                    val isoProfile = activeIsolationProfileId()
+                    val prefSrcId = item.preferredMediaSourceId ?: primaryEpPreferredSourceId
+                    val prefSources = item.mediaSources.ifEmpty { primaryEpSources }
+                    val prefSrc = prefSrcId?.let { pid -> prefSources.firstOrNull { it.id == pid } }
+                    if (prefSrc != null) {
+                        val targetItemForHint = if (item.itemType.equals("Series", ignoreCase = true)) {
+                            resolved?.targetEpisode?.id ?: item.id
+                        } else {
+                            item.id
+                        }
+                        val seriesIdForHint = if (item.itemType.equals("Series", ignoreCase = true)) item.id else item.seriesId
+                        prefsStore.saveRememberedEditionHint(
+                            profileId = isoProfile,
+                            serverId = srvIdNow,
+                            itemId = targetItemForHint,
+                            seriesId = seriesIdForHint,
+                            mediaSourceId = prefSrc.id,
+                            mediaSourceName = prefSrc.name,
+                            mediaSourceBadge = prefSrc.videoBadge,
+                        )
+                    }
+                    if (!item.itemType.equals("Series", ignoreCase = true)) {
+                        val isEpItem = item.itemType.equals("Episode", ignoreCase = true) && !item.seriesId.isNullOrBlank()
+                        val rec = offlineManager.findRecord(
+                            profileId = isoProfile,
+                            serverId = srvIdNow,
+                            itemId = if (isEpItem) item.seriesId!! else item.id,
+                            episodeId = if (isEpItem) item.id else null,
+                        )
+                        if (rec != null) {
+                            if (item.isPlayed && rec.lastPositionMs == 0L && !rec.cloudCompletedBaseline) {
+                                offlineManager.updateCloudCompletedBaseline(rec.key, true)
+                            } else if (!item.isPlayed && rec.cloudCompletedBaseline) {
+                                offlineManager.updateCloudCompletedBaseline(rec.key, false)
+                            }
+                        }
+                    } else {
+                        initialEpisodes.forEach { ep ->
+                            val epPlayed = (ep.playedPercentage ?: 0.0) >= 95.0
+                            val rec = offlineManager.findRecord(isoProfile, srvIdNow, item.id, ep.id)
+                            if (rec != null) {
+                                if (epPlayed && rec.lastPositionMs == 0L && !rec.cloudCompletedBaseline) {
+                                    offlineManager.updateCloudCompletedBaseline(rec.key, true)
+                                } else if (!epPlayed && rec.cloudCompletedBaseline) {
+                                    offlineManager.updateCloudCompletedBaseline(rec.key, false)
+                                }
+                            }
+                        }
+                    }
+                }
                 _uiState.update {
                     it.copy(
                         detailLoading = false,
@@ -2278,6 +2350,7 @@ class MobileAppStateHolder(
                         itemId = det.id,
                         episodeId = rec.episodeId,
                         targetPositionMs = 0L,
+                        cloudCompletedBaseline = true,
                     )
                 }
             } else {
@@ -2287,6 +2360,7 @@ class MobileAppStateHolder(
                     itemId = if (isEpDet) det.seriesId!! else det.id,
                     episodeId = if (isEpDet) det.id else null,
                     targetPositionMs = 0L,
+                    cloudCompletedBaseline = true,
                 )
             }
             _uiState.update {
@@ -2327,6 +2401,7 @@ class MobileAppStateHolder(
                         itemId = det.id,
                         episodeId = epId,
                         targetPositionMs = targetPos,
+                        cloudCompletedBaseline = optimisticSnaps[epId]?.played ?: false,
                     )
                 }
             } else {
@@ -2336,6 +2411,7 @@ class MobileAppStateHolder(
                     itemId = if (isEpDet) det.seriesId!! else det.id,
                     episodeId = if (isEpDet) det.id else null,
                     targetPositionMs = restored?.previousResumeMs ?: 0L,
+                    cloudCompletedBaseline = false,
                 )
             }
             _uiState.update {
@@ -2578,6 +2654,18 @@ class MobileAppStateHolder(
         source: MediaSourceSummary,
     ) {
         if (_uiState.value.kidsBorrowingPersonalServer || _uiState.value.activeServer == null) return
+        val srvId = _uiState.value.activeServer?.id
+        if (!srvId.isNullOrBlank()) {
+            prefsStore.saveRememberedEditionHint(
+                profileId = activeIsolationProfileId(),
+                serverId = srvId,
+                itemId = itemId,
+                seriesId = seriesId,
+                mediaSourceId = source.id,
+                mediaSourceName = source.name,
+                mediaSourceBadge = source.videoBadge,
+            )
+        }
         _uiState.update { st ->
             val curDet = st.detail
             val updatedDet = if (curDet != null && curDet.id == itemId && curDet.mediaSources.any { it.id == source.id }) {
@@ -2686,6 +2774,11 @@ class MobileAppStateHolder(
             ) {
                 exitPlayer()
             }
+            val targetInitialCompleted = if (effectiveEpisode != null) {
+                (effectiveEpisode.playedPercentage ?: 0.0) >= 95.0
+            } else {
+                det.isPlayed
+            }
             val outcome = offlineManager.enqueueOrResumeDownload(
                 profileId = profileId,
                 serverId = server.id,
@@ -2701,6 +2794,7 @@ class MobileAppStateHolder(
                 initialResumePositionMs = effectiveEpisode?.resumePositionMs ?: det.resumePositionMs,
                 preferredSourceName = preferredSourceName,
                 preferredSourceBadge = preferredSourceBadge,
+                initialCloudCompleted = targetInitialCompleted,
             )
             when (outcome.status) {
                 MobileOfflineDownloadManager.OfflineEnqueueStatus.BLOCKED ->
@@ -2792,6 +2886,7 @@ class MobileAppStateHolder(
                     initialResumePositionMs = ep.resumePositionMs,
                     preferredSourceName = preferredSourceName,
                     preferredSourceBadge = preferredSourceBadge,
+                    initialCloudCompleted = (ep.playedPercentage ?: 0.0) >= 95.0,
                 )
                 when (outcome.status) {
                     MobileOfflineDownloadManager.OfflineEnqueueStatus.BLOCKED -> {
@@ -3012,60 +3107,106 @@ class MobileAppStateHolder(
             sessionCellularBypassServerIds += activeSrvId
         }
         val offlineLookupServerId = playingOfflineSrvId?.takeIf { it.isNotBlank() } ?: activeSrvId
+        val activeCellularCapBps = resolveCellularMaxBitrateBps(bypassCellularCap)
+        val isoProfileId = activeIsolationProfileId()
+        var pendingAsyncEditionVerifyOfflineRec: OfflineDownloadRecord? = null
         if (preferOfflineCache && !bypassCellularCap && !offlineLookupServerId.isNullOrBlank()) {
             val isOfflineNow = !MobileNetworkHelper.isNetworkConnected(appContext)
-            val exactCached = offlineManager.findCompletedRecordForPlayback(
-                profileId = activeIsolationProfileId(),
-                serverId = offlineLookupServerId,
-                targetItemId = itemId,
-                requestedMediaSourceId = offlinePreferredSourceId,
-                preferredSourceName = preferredSourceName,
-                preferredSourceBadge = preferredSourceBadge,
-                allowFallbackAnyCompleted = false,
-            )
-            val cached = exactCached ?: if (isOfflineNow) {
-                offlineManager.findCompletedRecordForPlayback(
-                    profileId = activeIsolationProfileId(),
+            // When tapping from Home Hero / Continue Watching where caller didn't pass an explicit
+            // edition hint, consult our zero-latency persisted edition mirror (keyed by item/series)
+            // so a cached 720p lightweight file NEVER hijacks a remembered 4K edition on Wi-Fi.
+            val callerHasEditionHint = !offlinePreferredSourceId.isNullOrBlank() ||
+                !preferredSourceName.isNullOrBlank() ||
+                !preferredSourceBadge.isNullOrBlank()
+            val mirroredHint = if (!callerHasEditionHint && !_uiState.value.kidsBorrowingPersonalServer) {
+                val anyCompleted = offlineManager.findCompletedRecordForPlayback(
+                    profileId = isoProfileId,
                     serverId = offlineLookupServerId,
                     targetItemId = itemId,
-                    requestedMediaSourceId = offlinePreferredSourceId,
-                    preferredSourceName = preferredSourceName,
-                    preferredSourceBadge = preferredSourceBadge,
+                    allowFallbackAnyCompleted = true,
+                )
+                val inferredSeriesId = anyCompleted?.takeIf { !it.episodeId.isNullOrBlank() }?.itemId
+                    ?: _uiState.value.detail?.takeIf { it.id == itemId }?.seriesId
+                prefsStore.getRememberedEditionHint(
+                    profileId = isoProfileId,
+                    serverId = offlineLookupServerId,
+                    itemId = itemId,
+                    seriesId = inferredSeriesId,
+                )
+            } else {
+                null
+            }
+            val effectiveOfflineSourceId = offlinePreferredSourceId ?: mirroredHint?.mediaSourceId
+            val effectiveOfflineName = preferredSourceName ?: mirroredHint?.mediaSourceName
+            val effectiveOfflineBadge = preferredSourceBadge ?: mirroredHint?.mediaSourceBadge
+
+            val exactCached = offlineManager.findCompletedRecordForPlayback(
+                profileId = isoProfileId,
+                serverId = offlineLookupServerId,
+                targetItemId = itemId,
+                requestedMediaSourceId = effectiveOfflineSourceId,
+                preferredSourceName = effectiveOfflineName,
+                preferredSourceBadge = effectiveOfflineBadge,
+                allowFallbackAnyCompleted = false,
+            )
+            // Under 5G cellular cap (when the user did NOT manually pin a specific high-bitrate
+            // source in this click), reuse any local completed lightweight cache within cap rather
+            // than burning cellular data re-streaming the same 1080p/720p version!
+            val cellularCapCached = if (exactCached == null &&
+                !isOfflineNow &&
+                activeCellularCapBps != null &&
+                mediaSourceId.isNullOrBlank()
+            ) {
+                offlineManager.findCompletedRecordForCellularCap(
+                    profileId = isoProfileId,
+                    serverId = offlineLookupServerId,
+                    targetItemId = itemId,
+                    cellularCapBps = activeCellularCapBps,
+                )
+            } else {
+                null
+            }
+            val offlineFallbackCached = if (exactCached == null && cellularCapCached == null && isOfflineNow) {
+                offlineManager.findCompletedRecordForPlayback(
+                    profileId = isoProfileId,
+                    serverId = offlineLookupServerId,
+                    targetItemId = itemId,
                     allowFallbackAnyCompleted = true,
                 )
             } else {
                 null
             }
-            if (cached != null) {
-                val sameActiveSrv = activeSrvId == cached.serverId
-                val cloudState = if (startFromBeginning || !sameActiveSrv) {
-                    CloudResumeState.Unknown
-                } else {
-                    lookupCloudResumeState(itemId)
+            val cached = exactCached ?: cellularCapCached ?: offlineFallbackCached
+            val needsRemoteEditionCrossCheck = exactCached != null &&
+                !callerHasEditionHint &&
+                mirroredHint == null &&
+                !isOfflineNow &&
+                activeCellularCapBps == null &&
+                activeSrvId == exactCached.serverId &&
+                !_uiState.value.kidsBorrowingPersonalServer
+            if (cached != null && !needsRemoteEditionCrossCheck) {
+                val toastLabel = when {
+                    exactCached != null -> "已从本地离线缓存直读（免流量）"
+                    cellularCapCached != null -> {
+                        val badge = cellularCapCached.videoBadge?.substringBefore("·")?.trim()
+                            ?.takeIf { it.isNotEmpty() } ?: "轻量"
+                        "5G 限码下已直读本地 $badge 缓存（免流量）"
+                    }
+                    else -> "当前离线，已自动直读本地已缓存版本"
                 }
-                val resolvedResumeMs = resolveOfflinePlaybackStartPositionMs(
+                launchCachedOfflinePlayback(
+                    cached = cached,
+                    itemId = itemId,
+                    activeSrvId = activeSrvId,
                     startFromBeginning = startFromBeginning,
-                    localResumeMs = cached.lastPositionMs,
-                    cloudState = cloudState,
-                )
-                if (resolvedResumeMs != cached.lastPositionMs &&
-                    (cloudState is CloudResumeState.Completed || resolvedResumeMs > cached.lastPositionMs)
-                ) {
-                    offlineManager.updatePlaybackProgress(cached.key, resolvedResumeMs)
-                }
-                playOfflineRecord(
-                    record = cached,
-                    startFromBeginning = startFromBeginning || cloudState is CloudResumeState.Completed,
-                    overrideResumePositionMs = resolvedResumeMs,
-                )
-                showToast(
-                    if (exactCached != null) {
-                        "已从本地离线缓存直读（免流量）"
-                    } else {
-                        "当前离线，已自动直读本地已缓存版本"
-                    },
+                    toastMessage = toastLabel,
                 )
                 return
+            } else if (needsRemoteEditionCrossCheck) {
+                // Local cache exists & local edition mirror had no record (e.g. cold start after
+                // remembering 4K on another device or before mirror existed): verify against Rust
+                // Core's SQLite preferredMediaSourceId inside the coroutine before launching.
+                pendingAsyncEditionVerifyOfflineRec = exactCached
             }
         }
         // Guard multi-server offline playback: never send an itemId from offline server A to active server B.
@@ -3121,6 +3262,44 @@ class MobileAppStateHolder(
 
         scope.launch {
             try {
+            if (pendingAsyncEditionVerifyOfflineRec != null) {
+                val candidate = pendingAsyncEditionVerifyOfflineRec!!
+                val remoteDetail = runCatchingCancellable { repository.getItemDetail(itemId) }.getOrNull()
+                if (playbackGen.get() != gen || _uiState.value.route !is MobileRoute.Player) {
+                    return@launch
+                }
+                val prefSrc = remoteDetail?.preferredMediaSourceId?.let { pid ->
+                    remoteDetail.mediaSources.firstOrNull { it.id == pid }
+                }
+                if (prefSrc != null && !activeSrvId.isNullOrBlank()) {
+                    prefsStore.saveRememberedEditionHint(
+                        profileId = isoProfileId,
+                        serverId = activeSrvId,
+                        itemId = itemId,
+                        seriesId = remoteDetail.seriesId,
+                        mediaSourceId = prefSrc.id,
+                        mediaSourceName = prefSrc.name,
+                        mediaSourceBadge = prefSrc.videoBadge,
+                    )
+                }
+                val conflictsWithRemembered = prefSrc != null &&
+                    MobileOfflineDownloadManager.isSwitchingOfflinePreferredVersion(
+                        existing = candidate,
+                        requestedSourceId = prefSrc.id,
+                        preferredSourceName = prefSrc.name,
+                        preferredSourceBadge = prefSrc.videoBadge,
+                    )
+                if (!conflictsWithRemembered) {
+                    launchCachedOfflinePlayback(
+                        cached = candidate,
+                        itemId = itemId,
+                        activeSrvId = activeSrvId,
+                        startFromBeginning = startFromBeginning,
+                        toastMessage = "已从本地离线缓存直读（免流量）",
+                    )
+                    return@launch
+                }
+            }
             runCatchingCancellable {
                 val maxBitrate = resolveCellularMaxBitrateBps(bypassCellularCap)
                 val effectiveSourceId = mediaSourceId?.takeIf { it.isNotBlank() }
@@ -3247,6 +3426,48 @@ class MobileAppStateHolder(
         showToast("已记住：移动网络始终原画播放")
     }
 
+    private fun launchCachedOfflinePlayback(
+        cached: OfflineDownloadRecord,
+        itemId: String,
+        activeSrvId: String?,
+        startFromBeginning: Boolean,
+        toastMessage: String,
+    ) {
+        val sameActiveSrv = activeSrvId == cached.serverId
+        val cloudState = if (startFromBeginning || !sameActiveSrv) {
+            CloudResumeState.Unknown
+        } else {
+            lookupCloudResumeState(itemId)
+        }
+        val resolvedResumeMs = resolveOfflinePlaybackStartPositionMs(
+            startFromBeginning = startFromBeginning,
+            localResumeMs = cached.lastPositionMs,
+            cloudState = cloudState,
+            cloudCompletedBaseline = cached.cloudCompletedBaseline,
+        )
+        val cloudNewlyCompleted = cloudState is CloudResumeState.Completed && !cached.cloudCompletedBaseline
+        if (cloudNewlyCompleted) {
+            offlineManager.updateCloudCompletedBaseline(cached.key, true)
+            if (cached.lastPositionMs > 0L) {
+                offlineManager.updatePlaybackProgress(cached.key, 0L)
+            }
+        } else if (cloudState is CloudResumeState.InProgress && cached.cloudCompletedBaseline) {
+            offlineManager.updateCloudCompletedBaseline(cached.key, false)
+        }
+        if (resolvedResumeMs > cached.lastPositionMs) {
+            offlineManager.updatePlaybackProgress(cached.key, resolvedResumeMs)
+        }
+        playOfflineRecord(
+            record = cached.copy(
+                lastPositionMs = resolvedResumeMs,
+                cloudCompletedBaseline = if (cloudNewlyCompleted) true else cached.cloudCompletedBaseline,
+            ),
+            startFromBeginning = startFromBeginning || cloudNewlyCompleted,
+            overrideResumePositionMs = resolvedResumeMs,
+        )
+        showToast(toastMessage)
+    }
+
     fun playOfflineRecord(
         record: OfflineDownloadRecord,
         startFromBeginning: Boolean = false,
@@ -3269,10 +3490,18 @@ class MobileAppStateHolder(
                     startFromBeginning = false,
                     localResumeMs = latestRecord.lastPositionMs,
                     cloudState = cloudState,
+                    cloudCompletedBaseline = latestRecord.cloudCompletedBaseline,
                 )
-                if (resolvedMs != latestRecord.lastPositionMs &&
-                    (cloudState is CloudResumeState.Completed || resolvedMs > latestRecord.lastPositionMs)
-                ) {
+                val cloudNewlyCompleted = cloudState is CloudResumeState.Completed && !latestRecord.cloudCompletedBaseline
+                if (cloudNewlyCompleted) {
+                    offlineManager.updateCloudCompletedBaseline(latestRecord.key, true)
+                    if (latestRecord.lastPositionMs > 0L) {
+                        offlineManager.updatePlaybackProgress(latestRecord.key, 0L)
+                    }
+                } else if (cloudState is CloudResumeState.InProgress && latestRecord.cloudCompletedBaseline) {
+                    offlineManager.updateCloudCompletedBaseline(latestRecord.key, false)
+                }
+                if (resolvedMs > latestRecord.lastPositionMs) {
                     offlineManager.updatePlaybackProgress(latestRecord.key, resolvedMs)
                 }
                 resolvedMs
@@ -3584,6 +3813,19 @@ class MobileAppStateHolder(
                     checkpointActiveOfflineProgress(markStopped = true, flushIfOnline = true)
                 }
                 val localSubs = queryLocalSubtitlesForPlan(nextPlan)
+                val switchedSrc = nextPlan.mediaSources.firstOrNull { it.id == nextPlan.mediaSourceId }
+                val activeSrvId = _uiState.value.activeServer?.id
+                if (switchedSrc != null && !activeSrvId.isNullOrBlank() && !_uiState.value.kidsBorrowingPersonalServer) {
+                    prefsStore.saveRememberedEditionHint(
+                        profileId = activeIsolationProfileId(),
+                        serverId = activeSrvId,
+                        itemId = nextPlan.itemId,
+                        seriesId = nextPlan.seriesId,
+                        mediaSourceId = switchedSrc.id,
+                        mediaSourceName = switchedSrc.name,
+                        mediaSourceBadge = switchedSrc.videoBadge,
+                    )
+                }
                 _uiState.update {
                     it.copy(
                         route = MobileRoute.Player(
@@ -3703,6 +3945,8 @@ class MobileAppStateHolder(
                             }
                         }.onFailure {
                             playerEngine.load(updatedPlan, resumeMs, autoPlay = wasPlaying)
+                            showToast("本地字幕已载入，但云端进度会话重建失败，进度暂不同步", isError = true)
+                            return@launch
                         }
                     }
                 }
@@ -3978,6 +4222,8 @@ class MobileAppStateHolder(
                     }
                 }.onFailure {
                     playerEngine.load(stripped, resumeMs, autoPlay = wasPlaying)
+                    showToast("已移除本地字幕，但云端进度会话重建失败，进度暂不同步", isError = true)
+                    return@launch
                 }
             }
         }
@@ -4140,6 +4386,10 @@ class MobileAppStateHolder(
         }
         suppressedOfflineProgressRecordKey = null
         val stResume = _uiState.value
+        if (stResume.meteredPlaybackPauseNotice) {
+            resumePlaybackWithCellularCap()
+            return
+        }
         val isOfflineResume = stResume.playingOfflineRecord != null
         if (pState.transport == TransportState.IDLE) {
             val offlineRec = stResume.playingOfflineRecord
@@ -4175,6 +4425,9 @@ class MobileAppStateHolder(
             }
         }
         playerEngine.play()
+        if (isOfflineResume && progressReportJob?.isActive != true) {
+            startPeriodicProgressReporter()
+        }
         sessionController.reportPaused(false)
         checkpointOfflineInteraction()
     }
@@ -4598,7 +4851,18 @@ class MobileAppStateHolder(
             val kidsProf = all.firstOrNull(::isKidsProfile) ?: repository.createProfile(KIDS_PROFILE_NAME)
             prefsStore.setKidsProfileId(kidsProf.id)
             repository.exitKidsReadonlyBorrow(kidsProf.id)
-            _uiState.update { it.copy(kidsBorrowingPersonalServer = false, activeProfile = kidsProf) }
+            val refreshedPrefs = runCatchingCancellable { repository.getAppPreferences() }
+                .getOrDefault(_uiState.value.corePrefs)
+            _uiState.update {
+                it.copy(
+                    kidsBorrowingPersonalServer = false,
+                    activeProfile = kidsProf,
+                    corePrefs = refreshedPrefs,
+                )
+            }
+            playerEngine.setBufferPreset(refreshedPrefs.defaultBufferPreset)
+            playerEngine.applySubtitleAppearance(refreshedPrefs.subtitleAppearance)
+            playerEngine.setAssLibassEnabled(refreshedPrefs.enableAssLibass)
         }
         val profile = repository.addAndLoginServer(sanitized)
         // Verify that `matchedImportHint` genuinely matches the logged-in server BEFORE attaching
@@ -5321,6 +5585,10 @@ class MobileAppStateHolder(
     }
 
     fun updateCorePreferences(transform: (AppPreferences) -> AppPreferences) {
+        if (_uiState.value.kidsBorrowingPersonalServer) {
+            showToast("儿童只读模式下已锁定播放偏好设置", isError = true)
+            return
+        }
         val next = transform(_uiState.value.corePrefs)
         _uiState.update { it.copy(corePrefs = next) }
         playerEngine.setBufferPreset(next.defaultBufferPreset)
@@ -5731,12 +5999,20 @@ class MobileAppStateHolder(
             startFromBeginning: Boolean,
             localResumeMs: Long,
             cloudState: CloudResumeState,
+            cloudCompletedBaseline: Boolean = false,
         ): Long {
             if (startFromBeginning) return 0L
+            val safeLocal = localResumeMs.coerceAtLeast(0L)
             return when (cloudState) {
-                CloudResumeState.Completed -> 0L
-                is CloudResumeState.InProgress -> maxOf(localResumeMs.coerceAtLeast(0L), cloudState.positionMs.coerceAtLeast(0L))
-                CloudResumeState.Unknown -> localResumeMs.coerceAtLeast(0L)
+                CloudResumeState.Completed -> {
+                    // Only reset a stale local bookmark to 0 when the cloud item TRANSITIONED to
+                    // Completed after the local file was cached (e.g. finished on living-room TV).
+                    // If the title was ALREADY marked watched (`cloudCompletedBaseline == true`),
+                    // preserve the user's offline rewatch bookmark instead of wiping it on reconnect!
+                    if (cloudCompletedBaseline) safeLocal else 0L
+                }
+                is CloudResumeState.InProgress -> maxOf(safeLocal, cloudState.positionMs.coerceAtLeast(0L))
+                CloudResumeState.Unknown -> safeLocal
             }
         }
 

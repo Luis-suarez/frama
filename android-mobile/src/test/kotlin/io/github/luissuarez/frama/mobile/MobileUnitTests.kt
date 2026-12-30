@@ -1559,4 +1559,159 @@ class MobileUnitTests {
         assertEquals(250_000_000L, paused.downloadedBytes)
         assertFalse(paused.promotedToCompleted)
     }
+
+    @Test
+    fun priorityOverrideDistinguishesBluRayRemuxFromBdripAndHandlesUnderscoresAndWordBoundaries() {
+        val remuxSig = MobileOfflineDownloadManager.extractEditionSignature(
+            name = "Show_S01E01_2160p.UHD.BluRay.REMUX.DV.HDR10.H.265-Group.mkv",
+            badge = "4K · HEVC · 64.2 Mbps",
+        )
+        val bdripSig = MobileOfflineDownloadManager.extractEditionSignature(
+            name = "Show_S01E01_2160p.UHD.BluRay.x265.HDR10-Group.mkv",
+            badge = "4K · HEVC · 18.0 Mbps",
+        )
+        assertEquals("4k", remuxSig.resolution)
+        assertEquals("remux", remuxSig.source)
+        assertEquals("dv", remuxSig.dynamicRange)
+        assertEquals("hevc", remuxSig.codec)
+        assertEquals("bluray", bdripSig.source)
+        assertFalse(remuxSig.normalizedName.contains("s01e01"))
+
+        val cachedBdrip = OfflineDownloadRecord(
+            key = "default::srv1::series1::ep2",
+            profileId = "default",
+            serverId = "srv1",
+            itemId = "series1",
+            episodeId = "ep2",
+            mediaSourceId = "src-ep2-bdrip",
+            mediaSourceName = "Show_S01E02_2160p.UHD.BluRay.x265.HDR10-Group.mkv",
+            title = "S01E02",
+            subtitle = null,
+            posterUrl = null,
+            localFilePath = "/tmp/ep2.media",
+            videoBadge = "4K · HEVC · 17.8 Mbps",
+            status = OfflineDownloadStatus.COMPLETED,
+        )
+        // BluRay.REMUX vs BluRay.x265 MUST be detected as switching editions (never hijacked!).
+        assertTrue(
+            MobileOfflineDownloadManager.isSwitchingOfflinePreferredVersion(
+                existing = cachedBdrip,
+                requestedSourceId = null,
+                preferredSourceName = "Show_S01E01_2160p.UHD.BluRay.REMUX.DV.HDR10.H.265-Group.mkv",
+                preferredSourceBadge = "4K · HEVC · 64.2 Mbps",
+            ),
+        )
+
+        // Underscore naming + HD.1080p + reversed HDR10.DV vs DV.HDR10 + English subtitle words
+        // ("Elite", "Climax", "Automobile") must NOT false-trigger distinct keywords or conflict!
+        val cachedEp2Elite = cachedBdrip.copy(
+            mediaSourceName = "Show_S01E02_Elite_Climax_HD.1080p.WEB-DL.HDR10.DV.H.264.mkv",
+            videoBadge = "1080p · H264 · 7.9 Mbps",
+        )
+        val eliteSig = MobileOfflineDownloadManager.extractEditionSignature(
+            cachedEp2Elite.mediaSourceName,
+            cachedEp2Elite.videoBadge,
+        )
+        assertEquals("1080p", eliteSig.resolution)
+        assertEquals("dv", eliteSig.dynamicRange)
+        assertTrue(eliteSig.distinctKeywords.isEmpty())
+        assertFalse(
+            MobileOfflineDownloadManager.isSwitchingOfflinePreferredVersion(
+                existing = cachedEp2Elite,
+                requestedSourceId = null,
+                preferredSourceName = "Show_S01E01_Automobile_1080p.WEB-DL.DV.HDR10.H.264.mkv",
+                preferredSourceBadge = "1080p · H264 · 8.3 Mbps",
+            ),
+        )
+    }
+
+    @Test
+    fun offlineCellularCapCompatibilityReusesLightweightCacheUnder5GAndRejects4kRemux() {
+        val cached1080p = OfflineDownloadRecord(
+            key = "default::srv1::m1::-",
+            profileId = "default",
+            serverId = "srv1",
+            itemId = "m1",
+            episodeId = null,
+            mediaSourceId = "src-1080p",
+            mediaSourceName = "Movie.1080p.WEB-DL.H264.mkv",
+            title = "Movie",
+            subtitle = null,
+            posterUrl = null,
+            localFilePath = "/tmp/m1.media",
+            totalBytes = 2_250_000_000L, // ~5 Mbps for 60 min
+            durationMs = 3_600_000L,
+            videoBadge = "1080p · H264 · 5.0 Mbps",
+            status = OfflineDownloadStatus.COMPLETED,
+        )
+        val cached4kRemux = cached1080p.copy(
+            mediaSourceId = "src-4k",
+            mediaSourceName = "Movie.2160p.UHD.BluRay.REMUX.DV.HEVC.mkv",
+            totalBytes = 27_000_000_000L, // ~60 Mbps for 60 min
+            videoBadge = "4K · HEVC · 60.0 Mbps",
+        )
+        assertTrue(
+            MobileOfflineDownloadManager.isOfflineRecordCompatibleWithCellularCap(
+                cached1080p,
+                cellularCapBps = 8_000_000L,
+            ),
+        )
+        assertFalse(
+            MobileOfflineDownloadManager.isOfflineRecordCompatibleWithCellularCap(
+                cached4kRemux,
+                cellularCapBps = 8_000_000L,
+            ),
+        )
+    }
+
+    @Test
+    fun offlineRewatchOfAlreadyWatchedMoviePreservesLocalBookmarkOnReconnect() {
+        // Movie was ALREADY watched on cloud when cached (`cloudCompletedBaseline = true`):
+        // offline rewatch progress (42 min) MUST survive reconnect even though cloud stays Completed!
+        assertEquals(
+            2_520_000L,
+            MobileAppStateHolder.resolveOfflinePlaybackStartPositionMs(
+                startFromBeginning = false,
+                localResumeMs = 2_520_000L,
+                cloudState = MobileAppStateHolder.CloudResumeState.Completed,
+                cloudCompletedBaseline = true,
+            ),
+        )
+        // Movie was unwatched when cached (`cloudCompletedBaseline = false`), then finished on TV:
+        // stale local bookmark resets to 00:00.
+        assertEquals(
+            0L,
+            MobileAppStateHolder.resolveOfflinePlaybackStartPositionMs(
+                startFromBeginning = false,
+                localResumeMs = 1_800_000L,
+                cloudState = MobileAppStateHolder.CloudResumeState.Completed,
+                cloudCompletedBaseline = false,
+            ),
+        )
+    }
+
+    @Test
+    fun normalizeSystemBrightnessFractionPreventsOledDarkRoomSpike() {
+        // Android 11+ float brightness takes precedence (0.06 stays 0.06).
+        assertEquals(
+            0.06f,
+            io.github.luissuarez.frama.mobile.ui.normalizeSystemBrightnessFraction(
+                systemFloatBrightness = 0.06f,
+                systemIntBrightness = 200,
+                deviceMaxIntBrightness = 4095,
+            ),
+            0.0001f,
+        )
+        // Legacy integer reading on a 4095-max OLED panel at raw=200 (~4.9%) clamps cleanly to 0.05f,
+        // instead of mis-scaling by 255 and blinding the user at 78.4%!
+        assertEquals(
+            0.05f,
+            io.github.luissuarez.frama.mobile.ui.normalizeSystemBrightnessFraction(
+                systemFloatBrightness = null,
+                systemIntBrightness = 200,
+                deviceMaxIntBrightness = 4095,
+            ),
+            0.0001f,
+        )
+    }
 }

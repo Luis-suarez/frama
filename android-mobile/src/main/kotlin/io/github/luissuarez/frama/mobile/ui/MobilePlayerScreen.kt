@@ -4171,18 +4171,48 @@ internal fun computeGestureBrightnessFraction(
     return (startFraction + (deltaUpPx / safeHeight)).coerceIn(0.05f, 1.0f)
 }
 
-private fun readCurrentBrightnessFraction(context: Context, window: android.view.Window?): Float {
-    val windowLevel = window?.attributes?.screenBrightness ?: -1f
-    if (windowLevel >= 0f) return windowLevel.coerceIn(0.05f, 1.0f)
-    val raw = runCatching {
-        Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
-    }.getOrDefault(128)
+internal fun normalizeSystemBrightnessFraction(
+    systemFloatBrightness: Float?,
+    systemIntBrightness: Int?,
+    deviceMaxIntBrightness: Int?,
+): Float {
+    if (systemFloatBrightness != null && systemFloatBrightness in 0f..1f) {
+        return systemFloatBrightness.coerceIn(0.05f, 1.0f)
+    }
+    val raw = (systemIntBrightness ?: 128).coerceAtLeast(0)
+    val configuredMax = deviceMaxIntBrightness?.takeIf { it >= 255 }
     val maxScale = when {
+        configuredMax != null && raw <= configuredMax -> configuredMax.toFloat()
+        raw > 4095 -> 16383f
         raw > 1023 -> 4095f
         raw > 255 -> 1023f
         else -> 255f
     }
     return (raw.toFloat() / maxScale).coerceIn(0.05f, 1.0f)
+}
+
+private fun readCurrentBrightnessFraction(context: Context, window: android.view.Window?): Float {
+    val windowLevel = window?.attributes?.screenBrightness ?: -1f
+    if (windowLevel >= 0f) return windowLevel.coerceIn(0.05f, 1.0f)
+    // Prefer Android 11+ normalized float brightness (0.0..1.0) so high-nit OLED panels (max 2047/4095/16383)
+    // never jump blindingly bright on the first downward swipe in dark-room viewing.
+    val floatLevel = runCatching {
+        Settings.System.getFloat(context.contentResolver, "screen_brightness_float", -1f)
+            .takeIf { it in 0f..1f }
+    }.getOrNull()
+    val intLevel = runCatching {
+        Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+    }.getOrNull()
+    val systemMax = runCatching {
+        val sysRes = android.content.res.Resources.getSystem()
+        val id = sysRes.getIdentifier("config_screenBrightnessSettingMaximum", "integer", "android")
+        if (id != 0) sysRes.getInteger(id).takeIf { it >= 255 } else null
+    }.getOrNull()
+    return normalizeSystemBrightnessFraction(
+        systemFloatBrightness = floatLevel,
+        systemIntBrightness = intLevel,
+        deviceMaxIntBrightness = systemMax,
+    )
 }
 
 /**

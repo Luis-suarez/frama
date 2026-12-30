@@ -3,6 +3,7 @@ mod backends;
 mod browse;
 mod capabilities;
 mod diagnostics;
+mod edition_match;
 mod mappers;
 mod playback;
 mod playback_extras;

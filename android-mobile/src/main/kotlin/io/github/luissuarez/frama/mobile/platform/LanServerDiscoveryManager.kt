@@ -266,6 +266,26 @@ class LanServerDiscoveryManager(
         }
     }
 
+    private fun collectUdpBroadcastTargets(): List<InetAddress> {
+        val targets = linkedSetOf<InetAddress>()
+        runCatching { targets += InetAddress.getByName("255.255.255.255") }
+        runCatching {
+            val ifaces = java.net.NetworkInterface.getNetworkInterfaces()
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                val nif = ifaces.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                nif.interfaceAddresses?.forEach { ifaceAddr ->
+                    val bcast = ifaceAddr.broadcast ?: return@forEach
+                    val host = bcast.hostAddress.orEmpty()
+                    if (host.isNotBlank() && !bcast.isLoopbackAddress) {
+                        targets += bcast
+                    }
+                }
+            }
+        }
+        return targets.toList()
+    }
+
     private fun runUdpBroadcastDiscovery(gen: Long) {
         val probes = listOf(
             "who is EmbyServer?" to ServerKind.EMBY,
@@ -274,20 +294,29 @@ class LanServerDiscoveryManager(
         runCatching {
             DatagramSocket().use { socket ->
                 socket.broadcast = true
-                socket.soTimeout = 700
-                val broadcastAddr = InetAddress.getByName("255.255.255.255")
-                probes.forEach { (payload, _) ->
-                    val bytes = payload.toByteArray(Charsets.UTF_8)
-                    val packet = DatagramPacket(bytes, bytes.size, broadcastAddr, UDP_DISCOVERY_PORT)
-                    runCatching { socket.send(packet) }
+                socket.soTimeout = 450
+                val broadcastTargets = collectUdpBroadcastTargets()
+                broadcastTargets.forEach { targetAddr ->
+                    probes.forEach { (payload, _) ->
+                        val bytes = payload.toByteArray(Charsets.UTF_8)
+                        val packet = DatagramPacket(bytes, bytes.size, targetAddr, UDP_DISCOVERY_PORT)
+                        runCatching { socket.send(packet) }
+                    }
                 }
 
                 val buf = ByteArray(2048)
-                val deadline = System.currentTimeMillis() + 2_200L
+                val deadline = System.currentTimeMillis() + 2_400L
                 while (System.currentTimeMillis() < deadline && scanJob?.isActive == true) {
                     val recv = DatagramPacket(buf, buf.size)
-                    val received = runCatching { socket.receive(recv); true }.getOrDefault(false)
-                    if (!received) break
+                    try {
+                        socket.receive(recv)
+                    } catch (_: java.net.SocketTimeoutException) {
+                        // Keep listening until the full 2.4s window elapses so waking Wi-Fi NAS
+                        // servers replying after 700ms are never missed.
+                        continue
+                    } catch (_: Throwable) {
+                        break
+                    }
                     val senderIp = recv.address?.hostAddress?.takeIf(::isAllowedPrivateLanIp) ?: continue
                     val body = String(recv.data, 0, recv.length, Charsets.UTF_8).trim()
                     parseUdpDiscoveryPayload(body, senderIp)?.let { found ->

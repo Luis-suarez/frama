@@ -177,6 +177,31 @@ class MobileOfflineDownloadManager(
     }
 
     /**
+     * Find a completed local cache for [targetItemId] whose bitrate/resolution fits within the
+     * active cellular cap so 5G users with a cached 1080p/720p lightweight file NEVER waste
+     * cellular data re-streaming the same lightweight edition just because Wi-Fi remembered 4K.
+     */
+    fun findCompletedRecordForCellularCap(
+        profileId: String,
+        serverId: String,
+        targetItemId: String,
+        cellularCapBps: Long,
+    ): OfflineDownloadRecord? {
+        if (cellularCapBps <= 0L) return null
+        return _records.value.values.firstOrNull { rec ->
+            if (rec.profileId != profileId || rec.serverId != serverId) return@firstOrNull false
+            if (rec.status != OfflineDownloadStatus.COMPLETED) return@firstOrNull false
+            val matchesTarget = (rec.episodeId != null && rec.episodeId == targetItemId) ||
+                (rec.episodeId == null && rec.itemId == targetItemId)
+            if (!matchesTarget) return@firstOrNull false
+            val file = File(rec.localFilePath)
+            isWithinBaseDirForRead(file) &&
+                file.length() > 0L &&
+                isOfflineRecordCompatibleWithCellularCap(rec, cellularCapBps)
+        }
+    }
+
+    /**
      * Resume Wi-Fi-paused downloads strictly scoped to the active profile (and optionally active
      * server) so restoring Wi-Fi while inside Kids Mode NEVER attempts to resolve Personal Space
      * downloads (which Rust Core would reject and flip to FAILED).
@@ -394,6 +419,7 @@ class MobileOfflineDownloadManager(
         initialResumePositionMs: Long = 0L,
         preferredSourceName: String? = null,
         preferredSourceBadge: String? = null,
+        initialCloudCompleted: Boolean = false,
     ): OfflineEnqueueResult {
         val wifiOnly = prefsStore.settings.value.wifiOnlyDownload
         if (wifiOnly && MobileNetworkHelper.isOnMeteredCellular(appContext)) {
@@ -498,6 +524,7 @@ class MobileOfflineDownloadManager(
             localSubtitleEntries = if (switchingSource) emptyList() else existing.localSubtitleEntries,
             pausedByWifiPolicy = false,
             errorMessage = null,
+            cloudCompletedBaseline = initialCloudCompleted || existing.cloudCompletedBaseline,
         ) ?: OfflineDownloadRecord(
             key = key,
             profileId = profileId,
@@ -518,6 +545,7 @@ class MobileOfflineDownloadManager(
             videoBadge = cleanPreferredSourceBadge,
             status = OfflineDownloadStatus.QUEUED,
             createdAtMs = System.currentTimeMillis(),
+            cloudCompletedBaseline = initialCloudCompleted,
         )
         upsertRecord(initialRecord)
         notifyActiveDownloads()
@@ -1005,7 +1033,14 @@ class MobileOfflineDownloadManager(
         val current = _records.value[key] ?: return
         val clamped = positionMs.coerceAtLeast(0L)
         if (kotlin.math.abs(current.lastPositionMs - clamped) < 500L) return
-        upsertRecord(current.copy(lastPositionMs = clamped), persist = true)
+        val playedAt = if (clamped > 0L) System.currentTimeMillis() else current.lastPlayedAtMs
+        upsertRecord(current.copy(lastPositionMs = clamped, lastPlayedAtMs = playedAt), persist = true)
+    }
+
+    fun updateCloudCompletedBaseline(key: String, baseline: Boolean) {
+        updateIfPresent(key) { cur ->
+            if (cur.cloudCompletedBaseline == baseline) cur else cur.copy(cloudCompletedBaseline = baseline)
+        }
     }
 
     fun buildOfflinePlaybackPlan(
@@ -1065,11 +1100,25 @@ class MobileOfflineDownloadManager(
         itemId: String,
         episodeId: String?,
         targetPositionMs: Long = 0L,
+        cloudCompletedBaseline: Boolean? = null,
     ) {
         val key = offlineIsolationKey(profileId, serverId, itemId, episodeId)
         val safePos = targetPositionMs.coerceAtLeast(0L)
         updateIfPresent(key) { cur ->
-            if (cur.lastPositionMs == safePos) cur else cur.copy(lastPositionMs = safePos)
+            val nextBaseline = cloudCompletedBaseline ?: cur.cloudCompletedBaseline
+            val nextPlayedAt = if (safePos == 0L) 0L else cur.lastPlayedAtMs
+            if (cur.lastPositionMs == safePos &&
+                cur.cloudCompletedBaseline == nextBaseline &&
+                cur.lastPlayedAtMs == nextPlayedAt
+            ) {
+                cur
+            } else {
+                cur.copy(
+                    lastPositionMs = safePos,
+                    lastPlayedAtMs = nextPlayedAt,
+                    cloudCompletedBaseline = nextBaseline,
+                )
+            }
         }
     }
 
@@ -1365,6 +1414,8 @@ class MobileOfflineDownloadManager(
                         } else {
                             null
                         },
+                        lastPlayedAtMs = obj.optLong("lastPlayedAtMs", 0L).coerceAtLeast(0L),
+                        cloudCompletedBaseline = obj.optBoolean("cloudCompletedBaseline", false),
                     ),
                 )
             }
@@ -1511,20 +1562,54 @@ class MobileOfflineDownloadManager(
         }
 
         private val EPISODE_CODE_REGEX = Regex(
-            "(?i)(?:\\bS\\d{1,3}\\s*E\\d{1,4}(?:[-–~]E?\\d{1,4})?\\b|\\bEP?\\d{1,4}\\b|\\b\\d{1,2}x\\d{1,4}\\b|第\\s*\\d{1,4}\\s*[集话話期])",
+            "(?i)(?:(?<![A-Za-z0-9])S\\d{1,3}\\s*E\\d{1,4}(?:[-–~]E?\\d{1,4})?(?![A-Za-z0-9])|(?<![A-Za-z0-9])EP?\\d{1,4}(?![A-Za-z0-9])|(?<![A-Za-z0-9])\\d{1,2}x\\d{1,4}(?![A-Za-z0-9])|第\\s*\\d{1,4}\\s*[集话話期])",
         )
         private val BITRATE_NOISE_REGEX = Regex(
-            "(?i)\\b\\d+(?:\\.\\d+)?\\s*(?:kbps|mbps|kb/s|mb/s|bps)\\b",
+            "(?i)(?<![A-Za-z0-9])\\d+(?:\\.\\d+)?\\s*(?:kbps|mbps|kb/s|mb/s|bps)(?![A-Za-z0-9])",
         )
         private val CONTAINER_EXT_REGEX = Regex(
-            "(?i)\\.(?:mkv|mp4|m2ts|ts|avi|mov|wmv|flv|webm|iso)\\b",
+            "(?i)\\.(?:mkv|mp4|m2ts|ts|avi|mov|wmv|flv|webm|iso)(?![A-Za-z0-9])",
         )
-        private val EDITION_DISTINCT_KEYWORDS = listOf(
+        private val ASCII_DISTINCT_KEYWORDS = setOf(
+            "director", "extended", "theatrical", "uncut", "unrated", "remastered", "imax", "lite", "mobile",
+        )
+        private val CJK_DISTINCT_KEYWORDS = listOf(
             "国语", "粤语", "日语", "英语", "韩语", "双语", "配音", "原声",
             "轻量", "省流", "移动", "标清", "流畅", "原盘", "原画", "无损",
             "导剪", "剪辑", "加长", "重制", "未删减", "高码", "低码",
-            "director", "extended", "theatrical", "uncut", "unrated", "remastered", "imax", "lite", "mobile",
         )
+
+        private fun resolutionRank(v: String?): Int = when (v) {
+            "4k" -> 4
+            "1080p" -> 3
+            "720p" -> 2
+            "480p" -> 1
+            else -> 0
+        }
+
+        private fun sourceRank(v: String?): Int = when (v) {
+            "remux" -> 4
+            "bluray" -> 3
+            "web" -> 2
+            "hdtv" -> 1
+            else -> 0
+        }
+
+        private fun dynamicRangeRank(v: String?): Int = when (v) {
+            "dv" -> 4
+            "hdr10+" -> 3
+            "hdr" -> 2
+            "sdr" -> 1
+            else -> 0
+        }
+
+        private fun codecRank(v: String?): Int = when (v) {
+            "av1" -> 4
+            "hevc" -> 3
+            "vp9" -> 2
+            "avc" -> 1
+            else -> 0
+        }
 
         internal data class EditionSignature(
             val resolution: String?,
@@ -1545,7 +1630,7 @@ class MobileOfflineDownloadManager(
             cleaned = cleaned.replace(CONTAINER_EXT_REGEX, " ")
             cleaned = cleaned.replace(EPISODE_CODE_REGEX, " ")
             cleaned = cleaned.replace(BITRATE_NOISE_REGEX, " ")
-            // Collapse compound release tags before tokenization (aligns with Rust mappers.rs).
+            // Collapse compound release tags before tokenization (1:1 aligned with Rust edition_match.rs).
             cleaned = cleaned
                 .replace(Regex("(?i)web[-_\\s.]?dl"), "webdl")
                 .replace(Regex("(?i)web[-_\\s.]?rip"), "webrip")
@@ -1554,7 +1639,7 @@ class MobileOfflineDownloadManager(
                 .replace(Regex("(?i)h\\.?264"), "h264")
                 .replace(Regex("(?i)dts[-_\\s.]?hd"), "dtshd")
                 .replace(Regex("(?i)dolby[-_\\s.]?vision"), "dolbyvision")
-                .replace(Regex("(?i)hdr10\\+"), "hdr10+")
+                .replace(Regex("(?i)hdr10plus"), "hdr10+")
             return cleaned
         }
 
@@ -1577,92 +1662,116 @@ class MobileOfflineDownloadManager(
             val tokens = linkedSetOf<String>()
             val distinct = linkedSetOf<String>()
 
+            fun promoteResolution(candidate: String) {
+                if (resolutionRank(candidate) > resolutionRank(resolution)) resolution = candidate
+            }
+            fun promoteSource(candidate: String) {
+                if (sourceRank(candidate) > sourceRank(source)) source = candidate
+            }
+            fun promoteDynamicRange(candidate: String) {
+                if (dynamicRangeRank(candidate) > dynamicRangeRank(dynamicRange)) dynamicRange = candidate
+            }
+            fun promoteCodec(candidate: String) {
+                if (codecRank(candidate) > codecRank(codec)) codec = candidate
+            }
+
             combined.split(Regex("[^a-z0-9+]+")).forEach { rawTok ->
                 val tok = rawTok.trim()
                 if (tok.isEmpty()) return@forEach
                 when (tok) {
                     "2160p", "4k", "uhd" -> {
-                        if (resolution == null) resolution = "4k"
+                        promoteResolution("4k")
                         tokens += "4k"
                     }
                     "1080p", "fhd" -> {
-                        if (resolution == null) resolution = "1080p"
+                        promoteResolution("1080p")
                         tokens += "1080p"
                     }
-                    "720p", "hd" -> {
+                    "720p" -> {
+                        promoteResolution("720p")
+                        tokens += "720p"
+                    }
+                    "hd" -> {
+                        // Bare `hd` is a low-priority fallback so `HD.1080p` always resolves to `1080p`.
                         if (resolution == null) resolution = "720p"
                         tokens += "720p"
                     }
                     "576p", "480p", "sd" -> {
-                        if (resolution == null) resolution = "480p"
+                        promoteResolution("480p")
                         tokens += "480p"
                     }
                     "remux", "bdremux" -> {
-                        if (source == null) source = "remux"
+                        promoteSource("remux")
                         tokens += "remux"
                     }
                     "bluray", "bdrip" -> {
-                        if (source == null) source = "bluray"
+                        promoteSource("bluray")
                         tokens += "bluray"
                     }
                     "webdl", "webrip", "web" -> {
-                        if (source == null) source = "web"
+                        promoteSource("web")
                         tokens += "web"
                     }
                     "hdtv" -> {
-                        if (source == null) source = "hdtv"
+                        promoteSource("hdtv")
                         tokens += "hdtv"
                     }
                     "dv", "dovi", "dolbyvision" -> {
-                        if (dynamicRange == null) dynamicRange = "dv"
+                        promoteDynamicRange("dv")
                         tokens += "dv"
                     }
-                    "hdr10+", "hdr10plus" -> {
-                        if (dynamicRange == null) dynamicRange = "hdr10+"
+                    "hdr10+" -> {
+                        promoteDynamicRange("hdr10+")
                         tokens += "hdr10+"
                     }
                     "hdr10", "hdr" -> {
-                        if (dynamicRange == null) dynamicRange = "hdr"
+                        promoteDynamicRange("hdr")
                         tokens += "hdr"
                     }
                     "sdr" -> {
-                        if (dynamicRange == null) dynamicRange = "sdr"
+                        promoteDynamicRange("sdr")
                         tokens += "sdr"
                     }
                     "hevc", "x265", "h265" -> {
-                        if (codec == null) codec = "hevc"
+                        promoteCodec("hevc")
                         tokens += "hevc"
                     }
                     "avc", "x264", "h264" -> {
-                        if (codec == null) codec = "avc"
+                        promoteCodec("avc")
                         tokens += "avc"
                     }
                     "av1" -> {
-                        if (codec == null) codec = "av1"
+                        promoteCodec("av1")
                         tokens += "av1"
                     }
                     "vp9" -> {
-                        if (codec == null) codec = "vp9"
+                        promoteCodec("vp9")
                         tokens += "vp9"
                     }
                     "atmos", "truehd" -> tokens += "atmos"
                     "dts", "dtshd", "dtsma" -> tokens += "dts"
                     "ddp", "eac3" -> tokens += "ddp"
-                    else -> if (tok.length >= 3 && !tok.all { it.isDigit() }) {
-                        tokens += tok
+                    else -> {
+                        // Word-level ASCII distinct keywords (never false-match "Elite"/"Climax"/"Automobile").
+                        if (tok in ASCII_DISTINCT_KEYWORDS) {
+                            distinct += tok
+                            tokens += tok
+                        } else if (tok.length >= 3 && !tok.all { it.isDigit() }) {
+                            tokens += tok
+                        }
                     }
                 }
             }
 
             if (combined.contains("杜比视界")) {
-                if (dynamicRange == null) dynamicRange = "dv"
+                promoteDynamicRange("dv")
                 tokens += "dv"
             }
-            if (combined.contains("原盘") && source == null) {
-                source = "remux"
+            if (combined.contains("原盘")) {
+                promoteSource("remux")
                 tokens += "remux"
             }
-            EDITION_DISTINCT_KEYWORDS.forEach { kw ->
+            CJK_DISTINCT_KEYWORDS.forEach { kw ->
                 if (combined.contains(kw)) {
                     distinct += kw
                     tokens += kw
@@ -1715,9 +1824,16 @@ class MobileOfflineDownloadManager(
                 }
             }
             scoreDimension(cSig.resolution, pSig.resolution, matchPts = 35, conflictPenalty = 60)
-            scoreDimension(cSig.source, pSig.source, matchPts = 25, conflictPenalty = 40)
+            scoreDimension(cSig.source, pSig.source, matchPts = 25, conflictPenalty = 45)
             scoreDimension(cSig.dynamicRange, pSig.dynamicRange, matchPts = 20, conflictPenalty = 30)
             scoreDimension(cSig.codec, pSig.codec, matchPts = 20, conflictPenalty = 30)
+
+            // Penalize one-sided REMUX mismatch (e.g. BluRay.REMUX vs generic 4K encode).
+            if ((cSig.source == "remux") != (pSig.source == "remux") &&
+                (cSig.source == null || pSig.source == null)
+            ) {
+                score -= 35
+            }
 
             if (pSig.distinctKeywords.isNotEmpty() || cSig.distinctKeywords.isNotEmpty()) {
                 val overlapKw = pSig.distinctKeywords.intersect(cSig.distinctKeywords).size
@@ -1767,8 +1883,12 @@ class MobileOfflineDownloadManager(
             if (prefSig.codec != null && existSig.codec != null && prefSig.codec != existSig.codec) {
                 return true
             }
-            // Explicit conflict on edition keywords (e.g. "国语" vs "日语", "移动轻量" vs "原画", "Director" vs "Theatrical").
+            // Explicit conflict on edition keywords (e.g. "国语" vs "日语", "移动轻量" vs "原画", "director" vs "theatrical").
             if (prefSig.distinctKeywords != existSig.distinctKeywords) {
+                return true
+            }
+            // One side is explicitly a REMUX while the other omits source tag -> treat as different edition.
+            if ((prefSig.source == "remux") != (existSig.source == "remux")) {
                 return true
             }
             // Same normalized name after stripping episode number & floating bitrate -> same edition.
@@ -1779,21 +1899,48 @@ class MobileOfflineDownloadManager(
                 return false
             }
             // Cross-episode PT/NAS files often include per-episode titles ("S01E01.Pilot" vs
-            // "S01E02.Winter") and slightly different bitrates ("8.2 Mbps" vs "7.9 Mbps"): if both
-            // carry structured specs that agree with zero dimension conflicts, treat as the same edition.
-            val sharedStructuredSpec =
-                (prefSig.resolution != null && prefSig.resolution == existSig.resolution) ||
-                    (prefSig.source != null && prefSig.source == existSig.source) ||
-                    (prefSig.dynamicRange != null && prefSig.dynamicRange == existSig.dynamicRange) ||
-                    (prefSig.codec != null && prefSig.codec == existSig.codec)
-            if (sharedStructuredSpec) {
+            // "S01E02.Winter") and slightly different bitrates ("8.2 Mbps" vs "7.9 Mbps"): treat as
+            // the same edition ONLY when all present structured specs agree AND they share resolution
+            // (or identical non-null source + codec when resolution is omitted on both sides).
+            val sameResolution = prefSig.resolution != null && prefSig.resolution == existSig.resolution
+            val sameSourceAndCodecWithoutRes = prefSig.resolution == null && existSig.resolution == null &&
+                ((prefSig.source != null && prefSig.source == existSig.source) ||
+                    (prefSig.codec != null && prefSig.codec == existSig.codec))
+            if (sameResolution || sameSourceAndCodecWithoutRes) {
                 return false
             }
-            // Neither side had matching technical specs: fall back to normalized name equality.
+            // Neither side had matching structured specs: fall back to normalized name equality.
             if (prefSig.normalizedName.isNotEmpty() && existSig.normalizedName.isNotEmpty()) {
                 return prefSig.normalizedName != existSig.normalizedName
             }
             return false
+        }
+
+        /**
+         * Determine whether a completed local offline file fits within the user's active cellular
+         * bitrate cap (e.g. 1080p 8 Mbps / 720p 4 Mbps) so 5G playback reuses local lightweight
+         * caches instead of burning cellular data re-streaming the same edition.
+         */
+        internal fun isOfflineRecordCompatibleWithCellularCap(
+            record: OfflineDownloadRecord,
+            cellularCapBps: Long,
+        ): Boolean {
+            if (cellularCapBps <= 0L) return false
+            val bytes = record.totalBytes?.takeIf { it > 0L } ?: record.downloadedBytes.takeIf { it > 0L }
+            val durMs = record.durationMs?.takeIf { it >= 5_000L }
+            if (bytes != null && durMs != null) {
+                val avgBps = (bytes.toDouble() * 8_000.0) / durMs.toDouble()
+                // Allow 25% container/VBR headroom over nominal cellular cap.
+                if (avgBps <= cellularCapBps.toDouble() * 1.25) return true
+            }
+            val sig = extractEditionSignature(record.mediaSourceName, record.videoBadge)
+            if (sig.source == "remux" || sig.resolution == "4k") return false
+            if (cellularCapBps <= 4_500_000L) {
+                return sig.resolution == "720p" || sig.resolution == "480p" ||
+                    "轻量" in sig.distinctKeywords || "省流" in sig.distinctKeywords || "lite" in sig.distinctKeywords
+            }
+            return sig.resolution == "1080p" || sig.resolution == "720p" || sig.resolution == "480p" ||
+                "轻量" in sig.distinctKeywords || "省流" in sig.distinctKeywords || "lite" in sig.distinctKeywords
         }
 
         internal fun resolveExistingOfflineDownloadDisposition(
@@ -1928,6 +2075,8 @@ class MobileOfflineDownloadManager(
                         rec.errorMessage?.let { put("errorMessage", it) }
                         put("createdAtMs", rec.createdAtMs)
                         rec.completedAtMs?.let { put("completedAtMs", it) }
+                        if (rec.lastPlayedAtMs > 0L) put("lastPlayedAtMs", rec.lastPlayedAtMs)
+                        if (rec.cloudCompletedBaseline) put("cloudCompletedBaseline", true)
                     },
                 )
             }

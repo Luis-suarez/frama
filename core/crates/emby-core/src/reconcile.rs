@@ -133,9 +133,12 @@ impl EmbyCore {
             local.completed || pct.is_some_and(|p| p >= COMPLETED_PROGRESS_THRESHOLD_PERCENT);
 
         // Self-heal once Emby catches up (within ±2s, and never treat server=0 as caught up for local>0),
-        // or marks item played, provided no offline report is pending.
+        // or explicitly reports the item/episode as played (e.g. whole-series "Mark Watched" or
+        // watched on living-room TV), provided no offline report is pending.
         let server_caught_up = if is_completed {
             server_played || server_resume_ms == 0
+        } else if server_played {
+            true
         } else if local_ms > 0 && server_resume_ms == 0 {
             false
         } else {
@@ -260,12 +263,13 @@ impl EmbyCore {
         let mut stale = Vec::new();
         for ep in episodes.iter_mut() {
             if let Some(local) = local_map.get(&ep.id) {
+                let server_played = ep.played_percentage.is_some_and(|p| p >= 99.9);
                 if let Some((pos_ms, pct, _)) = Self::evaluate_local_override(
                     local,
                     pending_ids.contains(&ep.id),
                     ep.resume_position_ms,
                     ep.duration_ms,
-                    false,
+                    server_played,
                     now,
                     &mut stale,
                 ) {
@@ -296,12 +300,13 @@ impl EmbyCore {
 
         for card in resume_items.iter_mut() {
             if let Some(local) = local_map.get(&card.id) {
+                let server_played = card.played_percentage.is_some_and(|p| p >= 99.9);
                 if let Some((pos_ms, pct, completed)) = Self::evaluate_local_override(
                     local,
                     pending_ids.contains(&card.id),
                     card.resume_position_ms,
                     card.duration_ms,
-                    false,
+                    server_played,
                     now,
                     &mut stale,
                 ) {
@@ -322,12 +327,13 @@ impl EmbyCore {
 
         for card in favorite_items.iter_mut() {
             if let Some(local) = local_map.get(&card.id) {
+                let server_played = card.played_percentage.is_some_and(|p| p >= 99.9);
                 if let Some((pos_ms, pct, completed)) = Self::evaluate_local_override(
                     local,
                     pending_ids.contains(&card.id),
                     card.resume_position_ms,
                     card.duration_ms,
-                    false,
+                    server_played,
                     now,
                     &mut stale,
                 ) {
@@ -343,12 +349,13 @@ impl EmbyCore {
         for section in latest_sections.iter_mut() {
             for card in section.items.iter_mut() {
                 if let Some(local) = local_map.get(&card.id) {
+                    let server_played = card.played_percentage.is_some_and(|p| p >= 99.9);
                     if let Some((pos_ms, pct, completed)) = Self::evaluate_local_override(
                         local,
                         pending_ids.contains(&card.id),
                         card.resume_position_ms,
                         card.duration_ms,
-                        false,
+                        server_played,
                         now,
                         &mut stale,
                     ) {
@@ -405,12 +412,13 @@ impl EmbyCore {
         let mut updated_order: Vec<(i64, usize)> = Vec::new();
         for (idx, card) in cards.iter_mut().enumerate() {
             if let Some(local) = local_map.get(&card.id) {
+                let server_played = card.played_percentage.is_some_and(|p| p >= 99.9);
                 if let Some((pos_ms, pct, _)) = Self::evaluate_local_override(
                     local,
                     pending_ids.contains(&card.id),
                     card.resume_position_ms,
                     card.duration_ms,
-                    false,
+                    server_played,
                     now,
                     &mut stale,
                 ) {
@@ -443,5 +451,63 @@ impl EmbyCore {
                 cards[slot] = card;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_played_episode_is_not_rolled_back_by_uncompleted_local_progress() {
+        let now = 1_700_000_100i64;
+        let local = LocalPlaybackProgressRecord {
+            server_id: "srv1".to_string(),
+            item_id: "ep2".to_string(),
+            position_ticks: 900_000 * 10_000, // 15 min
+            duration_ticks: Some(2_700_000 * 10_000),
+            completed: false,
+            updated_at: now - 30,
+            last_seq: 1,
+        };
+        let mut stale = Vec::new();
+        let result = EmbyCore::evaluate_local_override(
+            &local,
+            false,
+            0,
+            Some(2_700_000),
+            true,
+            now,
+            &mut stale,
+        );
+        assert!(result.is_none());
+        assert_eq!(stale, vec![("srv1".to_string(), "ep2".to_string())]);
+    }
+
+    #[test]
+    fn server_unplayed_zero_still_preserves_fresh_local_progress() {
+        let now = 1_700_000_100i64;
+        let local = LocalPlaybackProgressRecord {
+            server_id: "srv1".to_string(),
+            item_id: "ep2".to_string(),
+            position_ticks: 900_000 * 10_000,
+            duration_ticks: Some(2_700_000 * 10_000),
+            completed: false,
+            updated_at: now - 30,
+            last_seq: 1,
+        };
+        let mut stale = Vec::new();
+        let result = EmbyCore::evaluate_local_override(
+            &local,
+            false,
+            0,
+            Some(2_700_000),
+            false,
+            now,
+            &mut stale,
+        );
+        assert!(result.is_some());
+        assert_eq!(result.unwrap().0, 900_000);
+        assert!(stale.is_empty());
     }
 }
