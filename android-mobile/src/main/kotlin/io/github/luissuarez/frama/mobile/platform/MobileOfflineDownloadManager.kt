@@ -1030,11 +1030,20 @@ class MobileOfflineDownloadManager(
     }
 
     fun updatePlaybackProgress(key: String, positionMs: Long) {
-        val current = _records.value[key] ?: return
         val clamped = positionMs.coerceAtLeast(0L)
-        if (kotlin.math.abs(current.lastPositionMs - clamped) < 500L) return
-        val playedAt = if (clamped > 0L) System.currentTimeMillis() else current.lastPlayedAtMs
-        upsertRecord(current.copy(lastPositionMs = clamped, lastPlayedAtMs = playedAt), persist = true)
+        var changed = false
+        val updated = updateIfPresent(key, persist = false) { cur ->
+            if (kotlin.math.abs(cur.lastPositionMs - clamped) < 500L) {
+                cur
+            } else {
+                changed = true
+                val playedAt = if (clamped > 0L) System.currentTimeMillis() else cur.lastPlayedAtMs
+                cur.copy(lastPositionMs = clamped, lastPlayedAtMs = playedAt)
+            }
+        }
+        if (updated && changed) {
+            persistIndex()
+        }
     }
 
     fun updateCloudCompletedBaseline(key: String, baseline: Boolean) {
@@ -1652,7 +1661,7 @@ class MobileOfflineDownloadManager(
             val combined = "$strippedName $strippedBadge".lowercase(Locale.ROOT)
             val normName = strippedName
                 .lowercase(Locale.ROOT)
-                .replace(Regex("[^a-z0-9\\u4e00-\\u9fff+]+"), " ")
+                .replace(Regex("[^\\p{L}\\p{N}+]+"), " ")
                 .trim()
 
             var resolution: String? = null

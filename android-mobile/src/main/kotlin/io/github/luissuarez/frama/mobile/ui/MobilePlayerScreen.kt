@@ -3291,7 +3291,7 @@ private fun PlayerSideFloatingCard(
                                     .fillMaxWidth()
                                     .defaultMinSize(minHeight = MobileTokens.MinTouchTarget)
                                     .clickable(role = Role.Switch) {
-                                        stateHolder.updateCorePreferences {
+                                        stateHolder.updateCorePreferences(allowSessionOnlyInKidsBorrow = true) {
                                             it.copy(enableAssLibass = !playerState.assLibassEnabled)
                                         }
                                     }
@@ -3306,7 +3306,9 @@ private fun PlayerSideFloatingCard(
                                 MobileToggleSwitch(
                                     checked = playerState.assLibassEnabled,
                                     onCheckedChange = { enabled ->
-                                        stateHolder.updateCorePreferences { it.copy(enableAssLibass = enabled) }
+                                        stateHolder.updateCorePreferences(allowSessionOnlyInKidsBorrow = true) {
+                                            it.copy(enableAssLibass = enabled)
+                                        }
                                     },
                                     label = "特效字幕原生渲染开关",
                                     interactive = false,
@@ -3329,7 +3331,7 @@ private fun PlayerSideFloatingCard(
                                         label = preset.label,
                                         selected = selected,
                                         onClick = {
-                                            stateHolder.updateCorePreferences {
+                                            stateHolder.updateCorePreferences(allowSessionOnlyInKidsBorrow = true) {
                                                 it.copy(subtitleAppearance = it.subtitleAppearance.copy(stylePreset = preset))
                                             }
                                         },
@@ -3344,7 +3346,7 @@ private fun PlayerSideFloatingCard(
                                         label = lb,
                                         selected = selected,
                                         onClick = {
-                                            stateHolder.updateCorePreferences {
+                                            stateHolder.updateCorePreferences(allowSessionOnlyInKidsBorrow = true) {
                                                 it.copy(subtitleAppearance = it.subtitleAppearance.copy(scale = sc))
                                             }
                                         },
@@ -3545,7 +3547,9 @@ private fun PlayerSideFloatingCard(
                             subtitle = presetDesc,
                             selected = playerState.bufferPreset == preset,
                             onClick = {
-                                stateHolder.updateCorePreferences { it.copy(defaultBufferPreset = preset) }
+                                stateHolder.updateCorePreferences(allowSessionOnlyInKidsBorrow = true) {
+                                    it.copy(defaultBufferPreset = preset)
+                                }
                             },
                         )
                     }

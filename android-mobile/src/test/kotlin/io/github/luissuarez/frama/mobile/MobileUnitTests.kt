@@ -1714,4 +1714,55 @@ class MobileUnitTests {
             0.0001f,
         )
     }
+
+    @Test
+    fun udpDiscoveryHonorsProbeKindAndCustomHttpsPort() {
+        val customNameJellyfin = """{"Name":"客厅私人影院","Address":"https://192.168.1.20:8443"}"""
+        val parsed = io.github.luissuarez.frama.mobile.platform.LanServerDiscoveryManager.parseUdpDiscoveryPayload(
+            rawJson = customNameJellyfin,
+            verifiedSenderIp = "192.168.1.20",
+            defaultKind = io.github.luissuarez.frama.domain.ServerKind.JELLYFIN,
+        )
+        assertNotNull(parsed)
+        assertEquals(io.github.luissuarez.frama.domain.ServerKind.JELLYFIN, parsed!!.serverKind)
+        assertEquals("https://192.168.1.20:8443", parsed.url)
+        assertEquals(8443, parsed.port)
+    }
+
+    @Test
+    fun isActivePlanWithinCellularCapGatesHighBitrateAndUnknownBitrateStreams() {
+        val src4k = io.github.luissuarez.frama.domain.MediaSourceSummary(
+            id = "src-4k",
+            name = "4K REMUX",
+            container = "mkv",
+            sizeBytes = null,
+            bitrate = 60_000_000L,
+            videoBadge = "4K",
+            supportsDirectPlay = true,
+            supportsDirectStream = true,
+        )
+        val src720 = src4k.copy(id = "src-720", name = "720p", bitrate = 4_500_000L, videoBadge = "720p")
+        val srcUnknown = src4k.copy(id = "src-unk", name = "Unknown", bitrate = null)
+        val basePlan = io.github.luissuarez.frama.player.PlaybackPlan(
+            itemId = "m1",
+            title = "Movie",
+            streamUrl = "https://media.example/stream",
+            playSessionId = "ps1",
+            mediaSourceId = "src-4k",
+            mediaSources = listOf(src4k, src720, srcUnknown),
+        )
+        assertFalse(MobileAppStateHolder.isActivePlanWithinCellularCap(basePlan, 8_000_000L))
+        assertTrue(MobileAppStateHolder.isActivePlanWithinCellularCap(basePlan.copy(mediaSourceId = "src-720"), 8_000_000L))
+        assertFalse(MobileAppStateHolder.isActivePlanWithinCellularCap(basePlan.copy(mediaSourceId = "src-unk"), 8_000_000L))
+    }
+
+    @Test
+    fun unicodeKanaEditionNamesArePreservedAcrossEpisodes() {
+        val sig = MobileOfflineDownloadManager.extractEditionSignature(
+            name = "アニメ S01E01 オーディオ日本語 1080p",
+            badge = "1080p · H264",
+        )
+        assertTrue(sig.normalizedName.contains("アニメ"))
+        assertTrue(sig.normalizedName.contains("オーディオ"))
+    }
 }

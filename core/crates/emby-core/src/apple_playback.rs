@@ -166,25 +166,49 @@ impl EmbyCore {
                     detail: format!("未找到指定的媒体版本源 '{req_id}'"),
                 })?
         } else if effective_bitrate_cap.is_some() || require_avplayer_compatible {
-            pb.media_sources
-                .iter()
-                .filter(|s| can_play_source(s) || server_kind == ServerKind::Plex)
-                .max_by_key(|s| {
-                    let fits_cap = match (effective_bitrate_cap, s.bitrate) {
-                        (Some(cap), Some(br)) => br <= cap,
-                        (Some(_), None) => false,
-                        (None, _) => true,
-                    };
-                    let av_native = !require_avplayer_compatible || is_avplayer_native_container(s);
-                    let has_hls = has_transcode_stream(s);
-                    let br_rank = if fits_cap {
-                        s.bitrate.unwrap_or(0)
-                    } else {
-                        u64::MAX.saturating_sub(s.bitrate.unwrap_or(0))
-                    };
-                    (fits_cap, av_native || has_hls, av_native, br_rank)
-                })
-                .unwrap_or(&pb.media_sources[0])
+            // Honor a remembered edition when it already fits within the active cellular cap
+            // (and AVPlayer compatibility constraint if required), so switching between multiple
+            // cap-compliant editions (e.g. 1080p Mandarin 5 Mbps vs 1080p Original 6.5 Mbps)
+            // never gets overridden by raw bitrate rank.
+            let remembered_within_cap = pick_remembered_media_source_dto(
+                &pb.media_sources,
+                item_mem.as_ref(),
+                series_mem.as_ref(),
+            )
+            .filter(|s| {
+                let playable = can_play_source(s) || server_kind == ServerKind::Plex;
+                let fits_cap = match (effective_bitrate_cap, s.bitrate) {
+                    (Some(cap), Some(br)) => br <= cap,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                let av_ok = !require_avplayer_compatible
+                    || is_avplayer_native_container(s)
+                    || has_transcode_stream(s);
+                playable && fits_cap && av_ok
+            });
+            remembered_within_cap.unwrap_or_else(|| {
+                pb.media_sources
+                    .iter()
+                    .filter(|s| can_play_source(s) || server_kind == ServerKind::Plex)
+                    .max_by_key(|s| {
+                        let fits_cap = match (effective_bitrate_cap, s.bitrate) {
+                            (Some(cap), Some(br)) => br <= cap,
+                            (Some(_), None) => false,
+                            (None, _) => true,
+                        };
+                        let av_native =
+                            !require_avplayer_compatible || is_avplayer_native_container(s);
+                        let has_hls = has_transcode_stream(s);
+                        let br_rank = if fits_cap {
+                            s.bitrate.unwrap_or(0)
+                        } else {
+                            u64::MAX.saturating_sub(s.bitrate.unwrap_or(0))
+                        };
+                        (fits_cap, av_native || has_hls, av_native, br_rank)
+                    })
+                    .unwrap_or(&pb.media_sources[0])
+            })
         } else if let Some(remembered) = pick_remembered_media_source_dto(
             &pb.media_sources,
             item_mem.as_ref(),

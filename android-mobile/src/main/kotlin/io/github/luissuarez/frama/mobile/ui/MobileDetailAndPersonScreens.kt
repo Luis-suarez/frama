@@ -249,8 +249,13 @@ fun MobileDetailScreen(
     //   a Detail page remembered as 4K still avoids silent hijacking by an older 720p offline cache.
     val hasActiveEditionPreference = userExplicitlySelectedSource ||
         (hasMultiSources && !rememberedSourceId.isNullOrBlank())
+    val hasActiveOfflineRewatchBookmark = effectiveOfflineRecForAction?.status == OfflineDownloadStatus.COMPLETED &&
+        effectiveOfflineRecForAction.cloudCompletedBaseline &&
+        effectiveOfflineRecForAction.lastPositionMs > 5_000L
     val handlePrimaryPlay: () -> Unit = {
-        val restartWatchedStandalone = !isSeries && detail.isPlayed
+        // Only force restart from 00:00 on watched standalone movies when there is NO active
+        // offline rewatch bookmark (`cloudCompletedBaseline == true && lastPositionMs > 5s`).
+        val restartWatchedStandalone = !isSeries && detail.isPlayed && !hasActiveOfflineRewatchBookmark
         onPlay(
             primaryPlayTargetId,
             if (userExplicitlySelectedSource) primarySelectedSourceId else null,
@@ -808,28 +813,36 @@ private fun DetailCoreActions(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         val isSeriesContext = primaryEpisode != null
-        val offlineResumeMs = progressOfflineRecord
+        val offlineCompletedRec = progressOfflineRecord
             ?.takeIf { it.status == OfflineDownloadStatus.COMPLETED }
-            ?.lastPositionMs
-            ?: 0L
+        val offlineResumeMs = offlineCompletedRec?.lastPositionMs ?: 0L
+        val hasOfflineRewatch = offlineCompletedRec?.cloudCompletedBaseline == true && offlineResumeMs > 5_000L
         val playLabel = if (primaryEpisode != null) {
             val epTag = MobileAppStateHolder.formatSeasonEpisodeCode(
                 primaryEpisode.seasonNumber,
                 primaryEpisode.episodeNumber,
             )
             val epNotWatched = (primaryEpisode.playedPercentage ?: 0.0) < 95.0
-            val mergedResumeMs = if (epNotWatched) maxOf(primaryEpisode.resumePositionMs, offlineResumeMs) else 0L
-            if (mergedResumeMs > 5_000L) {
-                "继续播放 $epTag · ${formatMobileTimeMs(mergedResumeMs)}"
-            } else {
-                "播放 $epTag"
+            val mergedResumeMs = when {
+                epNotWatched -> maxOf(primaryEpisode.resumePositionMs, offlineResumeMs)
+                hasOfflineRewatch -> offlineResumeMs
+                else -> 0L
+            }
+            when {
+                mergedResumeMs > 5_000L && !epNotWatched -> "继续重播 $epTag · ${formatMobileTimeMs(mergedResumeMs)}"
+                mergedResumeMs > 5_000L -> "继续播放 $epTag · ${formatMobileTimeMs(mergedResumeMs)}"
+                else -> "播放 $epTag"
             }
         } else {
-            val mergedMovieResumeMs = if (!detail.isPlayed) maxOf(detail.resumePositionMs, offlineResumeMs) else 0L
-            if (mergedMovieResumeMs > 5_000L) {
-                "继续播放 · ${formatMobileTimeMs(mergedMovieResumeMs)}"
-            } else {
-                "播放正片"
+            val mergedMovieResumeMs = when {
+                !detail.isPlayed -> maxOf(detail.resumePositionMs, offlineResumeMs)
+                hasOfflineRewatch -> offlineResumeMs
+                else -> 0L
+            }
+            when {
+                mergedMovieResumeMs > 5_000L && detail.isPlayed -> "继续重播 · ${formatMobileTimeMs(mergedMovieResumeMs)}"
+                mergedMovieResumeMs > 5_000L -> "继续播放 · ${formatMobileTimeMs(mergedMovieResumeMs)}"
+                else -> "播放正片"
             }
         }
         MobilePrimaryCtaButton(
@@ -1271,7 +1284,17 @@ private fun EpisodeRowCard(
         else -> cloudPct ?: resumePct
     }
     val watched = computedPct != null && computedPct >= 95.0
-    val inProgress = !watched && ((computedPct != null && computedPct > 1.0) || effectiveResumeMs > 5_000L)
+    val offlineRewatchMs = progressOfflineRecord
+        ?.takeIf { it.status == OfflineDownloadStatus.COMPLETED && it.cloudCompletedBaseline && it.lastPositionMs > 5_000L }
+        ?.lastPositionMs
+        ?: 0L
+    val offlineRewatchPct = if (offlineRewatchMs > 5_000L && effectiveDurationMs != null && effectiveDurationMs > 0L) {
+        (offlineRewatchMs.toDouble() / effectiveDurationMs.toDouble() * 100.0).coerceIn(1.0, 98.0)
+    } else {
+        null
+    }
+    val inProgress = (!watched && ((computedPct != null && computedPct > 1.0) || effectiveResumeMs > 5_000L)) ||
+        (watched && offlineRewatchMs > 5_000L)
 
     Row(
         modifier = Modifier
@@ -1317,7 +1340,8 @@ private fun EpisodeRowCard(
                 }
             }
             if (inProgress) {
-                val frac = ((computedPct ?: 4.0) / 100.0).toFloat().coerceIn(0.04f, 0.98f)
+                val barPct = if (watched && offlineRewatchPct != null) offlineRewatchPct else (computedPct ?: 4.0)
+                val frac = (barPct / 100.0).toFloat().coerceIn(0.04f, 0.98f)
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -1354,7 +1378,9 @@ private fun EpisodeRowCard(
                     if (isNotEmpty()) append(" · ")
                     append(dur)
                 }
-                if (watched) {
+                if (watched && offlineRewatchMs > 5_000L) {
+                    append(" · 离线重看 ${formatMobileTimeMs(offlineRewatchMs)}")
+                } else if (watched) {
                     append(" · 已看完")
                 } else if (effectiveResumeMs > 5_000L) {
                     append(" · 续播 ${formatMobileTimeMs(effectiveResumeMs)}")

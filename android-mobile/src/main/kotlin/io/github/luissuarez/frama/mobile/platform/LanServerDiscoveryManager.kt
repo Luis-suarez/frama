@@ -51,6 +51,7 @@ class LanServerDiscoveryManager(
     private val legacyResolveLock = Any()
     private val legacyResolveQueue = ArrayDeque<Triple<NsdServiceInfo, ServerKind, Long>>()
     private var legacyResolveInFlight: Boolean = false
+    @Volatile
     private var scanJob: Job? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private val scanGen = java.util.concurrent.atomic.AtomicLong(0L)
@@ -286,40 +287,67 @@ class LanServerDiscoveryManager(
         return targets.toList()
     }
 
-    private fun runUdpBroadcastDiscovery(gen: Long) {
+    private suspend fun runUdpBroadcastDiscovery(gen: Long) {
         val probes = listOf(
             "who is EmbyServer?" to ServerKind.EMBY,
             "who is JellyfinServer?" to ServerKind.JELLYFIN,
         )
+        val broadcastTargets = collectUdpBroadcastTargets()
+        if (broadcastTargets.isEmpty()) return
+        // Use separate sockets per probe protocol in parallel so custom-named Jellyfin servers
+        // (e.g. "客厅影院") replying to `who is JellyfinServer?` are authoritatively typed as
+        // JELLYFIN instead of being misclassified as EMBY.
+        kotlinx.coroutines.coroutineScope {
+            probes.forEach { (payload, probeKind) ->
+                launch(Dispatchers.IO) {
+                    runSingleUdpProbe(
+                        gen = gen,
+                        payload = payload,
+                        probeKind = probeKind,
+                        broadcastTargets = broadcastTargets,
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun runSingleUdpProbe(
+        gen: Long,
+        payload: String,
+        probeKind: ServerKind,
+        broadcastTargets: List<InetAddress>,
+    ) {
         runCatching {
             DatagramSocket().use { socket ->
                 socket.broadcast = true
                 socket.soTimeout = 450
-                val broadcastTargets = collectUdpBroadcastTargets()
+                val bytes = payload.toByteArray(Charsets.UTF_8)
                 broadcastTargets.forEach { targetAddr ->
-                    probes.forEach { (payload, _) ->
-                        val bytes = payload.toByteArray(Charsets.UTF_8)
-                        val packet = DatagramPacket(bytes, bytes.size, targetAddr, UDP_DISCOVERY_PORT)
-                        runCatching { socket.send(packet) }
-                    }
+                    val packet = DatagramPacket(bytes, bytes.size, targetAddr, UDP_DISCOVERY_PORT)
+                    runCatching { socket.send(packet) }
                 }
 
                 val buf = ByteArray(2048)
                 val deadline = System.currentTimeMillis() + 2_400L
-                while (System.currentTimeMillis() < deadline && scanJob?.isActive == true) {
+                while (System.currentTimeMillis() < deadline &&
+                    kotlinx.coroutines.currentCoroutineContext().isActive &&
+                    scanGen.get() == gen
+                ) {
                     val recv = DatagramPacket(buf, buf.size)
                     try {
                         socket.receive(recv)
                     } catch (_: java.net.SocketTimeoutException) {
                         // Keep listening until the full 2.4s window elapses so waking Wi-Fi NAS
-                        // servers replying after 700ms are never missed.
+                        // servers replying after 450ms are never missed.
                         continue
                     } catch (_: Throwable) {
                         break
                     }
                     val senderIp = recv.address?.hostAddress?.takeIf(::isAllowedPrivateLanIp) ?: continue
                     val body = String(recv.data, 0, recv.length, Charsets.UTF_8).trim()
-                    parseUdpDiscoveryPayload(body, senderIp)?.let { found ->
+                    parseUdpDiscoveryPayload(body, senderIp, defaultKind = probeKind)?.let { found ->
+                        val parsedScheme = found.url.substringBefore("://", "").lowercase()
+                            .takeIf { it == "http" || it == "https" }
                         publishDiscovered(
                             name = found.name,
                             kind = found.serverKind,
@@ -327,6 +355,7 @@ class LanServerDiscoveryManager(
                             port = found.port,
                             source = found.discoverySource,
                             gen = gen,
+                            schemeOverride = parsedScheme,
                         )
                     }
                 }
@@ -341,11 +370,13 @@ class LanServerDiscoveryManager(
         port: Int,
         source: String,
         gen: Long,
+        schemeOverride: String? = null,
     ) {
         if (scanGen.get() != gen) return
         if (!isAllowedPrivateLanIp(hostIp)) return
         val formattedHost = if (':' in hostIp && !hostIp.startsWith('[')) "[$hostIp]" else hostIp
-        val scheme = if (port in setOf(443, 8920, 5667)) "https" else "http"
+        val scheme = schemeOverride?.lowercase()?.takeIf { it == "http" || it == "https" }
+            ?: if (port in setOf(443, 8920, 5667)) "https" else "http"
         val url = "$scheme://$formattedHost:$port"
         val id = "${kind.storageKey}::$hostIp:$port"
         val entry = LanDiscoveredServer(
@@ -389,6 +420,7 @@ class LanServerDiscoveryManager(
         internal fun parseUdpDiscoveryPayload(
             rawJson: String,
             verifiedSenderIp: String,
+            defaultKind: ServerKind = ServerKind.EMBY,
         ): LanDiscoveredServer? {
             if (!isAllowedPrivateLanIp(verifiedSenderIp)) return null
             val trimmed = rawJson.trim()
@@ -407,7 +439,11 @@ class LanServerDiscoveryManager(
             val formattedHost = if (':' in candidateHost) "[$candidateHost]" else candidateHost
             val port = parsedUri?.port?.takeIf { it in 1..65_535 } ?: if (scheme == "https") 8920 else 8096
             val lowerAll = "$name $address".lowercase()
-            val kind = if ("jellyfin" in lowerAll) ServerKind.JELLYFIN else ServerKind.EMBY
+            val kind = when {
+                defaultKind == ServerKind.JELLYFIN -> ServerKind.JELLYFIN
+                "jellyfin" in lowerAll -> ServerKind.JELLYFIN
+                else -> defaultKind
+            }
             return LanDiscoveredServer(
                 id = "${kind.storageKey}::$candidateHost:$port",
                 name = name,

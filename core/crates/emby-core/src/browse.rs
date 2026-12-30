@@ -48,8 +48,11 @@ impl EmbyCore {
             // Seamlessly reuse the active logged-in Plex server's encrypted token inside Rust Core
             // (never exposing plaintext tokens to Kotlin UI) when pushing the same Plex server to TV.
             if let Ok(active) = self.require_active_server().await {
+                let normalized_active_url = normalize_base_url(&active.base_url)
+                    .map(|u| u.as_str().trim_end_matches('/').to_string())
+                    .unwrap_or_else(|_| active.base_url.trim_end_matches('/').to_string());
                 if ServerKind::from_storage_key(&active.server_type) == ServerKind::Plex
-                    && active.base_url.trim_end_matches('/') == clean_server_url
+                    && normalized_active_url.eq_ignore_ascii_case(&clean_server_url)
                     && !active.access_token.trim().is_empty()
                 {
                     effective_password = active.access_token;

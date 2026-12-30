@@ -1,5 +1,11 @@
 use std::collections::HashSet;
 
+use emby_api::MediaSourceDto;
+use emby_store::PlaybackTrackMemoryRecord;
+
+use crate::mappers::{build_video_badge, can_play_source};
+use crate::types::MediaSourceSummary;
+
 const ASCII_DISTINCT_KEYWORDS: &[&str] = &[
     "director",
     "extended",
@@ -548,6 +554,117 @@ pub(crate) fn score_media_source_hint(
     }
 }
 
+fn has_source_memory(rec: &PlaybackTrackMemoryRecord) -> bool {
+    rec.media_source_id.is_some()
+        || rec.media_source_name.is_some()
+        || rec.media_source_badge.is_some()
+}
+
+pub(crate) fn pick_remembered_media_source_dto<'a>(
+    sources: &'a [MediaSourceDto],
+    item_mem: Option<&PlaybackTrackMemoryRecord>,
+    series_mem: Option<&PlaybackTrackMemoryRecord>,
+) -> Option<&'a MediaSourceDto> {
+    let item = item_mem.filter(|m| has_source_memory(m));
+    let series = series_mem.filter(|m| has_source_memory(m));
+    let series_is_newer = match (item, series) {
+        (Some(i), Some(s)) => s.updated_at > i.updated_at,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+
+    let pick_by_hint = |hint: &PlaybackTrackMemoryRecord| -> Option<&'a MediaSourceDto> {
+        if hint.media_source_name.is_none() && hint.media_source_badge.is_none() {
+            return None;
+        }
+        sources
+            .iter()
+            .filter(|s| can_play_source(s))
+            .filter_map(|s| {
+                let badge = build_video_badge(s);
+                let sc = score_media_source_hint(
+                    s.name.as_deref(),
+                    badge.as_deref(),
+                    hint.media_source_name.as_deref(),
+                    hint.media_source_badge.as_deref(),
+                );
+                (sc > 0).then_some((sc, s))
+            })
+            .max_by_key(|(sc, _)| *sc)
+            .map(|(_, s)| s)
+    };
+
+    // Align freshness semantics with Kotlin `getRememberedEditionHint` and audio/subtitle memory:
+    // if the user switched edition more recently on another episode of the same series, honor
+    // the fresher series-level preference first before falling back to an older item-level pin.
+    if series_is_newer {
+        if let Some(matched) = series.and_then(pick_by_hint) {
+            return Some(matched);
+        }
+    }
+    if let Some(id) = item.and_then(|m| m.media_source_id.as_deref()) {
+        if let Some(exact) = sources.iter().find(|s| s.id == id && can_play_source(s)) {
+            return Some(exact);
+        }
+    }
+    if let Some(matched) = item.and_then(pick_by_hint) {
+        return Some(matched);
+    }
+    series.and_then(pick_by_hint)
+}
+
+pub(crate) fn pick_remembered_media_source_summary<'a>(
+    sources: &'a [MediaSourceSummary],
+    item_mem: Option<&PlaybackTrackMemoryRecord>,
+    series_mem: Option<&PlaybackTrackMemoryRecord>,
+) -> Option<&'a MediaSourceSummary> {
+    let item = item_mem.filter(|m| has_source_memory(m));
+    let series = series_mem.filter(|m| has_source_memory(m));
+    let series_is_newer = match (item, series) {
+        (Some(i), Some(s)) => s.updated_at > i.updated_at,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+
+    let pick_by_hint = |hint: &PlaybackTrackMemoryRecord| -> Option<&'a MediaSourceSummary> {
+        if hint.media_source_name.is_none() && hint.media_source_badge.is_none() {
+            return None;
+        }
+        sources
+            .iter()
+            .filter(|s| s.supports_direct_play || s.supports_direct_stream)
+            .filter_map(|s| {
+                let sc = score_media_source_hint(
+                    Some(s.name.as_str()),
+                    s.video_badge.as_deref(),
+                    hint.media_source_name.as_deref(),
+                    hint.media_source_badge.as_deref(),
+                );
+                (sc > 0).then_some((sc, s))
+            })
+            .max_by_key(|(sc, _)| *sc)
+            .map(|(_, s)| s)
+    };
+
+    if series_is_newer {
+        if let Some(matched) = series.and_then(pick_by_hint) {
+            return Some(matched);
+        }
+    }
+    if let Some(id) = item.and_then(|m| m.media_source_id.as_deref()) {
+        if let Some(exact) = sources
+            .iter()
+            .find(|s| s.id == id && (s.supports_direct_play || s.supports_direct_stream))
+        {
+            return Some(exact);
+        }
+    }
+    if let Some(matched) = item.and_then(pick_by_hint) {
+        return Some(matched);
+    }
+    series.and_then(pick_by_hint)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,5 +741,68 @@ mod tests {
             Some("1080p · H264 · 8.3 Mbps"),
         );
         assert!(jp_score > cn_score + 80, "jp={jp_score}, cn={cn_score}");
+    }
+
+    #[test]
+    fn newer_series_edition_memory_overrides_older_episode_item_memory() {
+        let sources = vec![
+            MediaSourceSummary {
+                id: "src-ep1-1080p".to_string(),
+                name: "Show.S01E01.1080p.WEB-DL.H264.mkv".to_string(),
+                container: Some("mkv".to_string()),
+                size_bytes: Some(3_000_000_000),
+                bitrate: Some(6_000_000),
+                video_codec: Some("h264".to_string()),
+                audio_summary: None,
+                video_badge: Some("1080p · H264 · 6.0 Mbps".to_string()),
+                supports_direct_play: true,
+                supports_direct_stream: true,
+            },
+            MediaSourceSummary {
+                id: "src-ep1-4k".to_string(),
+                name: "Show.S01E01.2160p.UHD.BluRay.REMUX.DV.HEVC.mkv".to_string(),
+                container: Some("mkv".to_string()),
+                size_bytes: Some(28_000_000_000),
+                bitrate: Some(62_000_000),
+                video_codec: Some("hevc".to_string()),
+                audio_summary: None,
+                video_badge: Some("4K · HEVC · 62.0 Mbps".to_string()),
+                supports_direct_play: true,
+                supports_direct_stream: true,
+            },
+        ];
+        let old_item_mem = PlaybackTrackMemoryRecord {
+            server_id: "srv1".to_string(),
+            scope_key: "item:ep1".to_string(),
+            media_source_id: Some("src-ep1-1080p".to_string()),
+            media_source_name: Some("Show.S01E01.1080p.WEB-DL.H264.mkv".to_string()),
+            media_source_badge: Some("1080p · H264 · 6.0 Mbps".to_string()),
+            audio_language: None,
+            audio_label: None,
+            audio_codec: None,
+            audio_track_index: None,
+            subtitle_mode: None,
+            subtitle_language: None,
+            subtitle_label: None,
+            subtitle_codec: None,
+            subtitle_track_index: None,
+            subtitle_external_id: None,
+            updated_at: 1_000,
+        };
+        let newer_series_mem = PlaybackTrackMemoryRecord {
+            scope_key: "series:s1".to_string(),
+            media_source_id: None,
+            media_source_name: Some("Show.S01E02.2160p.UHD.BluRay.REMUX.DV.HEVC.mkv".to_string()),
+            media_source_badge: Some("4K · HEVC · 64.0 Mbps".to_string()),
+            updated_at: 2_000,
+            ..old_item_mem.clone()
+        };
+        let picked = pick_remembered_media_source_summary(
+            &sources,
+            Some(&old_item_mem),
+            Some(&newer_series_mem),
+        )
+        .expect("should pick fresher series 4K REMUX edition");
+        assert_eq!(picked.id, "src-ep1-4k");
     }
 }

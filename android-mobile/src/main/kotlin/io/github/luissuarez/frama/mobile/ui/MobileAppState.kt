@@ -360,6 +360,9 @@ class MobileAppStateHolder(
     // Suppresses stale offline bookmark writes/STOPPED flushes when the user explicitly marked
     // the currently loaded offline item/series as watched until playback is actively resumed.
     private var suppressedOfflineProgressRecordKey: String? = null
+    // Snapshot of the Personal Space preferences before a Kids Readonly Borrow session temporarily
+    // overrides subtitle style/libass/buffer preset inside the player; restored cleanly on exit.
+    private var savedPersonalCorePrefsBeforeKidsSession: AppPreferences? = null
     // Session-level cellular cap exemption per server: once the user opts into "Original Quality"
     // on a direct-play-only server over 5G, consecutive auto-play next episodes, source switches,
     // and remote subtitle reloads stay smooth without hitting the 8 Mbps cap on every episode.
@@ -503,6 +506,15 @@ class MobileAppStateHolder(
                         val isOffline = stNow.playingOfflineRecord != null
                         lastHandledEndedSessionId = null
                         suppressedOfflineProgressRecordKey = null
+                        if (stNow.meteredPlaybackPauseNotice) {
+                            // Never let lockscreen/notification scrubbing buffer full-bitrate 4K
+                            // ranges over 5G while the cellular pause gate is active.
+                            resumePlaybackWithCellularCap(overrideResumeMs = evt.positionMs.coerceAtLeast(0L))
+                            return@collect
+                        }
+                        if (isOffline && progressReportJob?.isActive != true) {
+                            startPeriodicProgressReporter()
+                        }
                         if (!stNow.playerLoading &&
                             shouldRebuildOnlineSessionOnSeekOrResume(
                                 isOffline = isOffline,
@@ -855,22 +867,29 @@ class MobileAppStateHolder(
         val st = _uiState.value
         if (st.route !is MobileRoute.Player || st.playingOfflineRecord != null || st.activePlan == null) return
         if (st.playerError != null || st.meteredPlaybackPauseNotice) return
-        resolveCellularMaxBitrateBps(bypassCellularCap = false) ?: return
+        val capBps = resolveCellularMaxBitrateBps(bypassCellularCap = false) ?: return
         val activeTransport = playerEngine.state.value.transport
         if (activeTransport == TransportState.IDLE || activeTransport == TransportState.ERROR) return
-        if (st.audioOnlyMode) {
-            showToast("已切换移动网络（仅音频低流量播放中）")
+        // Only allow uninterrupted playback on metered cellular when the active stream's bitrate
+        // is KNOWN and strictly within the user's cellular cap. For progressive interleaved MKV/MP4
+        // streams exceeding the cap (or with unknown bitrate), even Audio-Only mode downloads the
+        // full 4K video bytes over the network, so it MUST pause & gate to protect cellular quota!
+        if (isActivePlanWithinCellularCap(st.activePlan, capBps)) {
+            showToast("已切至移动网络（当前流码率在省流限额内）")
             return
         }
         playerEngine.pause()
         sessionController.reportPaused(true)
         _uiState.update { it.copy(meteredPlaybackPauseNotice = true) }
+        if (st.audioOnlyMode) {
+            showToast("已切至移动网络，为防高码率视频流消耗流量已暂停播放")
+        }
     }
 
-    fun resumePlaybackWithCellularCap() {
+    fun resumePlaybackWithCellularCap(overrideResumeMs: Long? = null) {
         val st = _uiState.value
         val route = st.route as? MobileRoute.Player ?: return
-        val resumePosMs = playerEngine.currentPositionMs().coerceAtLeast(0L)
+        val resumePosMs = (overrideResumeMs ?: playerEngine.currentPositionMs()).coerceAtLeast(0L)
         val capBps = st.mobileSettings.cellularQuality.maxBitrateBps
         val targetItemId = st.activePlan?.itemId?.takeIf { it.isNotBlank() } ?: route.itemId
         val targetSourceId = resolveCellularResumeMediaSourceId(
@@ -2275,6 +2294,8 @@ class MobileAppStateHolder(
         val selectedSeasonId = _uiState.value.selectedSeasonId
         var seriesSnapshotsToRestore: List<EpisodePlayedSnapshot>? = null
         var capturedOfflineSeriesResumeByEp: Map<String, Long> = emptyMap()
+        var restoredMovieResumeMs = 0L
+        var restoredMoviePlayedPct = 0.0
         val isEpDet = !isSeries && det.itemType.equals("Episode", ignoreCase = true) && !det.seriesId.isNullOrBlank()
         val capturedDetailOfflinePrevMs: Long = if (!isSeries) {
             offlineManager.findRecord(
@@ -2381,6 +2402,8 @@ class MobileAppStateHolder(
             suppressedOfflineProgressRecordKey = null
             // Read-only peek BEFORE network call so weak-network failures NEVER destroy restore snapshots!
             val restored = prefsStore.peekWatchedRestoreSnapshot(profileId, serverId, det.id)
+            restoredMovieResumeMs = restored?.previousResumeMs ?: 0L
+            restoredMoviePlayedPct = restored?.previousPlayedPercentage ?: 0.0
             seriesSnapshotsToRestore = lastSeriesPlayedSnapshots[snapshotKey]
                 ?: prefsStore.peekSeriesWatchedRestoreSnapshots(profileId, serverId, det.id)
                     ?.let(::decodeEpisodeSnapshots)
@@ -2508,39 +2531,48 @@ class MobileAppStateHolder(
                     }
                 }
                 repository.setItemPlayed(det.id, nextPlayed)
+                var episodeRestoreFailures = 0
                 if (!nextPlayed) {
                     var queuedProgressRestore = false
                     if (isSeries && !seriesSnapshotsToRestore.isNullOrEmpty()) {
                         seriesSnapshotsToRestore.forEach { snap ->
                             if (snap.played) {
                                 runCatchingCancellable { repository.setItemPlayed(snap.episodeId, true) }
+                                    .onFailure { episodeRestoreFailures += 1 }
                             } else if (snap.resumePositionMs > 0L) {
                                 val resolvedSrcId = runCatchingCancellable {
                                     val epDet = repository.getItemDetail(snap.episodeId)
                                     epDet.preferredMediaSourceId ?: epDet.mediaSources.firstOrNull()?.id
                                 }.getOrNull() ?: snap.episodeId
-                                repository.recordOfflineCachedPlaybackProgress(
-                                    serverId = serverId,
-                                    itemId = snap.episodeId,
-                                    mediaSourceId = resolvedSrcId,
-                                    positionMs = snap.resumePositionMs,
-                                    durationMs = snap.durationMs
-                                        ?: priorEpisodes.firstOrNull { it.id == snap.episodeId }?.durationMs,
-                                    isStopped = true,
-                                    clientSeq = repository.allocateClientPlaybackSeq(),
-                                )
-                                queuedProgressRestore = true
+                                runCatchingCancellable {
+                                    repository.recordOfflineCachedPlaybackProgress(
+                                        serverId = serverId,
+                                        itemId = snap.episodeId,
+                                        mediaSourceId = resolvedSrcId,
+                                        positionMs = snap.resumePositionMs,
+                                        durationMs = snap.durationMs
+                                            ?: priorEpisodes.firstOrNull { it.id == snap.episodeId }?.durationMs,
+                                        isStopped = true,
+                                        clientSeq = repository.allocateClientPlaybackSeq(),
+                                    )
+                                }.onSuccess {
+                                    queuedProgressRestore = true
+                                }.onFailure {
+                                    episodeRestoreFailures += 1
+                                }
                             }
                         }
                     } else {
-                        val restoredPos = _uiState.value.detail?.resumePositionMs ?: 0L
-                        if (restoredPos > 0L) {
+                        // Use the pre-suspension snapshot `restoredMovieResumeMs` — NEVER read mutable
+                        // `_uiState.value.detail` after awaiting network, as fast navigation to Home
+                        // or another movie would lose or cross-contaminate resume timestamps!
+                        if (restoredMovieResumeMs > 0L) {
                             val srcId = det.preferredMediaSourceId ?: det.mediaSources.firstOrNull()?.id ?: det.id
                             repository.recordOfflineCachedPlaybackProgress(
                                 serverId = serverId,
                                 itemId = det.id,
                                 mediaSourceId = srcId,
-                                positionMs = restoredPos,
+                                positionMs = restoredMovieResumeMs,
                                 durationMs = det.durationMs,
                                 isStopped = true,
                                 clientSeq = repository.allocateClientPlaybackSeq(),
@@ -2552,25 +2584,30 @@ class MobileAppStateHolder(
                         runCatchingCancellable { repository.flushOfflinePlaybackEvents() }
                     }
                 }
-            }.onSuccess {
+                episodeRestoreFailures
+            }.onSuccess { episodeRestoreFailures ->
                 if (!nextPlayed) {
-                    // Consume restore snapshots ONLY after the server confirmed unplayed!
+                    // Consume restore snapshots ONLY when all episodes restored cleanly; retain
+                    // series snapshots if any per-episode restore failed on a flaky network.
                     prefsStore.clearWatchedRestoreSnapshot(profileId, serverId, det.id)
-                    prefsStore.clearSeriesWatchedRestoreSnapshots(profileId, serverId, det.id)
-                    lastSeriesPlayedSnapshots = lastSeriesPlayedSnapshots - snapshotKey
+                    if (episodeRestoreFailures == 0) {
+                        prefsStore.clearSeriesWatchedRestoreSnapshots(profileId, serverId, det.id)
+                        lastSeriesPlayedSnapshots = lastSeriesPlayedSnapshots - snapshotKey
+                    }
                 }
                 if (profileGen.get() != startProfileGen) return@launch
-                val restoredPos = _uiState.value.detail?.resumePositionMs ?: 0L
+                val restoredPos = restoredMovieResumeMs
                 val restoredEpResume = seriesSnapshotsToRestore?.firstOrNull { it.resumePositionMs > 0L }?.resumePositionMs ?: 0L
                 val msg = when {
                     nextPlayed -> "已标记为观看完成"
+                    episodeRestoreFailures > 0 -> "已取消已看标记，但有 $episodeRestoreFailures 集进度恢复失败（已保留备份）"
                     restoredPos > 0L -> "已撤销已看，恢复进度至 ${formatMobileTimeMs(restoredPos)}"
                     restoredEpResume > 0L -> "已撤销已看，恢复分集进度至 ${formatMobileTimeMs(restoredEpResume)}"
                     else -> "已取消已看标记"
                 }
                 val snapById = seriesSnapshotsToRestore?.associateBy { it.episodeId }.orEmpty()
                 _uiState.update { st ->
-                    val updatedPct = if (nextPlayed) 100.0 else (st.detail?.playedPercentage ?: 0.0)
+                    val updatedPct = if (nextPlayed) 100.0 else restoredMoviePlayedPct
                     val updatedResume = if (nextPlayed) 0L else restoredPos
                     fun patchCard(c: MediaCard): MediaCard =
                         if (c.id == det.id) c.copy(playedPercentage = updatedPct, resumePositionMs = updatedResume) else c
@@ -3199,6 +3236,7 @@ class MobileAppStateHolder(
                     itemId = itemId,
                     activeSrvId = activeSrvId,
                     startFromBeginning = startFromBeginning,
+                    overrideResumePositionMs = overrideResumePositionMs,
                     toastMessage = toastLabel,
                 )
                 return
@@ -3295,6 +3333,7 @@ class MobileAppStateHolder(
                         itemId = itemId,
                         activeSrvId = activeSrvId,
                         startFromBeginning = startFromBeginning,
+                        overrideResumePositionMs = overrideResumePositionMs,
                         toastMessage = "已从本地离线缓存直读（免流量）",
                     )
                     return@launch
@@ -3431,6 +3470,7 @@ class MobileAppStateHolder(
         itemId: String,
         activeSrvId: String?,
         startFromBeginning: Boolean,
+        overrideResumePositionMs: Long? = null,
         toastMessage: String,
     ) {
         val sameActiveSrv = activeSrvId == cached.serverId
@@ -3439,12 +3479,13 @@ class MobileAppStateHolder(
         } else {
             lookupCloudResumeState(itemId)
         }
-        val resolvedResumeMs = resolveOfflinePlaybackStartPositionMs(
-            startFromBeginning = startFromBeginning,
-            localResumeMs = cached.lastPositionMs,
-            cloudState = cloudState,
-            cloudCompletedBaseline = cached.cloudCompletedBaseline,
-        )
+        val resolvedResumeMs = overrideResumePositionMs?.coerceAtLeast(0L)
+            ?: resolveOfflinePlaybackStartPositionMs(
+                startFromBeginning = startFromBeginning,
+                localResumeMs = cached.lastPositionMs,
+                cloudState = cloudState,
+                cloudCompletedBaseline = cached.cloudCompletedBaseline,
+            )
         val cloudNewlyCompleted = cloudState is CloudResumeState.Completed && !cached.cloudCompletedBaseline
         if (cloudNewlyCompleted) {
             offlineManager.updateCloudCompletedBaseline(cached.key, true)
@@ -3749,6 +3790,10 @@ class MobileAppStateHolder(
         onRequestNotificationPermissionCallback()
         val activeSourceName = plan.mediaSources.firstOrNull { it.id == plan.mediaSourceId }
             ?.name?.takeIf { it.isNotBlank() }
+        val activeInitialCloudCompleted =
+            lookupCloudResumeState(plan.itemId) is CloudResumeState.Completed ||
+                (curEp != null && (curEp.playedPercentage ?: 0.0) >= 95.0) ||
+                (!isEpisode && st.detail?.takeIf { it.id == plan.itemId }?.isPlayed == true)
         val outcome = offlineManager.enqueueOrResumeDownload(
             profileId = profileId,
             serverId = srvId,
@@ -3764,6 +3809,7 @@ class MobileAppStateHolder(
             initialResumePositionMs = playerEngine.currentPositionMs().coerceAtLeast(0L),
             preferredSourceName = activeSourceName,
             preferredSourceBadge = plan.videoBadge,
+            initialCloudCompleted = activeInitialCloudCompleted,
         )
         when (outcome.status) {
             MobileOfflineDownloadManager.OfflineEnqueueStatus.BLOCKED ->
@@ -4306,6 +4352,12 @@ class MobileAppStateHolder(
             ?: st.activePlan?.durationMs?.takeIf { it > 0L }
             ?: Long.MAX_VALUE
         val clamped = targetPositionMs.coerceIn(0L, dur)
+        if (st.meteredPlaybackPauseNotice) {
+            // PiP ±10s or external scrub during the 5G pause gate must downscale first instead of
+            // triggering high-bitrate 4K HTTP Range pre-buffering over cellular!
+            resumePlaybackWithCellularCap(overrideResumeMs = clamped)
+            return
+        }
         val isOffline = st.playingOfflineRecord != null
         val wasEnded = pState.transport == TransportState.ENDED
         if (wasEnded) {
@@ -4336,6 +4388,9 @@ class MobileAppStateHolder(
         if (wasEnded && isOffline) {
             playerEngine.play()
         }
+        if (isOffline && progressReportJob?.isActive != true) {
+            startPeriodicProgressReporter()
+        }
         sessionController.reportSeeked(clamped, isPaused = !pState.playWhenReady && !wasEnded)
         checkpointOfflineInteraction(clamped)
     }
@@ -4355,6 +4410,9 @@ class MobileAppStateHolder(
             if (offlineRec != null) {
                 playerEngine.seekTo(0L)
                 playerEngine.play()
+                if (progressReportJob?.isActive != true) {
+                    startPeriodicProgressReporter()
+                }
                 checkpointOfflineInteraction(0L)
                 return
             }
@@ -4789,6 +4847,13 @@ class MobileAppStateHolder(
 
         val stack = _uiState.value.backStack
         val target = stack.lastOrNull() ?: MobileRoute.Tab(MobileTopTab.HOME)
+        val restoredPrefsAfterKidsSession = savedPersonalCorePrefsBeforeKidsSession
+        savedPersonalCorePrefsBeforeKidsSession = null
+        if (restoredPrefsAfterKidsSession != null) {
+            playerEngine.setBufferPreset(restoredPrefsAfterKidsSession.defaultBufferPreset)
+            playerEngine.applySubtitleAppearance(restoredPrefsAfterKidsSession.subtitleAppearance)
+            playerEngine.setAssLibassEnabled(restoredPrefsAfterKidsSession.enableAssLibass)
+        }
         _sleepTimerRemainingSec.value = null
         _uiState.update {
             it.copy(
@@ -4807,6 +4872,7 @@ class MobileAppStateHolder(
                 screenLocked = false,
                 sleepTimerPreset = SleepTimerPreset.OFF,
                 lastIntroSkipPositionMs = null,
+                corePrefs = restoredPrefsAfterKidsSession ?: it.corePrefs,
             )
         }
         val expectedProfileGen = profileGen.get()
@@ -5584,12 +5650,28 @@ class MobileAppStateHolder(
         report
     }
 
-    fun updateCorePreferences(transform: (AppPreferences) -> AppPreferences) {
-        if (_uiState.value.kidsBorrowingPersonalServer) {
-            showToast("儿童只读模式下已锁定播放偏好设置", isError = true)
+    fun updateCorePreferences(
+        allowSessionOnlyInKidsBorrow: Boolean = false,
+        transform: (AppPreferences) -> AppPreferences,
+    ) {
+        val st = _uiState.value
+        val next = transform(st.corePrefs)
+        if (st.kidsBorrowingPersonalServer) {
+            if (!allowSessionOnlyInKidsBorrow) {
+                showToast("儿童只读模式下已锁定主空间默认偏好设置", isError = true)
+                return
+            }
+            // In-player subtitle style / libass / buffer overrides apply ONLY to the current
+            // playback session without writing to Rust SQLite or polluting Personal Space defaults.
+            if (savedPersonalCorePrefsBeforeKidsSession == null) {
+                savedPersonalCorePrefsBeforeKidsSession = st.corePrefs
+            }
+            _uiState.update { it.copy(corePrefs = next) }
+            playerEngine.setBufferPreset(next.defaultBufferPreset)
+            playerEngine.applySubtitleAppearance(next.subtitleAppearance)
+            playerEngine.setAssLibassEnabled(next.enableAssLibass)
             return
         }
-        val next = transform(_uiState.value.corePrefs)
         _uiState.update { it.copy(corePrefs = next) }
         playerEngine.setBufferPreset(next.defaultBufferPreset)
         playerEngine.applySubtitleAppearance(next.subtitleAppearance)
@@ -6014,6 +6096,23 @@ class MobileAppStateHolder(
                 is CloudResumeState.InProgress -> maxOf(safeLocal, cloudState.positionMs.coerceAtLeast(0L))
                 CloudResumeState.Unknown -> safeLocal
             }
+        }
+
+        /**
+         * Returns true ONLY when the active stream's known bitrate is strictly within [cellularCapBps].
+         * Interleaved MKV/MP4 progressive streams with unknown or above-cap bitrates MUST pause and
+         * gate when entering metered cellular — even in Audio-Only mode — because disabling video
+         * decoding locally does NOT stop the network stack from downloading the full 4K video bytes.
+         */
+        internal fun isActivePlanWithinCellularCap(
+            plan: PlaybackPlan?,
+            cellularCapBps: Long,
+        ): Boolean {
+            if (plan == null || cellularCapBps <= 0L) return false
+            val activeSource = plan.mediaSources.firstOrNull { it.id == plan.mediaSourceId }
+                ?: plan.mediaSources.singleOrNull()
+            val bitrate = activeSource?.bitrate?.takeIf { it > 0L } ?: return false
+            return bitrate <= cellularCapBps
         }
 
         internal fun resolveCellularResumeMediaSourceId(

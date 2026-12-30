@@ -54,71 +54,9 @@ pub(crate) fn normalize_opt_string(raw: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-pub(crate) use crate::edition_match::score_media_source_hint;
-
-pub(crate) fn pick_remembered_media_source_dto<'a>(
-    sources: &'a [MediaSourceDto],
-    item_mem: Option<&PlaybackTrackMemoryRecord>,
-    series_mem: Option<&PlaybackTrackMemoryRecord>,
-) -> Option<&'a MediaSourceDto> {
-    if let Some(id) = item_mem.and_then(|m| m.media_source_id.as_deref()) {
-        if let Some(exact) = sources.iter().find(|s| s.id == id && can_play_source(s)) {
-            return Some(exact);
-        }
-    }
-    let hint = [item_mem, series_mem]
-        .into_iter()
-        .flatten()
-        .find(|m| m.media_source_name.is_some() || m.media_source_badge.is_some())?;
-    sources
-        .iter()
-        .filter(|s| can_play_source(s))
-        .filter_map(|s| {
-            let badge = build_video_badge(s);
-            let sc = score_media_source_hint(
-                s.name.as_deref(),
-                badge.as_deref(),
-                hint.media_source_name.as_deref(),
-                hint.media_source_badge.as_deref(),
-            );
-            (sc > 0).then_some((sc, s))
-        })
-        .max_by_key(|(sc, _)| *sc)
-        .map(|(_, s)| s)
-}
-
-pub(crate) fn pick_remembered_media_source_summary<'a>(
-    sources: &'a [MediaSourceSummary],
-    item_mem: Option<&PlaybackTrackMemoryRecord>,
-    series_mem: Option<&PlaybackTrackMemoryRecord>,
-) -> Option<&'a MediaSourceSummary> {
-    if let Some(id) = item_mem.and_then(|m| m.media_source_id.as_deref()) {
-        if let Some(exact) = sources
-            .iter()
-            .find(|s| s.id == id && (s.supports_direct_play || s.supports_direct_stream))
-        {
-            return Some(exact);
-        }
-    }
-    let hint = [item_mem, series_mem]
-        .into_iter()
-        .flatten()
-        .find(|m| m.media_source_name.is_some() || m.media_source_badge.is_some())?;
-    sources
-        .iter()
-        .filter(|s| s.supports_direct_play || s.supports_direct_stream)
-        .filter_map(|s| {
-            let sc = score_media_source_hint(
-                Some(s.name.as_str()),
-                s.video_badge.as_deref(),
-                hint.media_source_name.as_deref(),
-                hint.media_source_badge.as_deref(),
-            );
-            (sc > 0).then_some((sc, s))
-        })
-        .max_by_key(|(sc, _)| *sc)
-        .map(|(_, s)| s)
-}
+pub(crate) use crate::edition_match::{
+    pick_remembered_media_source_dto, pick_remembered_media_source_summary,
+};
 
 fn has_audio_memory(rec: &PlaybackTrackMemoryRecord) -> bool {
     rec.audio_language.is_some()
